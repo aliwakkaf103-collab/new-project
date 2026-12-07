@@ -29,8 +29,13 @@ ALLOWED_IMPORTS = {"math", "json", "re", "datetime", "statistics", "decimal", "f
                    "textwrap", "unicodedata", "functools", "operator", "random", "calendar", "base64", "hashlib", "html", "urllib.parse"}
 FORBIDDEN_NAMES = {"eval", "exec", "compile", "open", "__import__", "input", "breakpoint", "globals", "locals", "vars", "getattr",
                    "setattr", "delattr", "memoryview", "exit", "quit", "help"}
-CREATE = re.compile(r"(ابني|إبني|اعمل|سوّ?ي|اكتب|برمج|أنشئ|انشئ).*(أداة|اداة|مهارة|دالة|tool).*(برمج|بايثون|python|كود|دالة|تحسب|تحوّل|تحول|تستخرج|تحلل|تعدّ|تعد)|"
-                    r"(ابني|برمج|اكتب)\s*(لي|لنا)?\s*(أداة|اداة|دالة)\s*(برمجية|بايثون|جديدة)?", re.I)
+# A natural request to MAKE a tool, in any word order or dialect: a making verb (with or without the "me" suffix)
+# near a tool noun, or the noun first. "Python" is not required. Owner-only and it only drafts, so a loose match is cheap.
+_VERB = r"(?:ابن[يّ]?|إبن[يّ]?|بنّ?يلي|بنّ?ي|اعمل|اعملّ?ي|سوّ?ي|سوّ?يلي|اكتب|اكتبلي|برمج|برمجلي|أنشئ|انشئ|اصنع|صمّ?م|جهّ?ز|طوّ?ر|بدي|بدّي|بدنا|أريد|اريد|بحاجة|محتاج|ممكن|فيك|بتقدر|بتعمل|بتبني)"
+_NOUN = r"(?:أداة|اداة|أدوات|ادوات|برنامج|سكربت|سكريبت|مهارة|دالة|tool|script|function)"
+CREATE = re.compile(rf"{_VERB}\s*(?:لي|لنا|ل[يى]|لك)?\s*(?:\S+\s+){{0,4}}?{_NOUN}|{_NOUN}\s+(?:ب[تن]\S+|تـ?\S+)\s+(?:.{{0,40}}?)(?:جمع|تجمع|تحسب|تحوّل|تحول|تستخرج|تحلل|ترتب|ترتّب|تعد)", re.I)
+
+
 APPROVE = re.compile(r"^\s*اعتمد\s+(\d+)\s*(خاصة|خاص|للمالك|مشتركة|مشترك|للكل|عامة)?\s*$")
 REJECT = re.compile(r"^\s*(ارفض|الغي|ألغي)\s+(?:المسودة|مهارة|مسودة)?\s*(\d+)\s*$")
 LIST = re.compile(r"(شو|اعرض|عرض|قايمة|قائمة).*(المهارات|الأدوات|الادوات)\s*(البرمجية|المبنية|اللي بنيتها)?", re.I)

@@ -183,3 +183,27 @@ async def test_assistant_escalation_finds_an_approved_skill_and_friends_cannot_c
 async def test_e2b_sandbox_refuses_without_working_backend_cleanly():
     r = await E2BSandbox("bad-key", timeout=2).run(GOOD, ["1"])
     assert r.ok is False and r.error  # offline or invalid key: a clean failure, never a crash
+
+
+import pytest as _pytest  # noqa: E402
+
+
+@_pytest.mark.parametrize("text", [
+    "بنيلي أداة بتجمع لي أرقام وبتطلع لي إياهن بجدول مرتب",  # Ali's live phrasing: no 'python', dialect verb
+    "اعملي أداة تحسب الضريبة", "بدي أداة تحوّل الدرجات", "اعمل لي برنامج يعدّ الكلمات", "ابنِ لي أداة بايثون",
+])
+async def test_natural_phrasings_reach_the_forge_for_the_owner(text):
+    f, reg, sb = mk()
+    out = await f.try_handle(OWNER, text)
+    assert out and "مسودة رقم" in out
+
+
+@_pytest.mark.parametrize("text", ["شو أحسن أداة للتصميم؟", "كيفك اليوم", "بدي أحجز طيارة", "الأداة اللي بنيتها شغالة؟", "ممكن تلخصلي هالنص"])
+async def test_ordinary_chat_is_not_mistaken_for_a_build_request(text):
+    f, reg, sb = mk()
+    assert await f.try_handle(OWNER, text) is None
+
+
+def test_personas_tell_the_model_not_to_dump_code_on_non_dev_requests():
+    from app.persona import GENERIC_PERSONA, PERSONA
+    assert "لا ترمي كود" in PERSONA and "لا ترمي كود" in GENERIC_PERSONA and "ابنِ لي أداة بايثون" in PERSONA
