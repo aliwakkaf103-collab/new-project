@@ -1,0 +1,48 @@
+"""Settings from environment. No secret ever lives in the repo."""
+from functools import lru_cache
+
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    app_env: str = "development"
+    public_base_url: str = ""
+
+    telegram_bot_token: str = ""
+    telegram_webhook_secret: str = ""
+    telegram_allowed_user_ids: list[int] = []
+
+    gemini_api_key: str = ""
+    groq_api_key: str = ""
+    openrouter_api_key: str = ""
+    ollama_base_url: str = ""
+
+    # Model names move weekly on free tiers: override by env (comma list = fallback order).
+    # Verified live 2026-12-07 with the key: flash-lite-latest and 3.5-flash answer; 2.5-* are retired for new users;
+    # pro-latest has no free quota.
+    model_gemini_fast: str = "gemini/gemini-flash-lite-latest,gemini/gemini-3.5-flash"
+    model_gemini_deep: str = "gemini/gemini-3.5-flash,gemini/gemini-flash-latest,gemini/gemini-flash-lite-latest"
+    model_groq_fast: str = "groq/llama-3.3-70b-versatile"
+    model_groq_deep: str = "groq/openai/gpt-oss-120b"
+    model_openrouter: str = "openrouter/meta-llama/llama-3.3-70b-instruct:free"
+    model_ollama: str = "ollama/qwen3:8b"
+
+    system_prompt: str = (
+        "أنت مساعد شخصي لعلي. احكِ باللهجة السورية البسيطة، جاوب مباشرة وباختصار، "
+        "ولا تخترع معلومات. إذا ما كنت متأكد قول هيك."
+    )
+
+    @field_validator("telegram_allowed_user_ids", mode="before")
+    @classmethod
+    def _parse_ids(cls, v):
+        if isinstance(v, str):
+            return [int(x) for x in v.replace(" ", "").split(",") if x]
+        return v
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

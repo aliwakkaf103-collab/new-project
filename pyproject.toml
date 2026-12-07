@@ -1,0 +1,14 @@
+[project]
+name = "new-project"
+version = "0.1.0"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+lint.select = ["E", "F", "I"]
+lint.ignore = ["E501"]

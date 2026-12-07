@@ -1,0 +1,17 @@
+# Separate Render service for new-project. Never A30's service.
+services:
+  - type: web
+    name: new-project-assistant
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: false   # deploy only after tests pass (CI), triggered explicitly
+    envVars:
+      - { key: APP_ENV, value: production }
+      - { key: TELEGRAM_ALLOWED_USER_IDS, value: "7699273772" }
+      - { key: TELEGRAM_BOT_TOKEN, sync: false }
+      - { key: TELEGRAM_WEBHOOK_SECRET, generateValue: true }
+      - { key: PUBLIC_BASE_URL, sync: false }
+      - { key: GEMINI_API_KEY, sync: false }
+      - { key: GROQ_API_KEY, sync: false }
+      - { key: OPENROUTER_API_KEY, sync: false }

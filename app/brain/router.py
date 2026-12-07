@@ -1,0 +1,155 @@
+"""Model router: one interface, fallback chain across providers (LiteLLM does the calls).
+
+Chain per task kind: Gemini -> Groq -> OpenRouter :free -> Ollama (last, unlimited).
+On 429 / outage a candidate is put on cooldown and the next one answers.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import time
+from collections import defaultdict
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import litellm
+
+from app.config import Settings
+
+log = logging.getLogger("router")
+
+KINDS = ("fast", "deep", "code", "vision")
+
+
+class AllProvidersFailed(Exception):
+    def __init__(self, errors: dict[str, str]):
+        self.errors = errors
+        super().__init__("all providers failed: " + "; ".join(f"{k}: {v}" for k, v in errors.items()))
+
+
+@dataclass
+class Candidate:
+    provider: str
+    model: str
+    kwargs: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def key(self) -> str:
+        return f"{self.provider}:{self.model}"
+
+
+@dataclass
+class Result:
+    text: str
+    model: str
+    provider: str
+    cached: bool = False
+    usage: dict[str, int] = field(default_factory=dict)
+
+
+CompletionFn = Callable[..., Awaitable[Any]]
+
+
+def build_chains(s: Settings) -> dict[str, list[Candidate]]:
+    """Only providers that have credentials are included."""
+    def many(provider: str, models: str, key_kw: dict, enabled: bool) -> list[Candidate]:
+        if not enabled:
+            return []
+        return [Candidate(provider, m.strip(), dict(key_kw)) for m in models.split(",") if m.strip()]
+
+    def gem(m): return many("gemini", m, {"api_key": s.gemini_api_key}, bool(s.gemini_api_key))
+    def groq(m): return many("groq", m, {"api_key": s.groq_api_key}, bool(s.groq_api_key))
+    def orr(m): return many("openrouter", m, {"api_key": s.openrouter_api_key}, bool(s.openrouter_api_key))
+    def oll(m): return many("ollama", m, {"api_base": s.ollama_base_url}, bool(s.ollama_base_url))
+
+    deep = gem(s.model_gemini_deep) + groq(s.model_groq_deep) + orr(s.model_openrouter) + oll(s.model_ollama)
+    return {
+        "fast": gem(s.model_gemini_fast) + groq(s.model_groq_fast) + orr(s.model_openrouter) + oll(s.model_ollama),
+        "deep": deep,
+        "code": deep,
+        # Vision: Gemini only for now (others vary by model); Ollama vision added later.
+        "vision": gem(s.model_gemini_deep),
+    }
+
+
+class ModelRouter:
+    def __init__(self, chains: dict[str, list[Candidate]], *, completion: CompletionFn | None = None,
+                 cooldown_s: float = 60.0, cache_size: int = 256, clock: Callable[[], float] = time.monotonic,
+                 timeout_s: float = 45.0, warn_at: dict[str, int] | None = None):
+        self.chains = chains
+        self._completion = completion or litellm.acompletion
+        self.cooldown_s = cooldown_s
+        self._clock = clock
+        self._cooldown_until: dict[str, float] = {}
+        self._cache: dict[str, Result] = {}
+        self._cache_size = cache_size
+        self.timeout_s = timeout_s
+        self.usage_calls: dict[str, int] = defaultdict(int)
+        self.usage_tokens: dict[str, int] = defaultdict(int)
+        self.failures: dict[str, int] = defaultdict(int)
+        self.warn_at = warn_at or {}
+
+    @classmethod
+    def from_settings(cls, s: Settings, **kw) -> ModelRouter:
+        return cls(build_chains(s), **kw)
+
+    def available(self, kind: str) -> list[str]:
+        return [c.key for c in self.chains.get(kind, [])]
+
+    def _cache_key(self, kind: str, messages: list[dict]) -> str:
+        return hashlib.sha256(json.dumps([kind, messages], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+    async def complete(self, messages: list[dict], kind: str = "fast", *, use_cache: bool = False,
+                       **params: Any) -> Result:
+        if kind not in KINDS:
+            raise ValueError(f"unknown kind {kind}")
+        ck = self._cache_key(kind, messages) if use_cache else ""
+        if use_cache and ck in self._cache:
+            r = self._cache[ck]
+            return Result(r.text, r.model, r.provider, cached=True, usage=r.usage)
+
+        chain = self.chains.get(kind, [])
+        if not chain:
+            raise AllProvidersFailed({"config": "no provider configured for " + kind})
+        now = self._clock()
+        live = [c for c in chain if self._cooldown_until.get(c.key, 0) <= now]
+        # If everything is cooling down, try them all anyway rather than refuse.
+        order = live or chain
+        errors: dict[str, str] = {}
+        for c in order:
+            try:
+                resp = await self._completion(model=c.model, messages=messages, timeout=self.timeout_s,
+                                              **c.kwargs, **params)
+            except Exception as e:  # any provider failure -> next
+                errors[c.key] = f"{type(e).__name__}: {str(e)[:200]}"
+                self.failures[c.key] += 1
+                self._cooldown_until[c.key] = self._clock() + self.cooldown_s
+                log.warning("provider failed, falling back: %s %s", c.key, errors[c.key])
+                continue
+            text = (resp.choices[0].message.content or "").strip()
+            if not text:
+                errors[c.key] = "empty response"
+                continue
+            u = getattr(resp, "usage", None)
+            tokens = int(getattr(u, "total_tokens", 0) or 0) if u else 0
+            self.usage_calls[c.key] += 1
+            self.usage_tokens[c.key] += tokens
+            res = Result(text, c.model, c.provider, usage={"total_tokens": tokens})
+            if use_cache:
+                if len(self._cache) >= self._cache_size:
+                    self._cache.pop(next(iter(self._cache)))
+                self._cache[ck] = res
+            self._check_quota(c.key)
+            return res
+        raise AllProvidersFailed(errors)
+
+    def _check_quota(self, key: str) -> None:
+        limit = self.warn_at.get(key)
+        if limit and self.usage_calls[key] >= limit:
+            log.warning("quota warning: %s used %d calls (threshold %d)", key, self.usage_calls[key], limit)
+
+    def stats(self) -> dict[str, Any]:
+        return {"calls": dict(self.usage_calls), "tokens": dict(self.usage_tokens),
+                "failures": dict(self.failures)}
