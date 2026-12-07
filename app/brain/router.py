@@ -137,7 +137,8 @@ class ModelRouter:
         return hashlib.sha256(json.dumps([kind, messages], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
     async def complete(self, messages: list[dict], kind: str = "fast", *, use_cache: bool = False,
-                       force: str | None = None, prepend: list[Candidate] | None = None, **params: Any) -> Result:
+                       force: str | None = None, prepend: list[Candidate] | None = None,
+                       exclude: set[str] | None = None, **params: Any) -> Result:
         if kind not in KINDS:
             raise ValueError(f"unknown kind {kind}")
         ck = self._cache_key(kind, messages) if use_cache else ""
@@ -154,6 +155,9 @@ class ModelRouter:
         if force:  # manual pick goes first; the normal chain stays behind it as the safety net
             picked = self.resolve(force)
             chain = picked + [c for c in chain if all(c.key != p.key for p in picked)]
+            use_cache = False
+        if exclude:  # e.g. an independent reviewer must not be the provider that wrote the draft
+            chain = [c for c in chain if c.provider not in exclude]
             use_cache = False
         if not chain:
             raise AllProvidersFailed({"config": "no provider configured for " + kind})

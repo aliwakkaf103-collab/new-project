@@ -34,6 +34,7 @@ from app.memory_quality import make_summarizer
 from app.ops import Health
 from app.profiles import Profiles
 from app.reminders import Reminders, ReminderStore
+from app.team import Team
 from app.toolreg import build_tools
 from app.tools.gold import GoldSkill
 from app.tools.mail import EnvMailCredentials, MailSkill
@@ -86,7 +87,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     sandbox = E2BSandbox(s.e2b_api_key) if s.e2b_api_key else None
     forge = Forge(ForgeStore(f"{s.data_dir}/app.db"), router, tools, sandbox, profiles.is_owner)
     forge.load()
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, forge, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry])
+    team = Team(router, searcher)
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, forge, team, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry])
     assistant.convlog = convlog
     voice_engine = Voice(s.data_dir, s.gemini_api_key, s.stt_model, groq_api_key=s.groq_api_key)
     dp = build_dispatcher(assistant, allow, router.stats,
@@ -101,6 +103,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         if bot is not None:
             async def send(chat_id: int, text: str):
                 await bot.send_message(chat_id, text)
+            team.send = send
             async def voice_send(chat_id: int, text: str):
                 ogg = await voice_engine.synthesize(text)
                 if ogg:
@@ -189,7 +192,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
 
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.14.1", convlog=convlog))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.15", convlog=convlog))
 
     return app
 
