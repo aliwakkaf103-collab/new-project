@@ -52,3 +52,23 @@ async def test_memory_failure_never_blocks_reply():
 async def test_no_backend_is_fine():
     a, seen = assistant(LongMemory(None))
     assert await a.reply(1, "مرحبا") == "تمام" and "معلومات محفوظة" not in seen["system"]
+
+
+async def test_remember_retries_then_succeeds():
+    class Flaky(FakeBackend):
+        n = 0
+
+        def add(self, messages, **kw):
+            Flaky.n += 1
+            if Flaky.n < 3:
+                raise RuntimeError("503 high demand")
+            super().add(messages, **kw)
+
+    b = Flaky()
+    await LongMemory(b, retry_delays=(0, 0)).remember("a", "b")
+    assert Flaky.n == 3 and len(b.added) == 1
+
+
+async def test_remember_gives_up_quietly():
+    b = FakeBackend(fail=True)
+    await LongMemory(b, retry_delays=(0, 0)).remember("a", "b")

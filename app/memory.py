@@ -40,8 +40,10 @@ def build_mem0(gemini_api_key: str, data_dir: str = "data") -> MemoryBackend:
 
 
 class LongMemory:
-    def __init__(self, backend: MemoryBackend | None, user_id: str = "ali", top_k: int = 5):
+    def __init__(self, backend: MemoryBackend | None, user_id: str = "ali", top_k: int = 5,
+                 retry_delays: tuple[float, ...] = (3.0, 8.0)):
         self.backend = backend
+        self.retry_delays = retry_delays
         self.user_id = user_id
         self.top_k = top_k
 
@@ -58,11 +60,15 @@ class LongMemory:
             return []
 
     async def remember(self, user_text: str, assistant_text: str) -> None:
+        """Save in the background. Free-tier models hit short 503/429 spikes, so retry with backoff."""
         if not self.backend:
             return
-        try:
-            await asyncio.to_thread(self.backend.add,
-                                    [{"role": "user", "content": user_text},
-                                     {"role": "assistant", "content": assistant_text}], user_id=self.user_id)
-        except Exception as e:
-            log.error("remember failed: %s", type(e).__name__)
+        msgs = [{"role": "user", "content": user_text}, {"role": "assistant", "content": assistant_text}]
+        for attempt in range(len(self.retry_delays) + 1):
+            try:
+                await asyncio.to_thread(self.backend.add, msgs, user_id=self.user_id)
+                return
+            except Exception as e:
+                log.error("remember failed (attempt %d): %s: %s", attempt + 1, type(e).__name__, str(e)[:300])
+                if attempt < len(self.retry_delays):
+                    await asyncio.sleep(self.retry_delays[attempt])
