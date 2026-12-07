@@ -1,8 +1,9 @@
 """Settings from environment. No secret ever lives in the repo."""
 from functools import lru_cache
+from typing import Annotated
 
 from pydantic import field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -13,7 +14,7 @@ class Settings(BaseSettings):
 
     telegram_bot_token: str = ""
     telegram_webhook_secret: str = ""
-    telegram_allowed_user_ids: list[int] = []
+    telegram_allowed_user_ids: Annotated[list[int], NoDecode] = []
 
     gemini_api_key: str = ""
     groq_api_key: str = ""
@@ -38,7 +39,11 @@ class Settings(BaseSettings):
     @field_validator("telegram_allowed_user_ids", mode="before")
     @classmethod
     def _parse_ids(cls, v):
+        """Accepts 123, "123,456", "[123, 456]" or a list."""
+        if isinstance(v, int):
+            return [v]
         if isinstance(v, str):
+            v = v.strip().strip("[]")
             return [int(x) for x in v.replace(" ", "").split(",") if x]
         return v
 
