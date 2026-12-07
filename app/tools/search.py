@@ -74,7 +74,7 @@ class SearchSkill:
         try:
             res = await self.router.complete([{"role": "system", "content": PROMPT},
                                               {"role": "user", "content": f"السؤال: {q}\n\nالمقتطفات:\n{ctx}"}],
-                                             kind="smart")
+                                             kind="deep")
             ans = res.text.strip()
         except Exception:
             ans = "ما قدرت ألخص هلق، هي المصادر اللي لقيتها:"

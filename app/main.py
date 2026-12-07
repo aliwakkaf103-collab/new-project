@@ -16,7 +16,7 @@ from app.logging_setup import setup_logging
 from app.memory import LongMemory, build_mem0
 from app.reminders import Reminders, ReminderStore
 from app.tools.gold import GoldSkill
-from app.tools.mail import MailSkill
+from app.tools.mail import EnvMailCredentials, MailSkill
 from app.tools.search import SearchSkill
 from app.voice import Voice
 from bots.telegram_bot import build_dispatcher, make_bot
@@ -35,7 +35,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     reminders = reminders or Reminders(ReminderStore(f"{s.data_dir}/app.db"), router)
     skills = [GoldSkill(), SearchSkill(router)]
     if s.gmail_address and s.gmail_app_password:
-        skills.insert(0, MailSkill(router, s.gmail_address, s.gmail_app_password))
+        skills.insert(0, MailSkill(router, EnvMailCredentials(s.gmail_address, s.gmail_app_password, s.telegram_allowed_user_ids)))
     assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills)
     dp = build_dispatcher(assistant, s.telegram_allowed_user_ids, router.stats,
                           Voice(s.data_dir, s.gemini_api_key, s.stt_model))

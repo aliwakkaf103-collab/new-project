@@ -34,9 +34,24 @@ def imap_fetch(user: str, password: str, unread: bool, keyword: str | None, limi
     return out
 
 
+class EnvMailCredentials:
+    """Single-owner credentials from env. Multi-user: replace with a per-user store keyed by chat_id
+    (same `for_user(chat_id) -> (address, app_password) | None` contract), nothing else changes."""
+
+    def __init__(self, user: str, password: str, owner_chat_ids: list[int] | None = None):
+        self.user, self.password, self.owners = user, password, set(owner_chat_ids or [])
+
+    def for_user(self, chat_id: int) -> tuple[str, str] | None:
+        if self.owners and chat_id not in self.owners:
+            return None
+        return (self.user, self.password) if self.user and self.password else None
+
+
 class MailSkill:
-    def __init__(self, router, user: str, password: str, fetch_fn=None):
-        self.router, self.user, self.password = router, user, password
+    def __init__(self, router, creds, password: str | None = None, fetch_fn=None):
+        if isinstance(creds, str):  # backwards compatible: MailSkill(router, user, password)
+            creds = EnvMailCredentials(creds, password or "")
+        self.router, self.creds = router, creds
         self.fetch_fn = fetch_fn or imap_fetch
 
     def matches(self, text: str) -> bool:
@@ -45,11 +60,14 @@ class MailSkill:
     async def try_handle(self, chat_id: int, text: str) -> str | None:
         if not self.matches(text):
             return None
+        cred = self.creds.for_user(chat_id)
+        if cred is None:
+            return "لسا ما ربطت بريدك معي. لما تربطه برجع أقرألك إياه."
         unread = bool(UNREAD_RE.search(text))
         m = ABOUT_RE.search(text)
         kw = m.group(1) if m and not MAIL_RE.search(m.group(1)) and not UNREAD_RE.search(m.group(1)) else None
         try:
-            msgs = await asyncio.to_thread(self.fetch_fn, self.user, self.password, unread, kw, 10)
+            msgs = await asyncio.to_thread(self.fetch_fn, cred[0], cred[1], unread, kw, 10)
         except Exception as e:
             log.warning("imap failed: %s", type(e).__name__)
             return "ما قدرت أدخل على بريدك هلق (تأكد من كلمة مرور التطبيق)، بحاول كمان شوي."
@@ -59,7 +77,7 @@ class MailSkill:
                           for i, x in enumerate(msgs, 1))
         try:
             res = await self.router.complete([{"role": "system", "content": PROMPT},
-                                              {"role": "user", "content": ctx}], kind="smart")
+                                              {"role": "user", "content": ctx}], kind="deep")
             return res.text.strip()
         except Exception:
             return "\n".join(f"- {x['date']} | {x['from']} | {x['subject']}" for x in msgs) + "\n(ما قدرت ألخص هلق)"
