@@ -64,7 +64,7 @@ async def keep_typing(bot: Any, chat_id: int, stop: asyncio.Event, interval: flo
             pass
 
 
-def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None) -> Router:
+def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None) -> Router:
     r = Router()
     allowed = set(allowed_ids)
 
@@ -123,6 +123,30 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
             if ogg:
                 await m.answer_voice(BufferedInputFile(ogg, filename="reply.ogg"))
 
+    @r.message(F.document | F.photo)
+    async def on_file(m: Message):
+        if docs is None:
+            await m.answer("وصلني الملف بس قراءة الملفات لسا ما اشتغلت عندي.")
+            return
+        stop = asyncio.Event()
+        task = asyncio.create_task(keep_typing(m.bot, m.chat.id, stop))
+        try:
+            if m.document:
+                f, name, mime = m.document, m.document.file_name or "file", m.document.mime_type
+            else:
+                f, name, mime = m.photo[-1], "photo.jpg", "image/jpeg"
+            if (f.file_size or 0) > 19 * 1024 * 1024:
+                answer = "الملف أكبر من 19 ميغا، ما قدرت أحمّله. ابعته مضغوط أكتر وبقرأه."
+            else:
+                buf = await m.bot.download(f)
+                answer = await docs.read(buf.read(), name, mime, m.caption or "")
+        except Exception:
+            answer = "ما قدرت أحمّل الملف هلق، ابعته مرة تانية."
+        finally:
+            stop.set()
+            await task
+        await send_chunks(m, answer)
+
     @r.message()
     async def other(m: Message):
         await m.answer("هالنوع (صوت/صور/ملفات) لسا ما انضاف، قريبا.")
@@ -130,9 +154,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     return r
 
 
-def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None) -> Dispatcher:
+def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None) -> Dispatcher:
     dp = Dispatcher()
-    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice))
+    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs))
     return dp
 
 
