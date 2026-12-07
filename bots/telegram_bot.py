@@ -67,7 +67,7 @@ async def keep_typing(bot: Any, chat_id: int, stop: asyncio.Event, interval: flo
             pass
 
 
-def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None) -> Router:
+def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None) -> Router:
     r = Router()
     allowed = allowed_ids.ids if hasattr(allowed_ids, "ids") else set(allowed_ids)  # live set: whitelist edits apply at once
     batcher = Batcher()
@@ -154,6 +154,15 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     async def start(m: Message):
         seen(m)
         await m.answer(loc(m, "أهلين علي، أنا جاهز. اكتب أي شي."))
+
+    @r.message(Command("web"))
+    async def web(m: Message):
+        seen(m)
+        link = webauth.login_link(m.chat.id) if webauth is not None else None
+        if not link:
+            await m.answer(loc(m, "رابط المتصفح لسا مو مفعّل عندي."))
+            return
+        await m.answer(loc(m, "هاد رابط دخولك للمحادثة على المتصفح (مرة وحدة، صالح 10 دقائق):\n" + link + "\nلا تشاركه مع حدا."))
 
     @r.message(Command("reset"))
     async def reset(m: Message):
@@ -314,9 +323,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     return r
 
 
-def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None) -> Dispatcher:
+def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None) -> Dispatcher:
     dp = Dispatcher()
-    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest, ledger, hooks))
+    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest, ledger, hooks, webauth))
     return dp
 
 

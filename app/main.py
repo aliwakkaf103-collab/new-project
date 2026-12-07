@@ -43,6 +43,7 @@ from app.tools.mail import EnvMailCredentials, MailSkill
 from app.tools.search import SearchSkill
 from app.userkeys import KeyFlow, UserKeyStore
 from app.voice import Voice
+from app.web import WebAuth, WebStore, build_web_router
 from bots.telegram_bot import build_dispatcher, make_bot
 
 log = logging.getLogger("app")
@@ -94,9 +95,11 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, forge, teamnote, team, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
     assistant.convlog = convlog
     voice_engine = Voice(s.data_dir, s.gemini_api_key, s.stt_model, groq_api_key=s.groq_api_key)
+    web_store = WebStore(f"{s.data_dir}/app.db")
+    webauth = WebAuth(web_store, s.public_base_url)
     dp = build_dispatcher(assistant, allow, router.stats,
                           voice_engine,
-                          DocReader(router, s.gemini_api_key, s.stt_model), expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks)
+                          DocReader(router, s.gemini_api_key, s.stt_model), expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks, webauth)
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
 
@@ -193,9 +196,13 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             await bot.send_message(info["chat_id"], profiles.localize(info["chat_id"], READY_REPLY.format(request=info["message"])))
         return {"id": rid, "status": "done"}
 
+    if bot is not None and webauth is not None:
+        async def send_code(chat_id: int, code: str):
+            await bot.send_message(chat_id, f"رمز دخول المتصفح: {code}\nصالح 5 دقائق. إذا مو أنت اللي طلبته تجاهله.")
+        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url))
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.16.1", convlog=convlog))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.17", convlog=convlog))
 
     return app
 
