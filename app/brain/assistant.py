@@ -43,6 +43,7 @@ class Assistant:
         self.pinned: dict[int, str] = {}  # manual model per chat; empty = automatic router
         self.last_used: dict[int, object] = {}
         self.researcher = researcher  # plans a web search for anything current/uncertain, any phrasing
+        self.convlog = None  # ConversationLog, set by main
         self.keys = keys  # KeyFlow: per-user API keys tried before the shared chain
         self.prefs = prefs  # PrefStore or None
         self.history_len, self.compress_chunk = history_len, compress_chunk
@@ -100,6 +101,8 @@ class Assistant:
                 return self._pick_reply(chat_id, cmd)
         self.router.last = None
         out = await self._reply(chat_id, text, kind, force, quoted)
+        if self.convlog is not None:
+            self.convlog.add(chat_id, text, out)
         used = self.router.last
         if used is not None:
             self.last_used[chat_id] = used

@@ -29,7 +29,7 @@ def extract_token(authorization: str | None, x_admin_token: str | None) -> str:
     return (x_admin_token or "").strip()
 
 
-def build_admin_router(token: str, assistant, health, router, escalator, version: str = "") -> APIRouter:
+def build_admin_router(token: str, assistant, health, router, escalator, version: str = "", convlog=None) -> APIRouter:
     r = APIRouter(prefix="/admin")
     if token:
         register_secret(token)
@@ -62,5 +62,19 @@ def build_admin_router(token: str, assistant, health, router, escalator, version
         except Exception as e:
             log.warning("admin ask failed: %s", type(e).__name__)
             raise HTTPException(500, "ask failed") from None
+
+    @r.get("/conversations")
+    async def conversations(limit: int = 50, chat_id: int | None = None, include_admin: bool = False,
+                            authorization: str | None = Header(default=None), x_admin_token: str | None = Header(default=None)):
+        """Recent user messages and bot replies, newest first (max 200). Admin-API chats are hidden unless include_admin."""
+        auth(authorization, x_admin_token)
+        if convlog is None:
+            raise HTTPException(503, "conversation log disabled")
+        try:
+            rows = convlog.recent(limit, chat_id, None if include_admin else ADMIN_CHAT_ID)
+            return {"count": len(rows), "conversations": rows}
+        except Exception as e:
+            log.warning("admin conversations failed: %s", type(e).__name__)
+            raise HTTPException(500, "conversations failed") from None
 
     return r

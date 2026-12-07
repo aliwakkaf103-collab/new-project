@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from aiogram.types import Update
 from fastapi import FastAPI, Header, HTTPException, Request
 
+from app.access import AllowList, ConversationLog, WhitelistSkill
 from app.alerts import Alerts, AlertStore
 from app.brain.assistant import Assistant
 from app.brain.research import Researcher
@@ -57,9 +58,13 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     health = Health(router, s.data_dir, list(s.telegram_allowed_user_ids))
     ksecret = s.user_keys_secret or s.internal_api_secret or s.telegram_webhook_secret
     keyflow = KeyFlow(UserKeyStore(f"{s.data_dir}/app.db", ksecret) if ksecret else None)
+    admins = [s.telegram_admin_user_id] if s.telegram_admin_user_id else list(s.telegram_allowed_user_ids[:1])
+    allow = AllowList(f"{s.data_dir}/app.db", s.telegram_allowed_user_ids, admins)
+    convlog = ConversationLog(f"{s.data_dir}/app.db")
     prefs = PrefStore(f"{s.data_dir}/prefs.json")
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=Researcher(router, searcher), pre_skills=[MemoryCommands(memory, summarize=make_summarizer(router)), PrefSkill(prefs), health, alerts, brief, expiry])
-    dp = build_dispatcher(assistant, s.telegram_allowed_user_ids, router.stats,
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=Researcher(router, searcher), pre_skills=[WhitelistSkill(allow), MemoryCommands(memory, summarize=make_summarizer(router)), PrefSkill(prefs), health, alerts, brief, expiry])
+    assistant.convlog = convlog
+    dp = build_dispatcher(assistant, allow, router.stats,
                           Voice(s.data_dir, s.gemini_api_key, s.stt_model, groq_api_key=s.groq_api_key),
                           DocReader(router, s.gemini_api_key, s.stt_model), expiry, Images(router), keyflow)
     if bot is None and s.telegram_bot_token:
@@ -151,7 +156,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         return {"id": rid, "status": "done"}
 
     from app.admin_api import build_admin_router
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.2"))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.3", convlog=convlog))
 
     return app
 

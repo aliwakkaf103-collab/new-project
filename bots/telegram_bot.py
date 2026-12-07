@@ -67,7 +67,7 @@ async def keep_typing(bot: Any, chat_id: int, stop: asyncio.Event, interval: flo
 
 def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None) -> Router:
     r = Router()
-    allowed = set(allowed_ids)
+    allowed = allowed_ids.ids if hasattr(allowed_ids, "ids") else set(allowed_ids)  # live set: whitelist edits apply at once
     batcher = Batcher()
 
     def voice_pref(chat_id: int) -> str:
@@ -78,7 +78,7 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
         return (q.text or q.caption) if q else None
 
     # Only Ali gets any reply. Everyone else is ignored silently.
-    r.message.filter(F.from_user.id.in_(allowed) if allowed else F.from_user.id == -1)
+    r.message.filter(lambda m: bool(m.from_user) and m.from_user.id in allowed)
 
     def tts_voice(chat_id: int):
         return assistant.prefs.get(chat_id)["tts"] if getattr(assistant, "prefs", None) else None
