@@ -22,6 +22,7 @@ from app.digest import Digest
 from app.docs import DocReader, gemini_native
 from app.expiry import Expiry, ExpiryStore
 from app.extras import Actionable, CouncilSkill, NotesSkill, NotesStore, SkillsSkill, SkillStore
+from app.focus import Focus, FocusStore
 from app.images import Images
 from app.logging_setup import setup_logging
 from app.memory import LongMemory, build_mem0
@@ -66,13 +67,14 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     ksecret = s.user_keys_secret or s.internal_api_secret or s.telegram_webhook_secret
     keyflow = KeyFlow(UserKeyStore(f"{s.data_dir}/app.db", ksecret) if ksecret else None)
     admins = [s.telegram_admin_user_id] if s.telegram_admin_user_id else list(s.telegram_allowed_user_ids[:1])
+    focus = Focus(FocusStore(f"{s.data_dir}/app.db"), router)
     allow = AllowList(f"{s.data_dir}/app.db", s.telegram_allowed_user_ids, admins)
     profiles = Profiles(f"{s.data_dir}/app.db", allow.admins)
     convlog = ConversationLog(f"{s.data_dir}/app.db")
     prefs = PrefStore(f"{s.data_dir}/prefs.json")
     researcher = Researcher(router, searcher)
     actionable = Actionable(router, reminders.store)
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, pre_skills=[WhitelistSkill(allow), BotNameSkill(profiles, router), actionable, NotesSkill(NotesStore(f"{s.data_dir}/app.db")), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry])
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, pre_skills=[WhitelistSkill(allow), BotNameSkill(profiles, router), focus, actionable, NotesSkill(NotesStore(f"{s.data_dir}/app.db")), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry])
     assistant.convlog = convlog
     dp = build_dispatcher(assistant, allow, router.stats,
                           Voice(s.data_dir, s.gemini_api_key, s.stt_model, groq_api_key=s.groq_api_key),
@@ -82,14 +84,15 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        loop_task = alert_task = brief_task = expiry_task = health_task = None
+        loop_task = alert_task = brief_task = expiry_task = health_task = focus_task = None
         if bot is not None:
             async def send(chat_id: int, text: str):
                 await bot.send_message(chat_id, text)
-            loop_task = asyncio.create_task(reminders.run_forever(send))
-            alert_task = asyncio.create_task(alerts.run_forever(send))
-            brief_task = asyncio.create_task(brief.run_forever(send))
-            expiry_task = asyncio.create_task(expiry.run_forever(send))
+            loop_task = asyncio.create_task(reminders.run_forever(focus.gate(send, "reminders")))
+            alert_task = asyncio.create_task(alerts.run_forever(focus.gate(send, "alerts")))
+            brief_task = asyncio.create_task(brief.run_forever(focus.gate(send, "brief")))
+            expiry_task = asyncio.create_task(expiry.run_forever(focus.gate(send, "expiry")))
+            focus_task = asyncio.create_task(focus.run_forever(send))
             health_task = asyncio.create_task(health.run_forever(send))
         if bot is not None and s.public_base_url:
             await bot.set_webhook(f"{s.public_base_url.rstrip('/')}/telegram/webhook",
@@ -107,6 +110,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             expiry_task.cancel()
         if health_task:
             health_task.cancel()
+        if focus_task:
+            focus_task.cancel()
         if bot is not None:
             await bot.session.close()
 
@@ -166,7 +171,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         return {"id": rid, "status": "done"}
 
     from app.admin_api import build_admin_router
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.8", convlog=convlog))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.9", convlog=convlog))
 
     return app
 
