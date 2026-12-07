@@ -14,7 +14,7 @@ from app.brain.assistant import Assistant
 from app.conversation import Batcher
 from app.digest import FWD_PREFIX, Collector, origin_label
 from app.format import tidy
-from app.voice import spoken_form, voice_ask
+from app.voice import VOICE_MAX_CHARS, spoken_clean, spoken_form, voice_ask
 
 log = logging.getLogger("telegram")
 MAX_LEN = 4096
@@ -86,13 +86,34 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     def tts_voice(chat_id: int):
         return assistant.prefs.get(chat_id)["tts"] if getattr(assistant, "prefs", None) else None
 
-    async def speak(m: Message, text: str) -> None:
+    async def speak(m: Message, text: str) -> bool:
         text = await spoken_form(getattr(assistant, "router", None), text)  # no links or [n]; a long answer is read as a short spoken summary
         if not text:
-            return
+            return False
         ogg = await voice.synthesize(text, voice=tts_voice(m.chat.id))
         if ogg:
             await m.answer_voice(BufferedInputFile(ogg, filename="reply.ogg"))
+            return True
+        return False
+
+    async def deliver_text(m: Message, answer: str) -> bool:
+        """Send the answer text, except in voice-only mode where a short, plain answer goes out as a voice note alone.
+        Anything that would lose content when spoken (long, code, lists with many lines) is also sent as text, and a failed TTS falls back to text.
+        Returns True when the answer was already voiced."""
+        if voice is not None and voice_pref(m.chat.id) == "only" and answer:
+            plain = spoken_clean(answer)
+            heavy = len(plain) > VOICE_MAX_CHARS or "```" in answer or answer.count("\n•") + answer.count("\n1.") >= 4
+            voiced = await speak(m, answer)
+            if voiced and not heavy:
+                return True
+            await send_chunks(m, answer)
+            return voiced
+        await send_chunks(m, answer)
+        return False
+
+    def recent_context(chat_id: int) -> str:
+        h = getattr(assistant, "_hist", {}).get(chat_id, [])
+        return "\n".join(x["content"][:200] for x in h[-4:] if x.get("role") == "user")[-500:]
 
     def seen(m: Message) -> None:
         if profiles is not None and m.from_user is not None:
@@ -204,12 +225,12 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
         finally:
             stop.set()
             await task
-        await send_chunks(m, answer)
+        voiced = await deliver_text(m, answer)
         if ledger is not None:
             xf = ledger.take_file(m.chat.id)
             if xf is not None:
                 await m.answer_document(BufferedInputFile(xf.read_bytes(), filename=xf.name))
-        if voice is not None and (ask_voice or voice_pref(m.chat.id) == "always") and answer:
+        if voice is not None and not voiced and (ask_voice or voice_pref(m.chat.id) == "always") and answer:
             await speak(m, answer)
         await maybe_sample(m)
 
@@ -224,7 +245,7 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
         try:
             buf = await m.bot.download(m.voice)
             try:
-                heard = await voice.transcribe(buf.read(), m.voice.mime_type or "audio/ogg")
+                heard = await voice.transcribe(buf.read(), m.voice.mime_type or "audio/ogg", context=recent_context(m.chat.id))
             except Exception:
                 heard = ""
             if not heard or heard.startswith("[غير مفهوم"):
@@ -238,8 +259,8 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
         finally:
             stop.set()
             await task
-        await send_chunks(m, answer)
-        if voice_pref(m.chat.id) != "never" and answer:
+        voiced = await deliver_text(m, answer)
+        if voice_pref(m.chat.id) != "never" and answer and not voiced:
             await speak(m, answer)
         await maybe_sample(m)
 

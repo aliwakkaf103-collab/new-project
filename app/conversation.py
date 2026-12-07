@@ -60,7 +60,7 @@ LENGTH_RULES = {
 
 
 class PrefStore:
-    """Small JSON file per deployment: {chat_id: {"length": short|normal|detailed, "voice": auto|always|never}}."""
+    """Small JSON file per deployment: {chat_id: {"length": short|normal|detailed, "voice": auto|always|only|never}} (only = voice replies without text)."""
 
     def __init__(self, path: str):
         self.path = path
@@ -103,6 +103,14 @@ _RULES = [
      "تمام، رجعت طول الرد للوضع العادي."),
 ]
 
+
+# Reply-mode toggle (per user, persisted): voice only / text only. Checked BEFORE the voice picker so «بدي صوت بس» is not read as a voice menu request.
+_MODE_RULES = [
+    (_p(r"(بس|فقط|لا\s*غير)\s*(ب|عبر)?\s*(ال)?(صوت|صوتي\w*|تسجيل\w*|فويس)(?!\w)|(ال)?(صوت|فويس)\s*(بس|فقط)|(رد|ردود|ردودك|جاوبني|جاوب|احكيلي|احكي|كلمني|كلمنا)\s*(علي|لي|معي)?\s*(ب|عبر)?\s*(ال)?(صوت|صوتي\w*|فويس)\s*(بس|فقط)|بدي\s*(ردود|ردودك|رد)\s*(ال)?(صوتي\w*|بالصوت)\s*(بس|فقط)|ما\s*بدي\s*(اقرا|قراءه|نص|كتابه)\s*(ردودك|الرد)?\s*(خلص|بلاش)?\s*$"), {"voice": "only"},
+     "تمام، من هلق بجاوبك بصوت بس. قولي «بس كتابة» وبرجع للنص."),
+    (_p(r"(بس|فقط|لا\s*غير)\s*(ب|عبر)?\s*(ال)?(كتابه|كتابي\w*|نص|نصي|كتب)(?!\w)|(ال)?(كتابه|نص)\s*(بس|فقط)|(رجع|رجعي|خلص|خلي)\w*\s*(ال)?(كتابه|نص|كتابي\w*)|ما\s*بدي\s*(صوت|فويس)\s*(بعد|خلص)?\s*$|(اكتب|جاوب|رد)\w*\s*(علي|لي)?\s*(ب)?(ال)?(كتابه|نص)\s*(بس|فقط)"), {"voice": "never"},
+     "تمام، من هلق نص بس. قولي «بس صوت» إذا بدك ترجع للصوت."),
+]
 
 _VOICE_LIST = _p(r"(غير|بدل|عدل)\w*\s*(ال)?صوت|صوت\w*\s*(ثاني|تاني|غير|جديد)|(شو|ايش|اي)\s*(ال)?اصوات|(ال)?اصوات\s*(المتاحه|اللي)|بدي\s*صوت")
 _MALE = _p(r"رجالي|رجال|ذكر|شاب|رجل")
@@ -154,6 +162,10 @@ class PrefSkill:
         t = normalize_ar(text.strip())
         if len(t) > 80:
             return None
+        for pat, change, reply in _MODE_RULES:
+            if pat.search(t):
+                self.store.set(chat_id, **change)
+                return reply
         chosen = pick_voice(t)
         if chosen and not re.search(r"دايما|دائما|تلقائي|بدون|بلا|لا\s*تبعت", t):
             self.store.set(chat_id, tts=chosen[0])

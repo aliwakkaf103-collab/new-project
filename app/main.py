@@ -195,7 +195,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
 
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.16", convlog=convlog))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.16.1", convlog=convlog))
 
     return app
 

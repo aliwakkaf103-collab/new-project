@@ -16,8 +16,12 @@ log = logging.getLogger("voice")
 VOICE_MAX_CHARS = 450
 VOICE = "gemini:Erinome"  # Gemini TTS with Syrian delivery; falls back to Edge ar-SY-Amany automatically
 EDGE_FALLBACK = "ar-SY-AmanyNeural"  # warm female Syrian (per tree 4.2.1); ar-SY-LaithNeural is the male option
-STT_PROMPT = ("فرّغ هالتسجيل الصوتي حرفيا كما قيل (لهجة سورية غالبا). اكتب النص فقط بدون أي شرح. "
-              "إذا ما في كلام مفهوم اكتب: [غير مفهوم]")
+STT_PROMPT = ("أنت مفرّغ صوتي خبير باللهجة السورية الشامية. المتكلم شاب سوري يحكي مع مساعده الشخصي على تيليغرام بالعامية الدمشقية "
+              "(هلق، شو، كيف، ليش، بدي، رح، منيح، يا زلمة، هيك، هالشي، بكرا، مبارح، شوي). كلمات مثل بوت، تيليغرام، تذكير، أداة، فريق، "
+              "سعر الذهب، الدولار، ملخص، رسالة شائعة بكلامه. فرّغ كلامه حرفيا بالعامية كما نُطق: لا تحوّله للفصحى ولا تترجمه ولا تضف كلمة ما قيلت. "
+              "إذا كلمة غير واضحة اختر الأقرب لجملة يومية سورية منطقية، ولا تخترع لهجة أخرى (لا عراقي ولا مصري ولا خليجي إلا إذا نطقها فعلا). "
+              "اكتب النص فقط بدون شرح. إذا ما في كلام مفهوم اكتب: [غير مفهوم]")
+WHISPER_HINT = "كلام بالعامية السورية الشامية: هلق، شو، كيف، ليش، بدي، رح، منيح، يا زلمة، بوت، تيليغرام، تذكير."
 _LINK = re.compile(r"https?://|\[\d+\]")
 
 
@@ -89,17 +93,19 @@ def speakable(text: str) -> str:
 STT_FALLBACKS = ("gemini-3.5-flash-lite", "gemini-flash-lite-latest")
 
 
-async def gemini_stt(data: bytes, mime: str, api_key: str, model: str, retries: int = 2) -> str:
+async def gemini_stt(data: bytes, mime: str, api_key: str, model: str, context: str = "", retries: int = 2) -> str:
     """Primary model, then lighter ones: free-tier 503 spikes hit one model at a time."""
     from google import genai
     from google.genai import types
     client = genai.Client(api_key=api_key)
+    cfg = types.GenerateContentConfig(temperature=0)  # a transcript must be deterministic, not creative
+    prompt = STT_PROMPT + (f"\n\nسياق المحادثة الأخيرة (فقط لتمييز الكلمات المتشابهة؛ لا تنسخ منه ولا تضف منه شيئا للتفريغ):\n{context[:600]}" if context else "")
     last: Exception | None = None
     for mod in dict.fromkeys((model, *STT_FALLBACKS)):
         for i in range(retries):
             try:
                 r = await client.aio.models.generate_content(
-                    model=mod, contents=[types.Part.from_bytes(data=data, mime_type=mime), STT_PROMPT])
+                    model=mod, contents=[types.Part.from_bytes(data=data, mime_type=mime), prompt], config=cfg)
                 return (r.text or "").strip()
             except Exception as e:
                 last = e
@@ -118,7 +124,7 @@ async def groq_whisper(data: bytes, mime: str, api_key: str, model: str = "whisp
         r = await c.post("https://api.groq.com/openai/v1/audio/transcriptions",
                          headers={"Authorization": f"Bearer {api_key}"},
                          files={"file": (f"voice.{ext}", data, mime)},
-                         data={"model": model, "language": "ar", "response_format": "text"})
+                         data={"model": model, "language": "ar", "response_format": "text", "temperature": "0", "prompt": WHISPER_HINT})
     if r.status_code != 200:
         raise RuntimeError(f"groq stt http {r.status_code}")
     return r.text.strip()
@@ -207,9 +213,9 @@ class Voice:
         self._gem_down_until = 0.0
         self.fallback_stt_fn = fallback_stt_fn or (groq_whisper if groq_api_key else None)
 
-    async def transcribe(self, data: bytes, mime: str = "audio/ogg") -> str:
+    async def transcribe(self, data: bytes, mime: str = "audio/ogg", context: str = "") -> str:
         try:
-            return await self.stt_fn(data, mime, self.api_key, self.stt_model)
+            return await (self.stt_fn(data, mime, self.api_key, self.stt_model, context) if context else self.stt_fn(data, mime, self.api_key, self.stt_model))
         except Exception as e:
             if not self.fallback_stt_fn:
                 raise

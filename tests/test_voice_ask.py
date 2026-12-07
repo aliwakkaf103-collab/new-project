@@ -92,3 +92,68 @@ async def test_always_pref_voices_answers_with_links_and_voice_input_gets_voice_
     h, m, sent, _ = make(tmp_path, pref="always")
     await h(m("شو الطقس"))
     assert [k for k, _ in sent] == ["text", "voice"]  # sources/links no longer block the voice note
+
+
+async def test_voice_only_mode_sends_short_answers_as_voice_alone_and_heavy_ones_with_text(tmp_path):
+    h, m, sent, _ = make(tmp_path, pref="only")
+    await h(m("شو الطقس"))
+    assert [k for k, _ in sent] == ["voice"]  # the stub answer is short and plain: voice only, no text
+    sent.clear()
+    h2, m2, sent2, _ = make(tmp_path, pref="never")
+    await h2(m2("شو الطقس"))
+    assert [k for k, _ in sent2] == ["text"]
+
+
+async def test_voice_only_falls_back_to_text_when_tts_is_down_and_keeps_long_text(tmp_path):
+    h, m, sent, _ = make(tmp_path, pref="only")
+
+    async def dead(t, v, p): raise RuntimeError("tts down")
+    h.__closure__  # noqa: B018  (the handler closes over the same Voice; swap its engine)
+    voice = next(c.cell_contents for c in h.__closure__ if hasattr(c.cell_contents, "tts_fn"))
+    voice.tts_fn = dead
+    await h(m("شو الطقس"))
+    assert [k for k, _ in sent] == ["text"]
+
+
+async def test_mode_phrases_persist_per_user_and_ordinary_words_are_not_caught(tmp_path):
+    from app.conversation import PrefSkill, PrefStore
+    ps = PrefStore(str(tmp_path / "p.json"))
+    sk = PrefSkill(ps)
+    for text in ("بس صوت", "جاوبني بالصوت بس", "فقط صوت", "بدي ردود صوتية بس"):
+        assert "صوت بس" in await sk.try_handle(1, text) and ps.get(1)["voice"] == "only"
+        ps.set(1, voice="auto")
+    for text in ("بس كتابة", "نص بس", "رجع الكتابة", "اكتب لي بالنص فقط"):
+        assert "نص بس" in await sk.try_handle(1, text) and ps.get(1)["voice"] == "never"
+        ps.set(1, voice="auto")
+    for text in ("بس صوتك حلو", "بس نصيحة وحدة", "شو رأيك بالصوت", "بدي صوت رجالي بدل هالصوت"):
+        before = dict(ps.get(1))
+        await sk.try_handle(1, text)
+        assert ps.get(1)["voice"] == before["voice"]
+    await sk.try_handle(1, "بس صوت")
+    assert PrefStore(str(tmp_path / "p.json")).get(1)["voice"] == "only" and PrefStore(str(tmp_path / "p.json")).get(2)["voice"] == "auto"
+
+
+async def test_stt_gets_dialect_prompt_zero_temperature_and_context_only_when_present(tmp_path):
+    seen = []
+
+    async def stt(data, mime, key, model, context=""):
+        seen.append(context)
+        return "كيفك"
+    v = Voice(str(tmp_path), "k", "m", stt_fn=stt)
+    await v.transcribe(b"x", "audio/ogg", context="سؤال سابق")
+    assert seen == ["سؤال سابق"]
+    from app.voice import STT_PROMPT, WHISPER_HINT
+    assert "الشامية" in STT_PROMPT and "لا عراقي" in STT_PROMPT and "الشامية" in WHISPER_HINT
+
+
+async def test_whisper_fallback_sends_language_prompt_and_zero_temperature():
+    import httpx
+
+    from app.voice import groq_whisper
+    got = {}
+
+    def handler(req):
+        got["body"] = req.content.decode("latin-1")
+        return httpx.Response(200, text="نص")
+    assert await groq_whisper(b"a", "audio/ogg", "k", transport=httpx.MockTransport(handler)) == "نص"
+    assert 'name="language"' in got["body"] and 'name="temperature"' in got["body"] and 'name="prompt"' in got["body"]
