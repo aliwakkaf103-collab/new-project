@@ -22,17 +22,22 @@ FAIL_TEXT = "ثواني يا علي وبرجعلك، عم أرتب الاتصا�
 
 class Assistant:
     def __init__(self, router: ModelRouter, system_prompt: str, history_len: int = 20,
-                 escalator: Escalator | None = None, memory: LongMemory | None = None, reminders=None, skills=None):
+                 escalator: Escalator | None = None, memory: LongMemory | None = None, reminders=None, skills=None, pre_skills=None):
         self.router = router
         self.system_prompt = system_prompt + "\n" + RULE_PROMPT
         self.escalator = escalator
         self.memory = memory
         self.reminders = reminders
         self.skills = list(skills or [])
+        self.pre_skills = list(pre_skills or [])  # run before reminders (e.g. price alerts share the word 'نبهني')
         self._tasks: set = set()
         self._hist: dict[int, deque] = defaultdict(lambda: deque(maxlen=history_len))
 
     async def reply(self, chat_id: int, text: str, kind: str = "fast") -> str:
+        for sk in self.pre_skills:
+            handled = await sk.try_handle(chat_id, text)
+            if handled:
+                return handled
         if self.reminders:
             handled = await self.reminders.try_handle(chat_id, text)
             if handled:
