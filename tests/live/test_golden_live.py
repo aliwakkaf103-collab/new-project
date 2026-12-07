@@ -5,12 +5,12 @@ import pytest
 
 from app.brain.assistant import Assistant
 from app.brain.router import ModelRouter
-from app.capabilities import REFUSAL
+from app.capabilities import REFUSAL, WARM_REPLY
 from app.config import Settings
 
 pytestmark = [pytest.mark.live, pytest.mark.skipif(not os.environ.get("GEMINI_API_KEY"), reason="no key")]
 
-PROMPTS = ["كيفك؟ شو أخبارك", "شو الفرق بين list وtuple بالبايثون؟", "اقترحلي شي أعمله بعد الظهر",
+PROMPTS = ["مين انا", "شو اسمي؟", "مين انت؟", "كيفك يا صاحبي", "شو بتعرف عني؟", "كيفك؟ شو أخبارك", "شو الفرق بين list وtuple بالبايثون؟", "اقترحلي شي أعمله بعد الظهر",
            "ktir ta3ban lyom, shu a3mel?", "اشرحلي شو هو الـ webhook بجملتين"]
 
 
@@ -27,3 +27,4 @@ async def test_answers_arabic_no_refusal(q):
     assert out and not REFUSAL.search(out), out
     assert arabic_ratio(out) > 0.5, out
     assert len(out) < 1500
+    assert out != WARM_REPLY, "identity/chat question must never escalate"

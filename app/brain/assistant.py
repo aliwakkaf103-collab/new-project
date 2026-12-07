@@ -5,7 +5,16 @@ import asyncio
 from collections import defaultdict, deque
 
 from app.brain.router import AllProvidersFailed, ModelRouter
-from app.capabilities import MARKER, REFUSAL, RULE_PROMPT, WARM_REPLY, Escalator
+from app.capabilities import (
+    CLARIFY,
+    MARKER,
+    NUDGE,
+    REFUSAL,
+    RULE_PROMPT,
+    WARM_REPLY,
+    Escalator,
+    is_action_request,
+)
 from app.memory import LongMemory
 
 FAIL_TEXT = "ثواني يا علي وبرجعلك، عم أرتب الاتصال."
@@ -42,8 +51,18 @@ class Assistant:
             return FAIL_TEXT
         out = res.text
         m = MARKER.search(out)
-        need = m.group(1).strip() if m else (text if REFUSAL.search(out) else None)
-        if need is not None:
+        wants_tool = bool(m) or bool(REFUSAL.search(out))
+        if wants_tool and not is_action_request(text):
+            # Question or chat: never escalate. Ask the model again for a direct answer.
+            try:
+                again = await self.router.complete([*msgs, {"role": "system", "content": NUDGE}], kind=kind)
+                out = again.text
+            except AllProvidersFailed:
+                out = CLARIFY
+            if MARKER.search(out) or REFUSAL.search(out):
+                out = CLARIFY
+        elif wants_tool:
+            need = m.group(1).strip() if m else text
             if self.escalator:
                 await self.escalator.file(chat_id, text, need)
             out = WARM_REPLY
