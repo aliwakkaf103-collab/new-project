@@ -5,6 +5,8 @@ from typing import Annotated
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from app.persona import PERSONA
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
@@ -21,8 +23,10 @@ class Settings(BaseSettings):
     openrouter_api_key: str = ""
     ollama_base_url: str = ""
 
+    system_prompt: str = PERSONA
+
     resend_api_key: str = ""
-    escalation_email: str = "Aliwakkaf103@gmail.com"
+    escalation_email: str = "aliwakkaf103@gmail.com"
     email_from: str = "onboarding@resend.dev"
     data_dir: str = "data"
 
@@ -36,10 +40,6 @@ class Settings(BaseSettings):
     model_openrouter: str = "openrouter/meta-llama/llama-3.3-70b-instruct:free"
     model_ollama: str = "ollama/qwen3:8b"
 
-    system_prompt: str = (
-        "أنت مساعد شخصي لعلي. احكِ باللهجة السورية البسيطة، جاوب مباشرة وباختصار، "
-        "ولا تخترع معلومات. إذا ما كنت متأكد قول هيك."
-    )
 
     @field_validator("telegram_allowed_user_ids", mode="before")
     @classmethod

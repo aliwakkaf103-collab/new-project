@@ -7,6 +7,9 @@ requires-python = ">=3.10"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-m 'not live'"
+markers = ["live: needs real model keys"]
 
 [tool.ruff]
 line-length = 100

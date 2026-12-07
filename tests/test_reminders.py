@@ -1,0 +1,72 @@
+from datetime import datetime
+
+from app.reminders import TZ, ParsedReminder, Reminders, ReminderStore
+
+
+class FakeRouter:
+    def __init__(self, parsed):
+        self.parsed = parsed
+
+    async def complete_structured(self, messages, response_model, kind="fast", **kw):
+        self.sys = messages[0]["content"]
+        return self.parsed
+
+
+NOW = datetime(2026, 12, 7, 18, 0, tzinfo=TZ).timestamp()
+
+
+def make(parsed):
+    clock = [NOW]
+    r = Reminders(ReminderStore(), FakeRouter(parsed), clock=lambda: clock[0])
+    return r, clock
+
+
+async def test_not_a_reminder_skips_llm():
+    r, _ = make(ParsedReminder(is_reminder=True, task="x", due_iso="2026-12-08T09:00:00+03:00"))
+    assert await r.try_handle(1, "كيف الطقس؟") is None
+    assert not hasattr(r.router, "sys")
+
+
+async def test_reminder_saved_and_delivered_once():
+    r, clock = make(ParsedReminder(is_reminder=True, task="دفع فاتورة الكهربا", due_iso="2026-12-08T09:00:00+03:00"))
+    out = await r.try_handle(7, "ذكرني بكرا ٩ الصبح أدفع فاتورة الكهربا")
+    assert "2026-12-08 09:00" in out and "دفع فاتورة الكهربا" in out
+    sent = []
+
+    async def send(chat, text):
+        sent.append((chat, text))
+
+    assert await r.deliver_due(send) == 0  # not yet
+    clock[0] = datetime(2026, 12, 8, 9, 0, 5, tzinfo=TZ).timestamp()
+    assert await r.deliver_due(send) == 1 and sent == [(7, "⏰ تذكير: دفع فاتورة الكهربا")]
+    assert await r.deliver_due(send) == 0  # never twice
+
+
+async def test_past_time_rejected_and_not_stored():
+    r, _ = make(ParsedReminder(is_reminder=True, task="x", due_iso="2026-12-07T10:00:00+03:00"))
+    assert "فات" in await r.try_handle(1, "ذكرني أمس")
+    assert r.store.pending() == []
+
+
+async def test_failed_send_retries():
+    r, clock = make(ParsedReminder(is_reminder=True, task="t", due_iso="2026-12-07T19:00:00+03:00"))
+    await r.try_handle(1, "remind me at 7pm")
+    clock[0] = NOW + 3700
+    n = {"c": 0}
+
+    async def flaky(chat, text):
+        n["c"] += 1
+        if n["c"] == 1:
+            raise RuntimeError("net")
+
+    assert await r.deliver_due(flaky) == 0
+    assert await r.deliver_due(flaky) == 1
+
+
+async def test_parse_failure_falls_back_to_chat():
+    class Boom:
+        async def complete_structured(self, *a, **k):
+            raise RuntimeError("x")
+
+    r = Reminders(ReminderStore(), Boom(), clock=lambda: NOW)
+    assert await r.try_handle(1, "ذكرني بكرا") is None
