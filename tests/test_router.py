@@ -88,14 +88,14 @@ def test_new_free_providers_join_chain_only_with_credentials_and_in_order():
     from app.config import Settings
     base = build_chains(Settings(gemini_api_key="k", _env_file=None))
     assert {c.provider for c in base["fast"]} == {"gemini"}
-    s = Settings(gemini_api_key="k", groq_api_key="g", github_models_token="gh", mistral_api_key="m",
+    s = Settings(gemini_api_key="k", groq_api_key="g", github_models_token="gh",
                  cloudflare_account_id="acc", cloudflare_api_token="cf", openrouter_api_key="o", _env_file=None)
     c = build_chains(s)
     order = []
     for x in c["deep"]:
         if x.provider not in order:
             order.append(x.provider)
-    assert order == ["gemini", "groq", "github", "cloudflare", "mistral", "openrouter"]
+    assert order == ["gemini", "groq", "github", "cloudflare", "openrouter"]
     gh = next(x for x in c["fast"] if x.provider == "github")
     assert gh.kwargs["api_base"] == "https://models.github.ai/inference" and gh.model.startswith("openai/")
     cf = next(x for x in c["fast"] if x.provider == "cloudflare")

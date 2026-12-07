@@ -65,17 +65,16 @@ def build_chains(s: Settings) -> dict[str, list[Candidate]]:
     def orr(m): return many("openrouter", m, {"api_key": s.openrouter_api_key}, bool(s.openrouter_api_key))
     def ghm(m): return many("github", m, {"api_key": s.github_models_token, "api_base": "https://models.github.ai/inference"},
                             bool(s.github_models_token))
-    def mis(m): return many("mistral", m, {"api_key": s.mistral_api_key}, bool(s.mistral_api_key))
     def cfw(m): return many("cloudflare", m, {"api_key": s.cloudflare_api_token,
                                               "api_base": f"https://api.cloudflare.com/client/v4/accounts/{s.cloudflare_account_id}/ai/v1"},
                             bool(s.cloudflare_api_token and s.cloudflare_account_id))
     def oll(m): return many("ollama", m, {"api_base": s.ollama_base_url}, bool(s.ollama_base_url))
 
     deep = (gem(s.model_gemini_deep) + groq(s.model_groq_deep) + ghm(s.model_github_deep) + cfw(s.model_cloudflare_deep)
-            + mis(s.model_mistral_deep) + orr(s.model_openrouter) + oll(s.model_ollama))
+            + orr(s.model_openrouter) + oll(s.model_ollama))
     return {
         "fast": (gem(s.model_gemini_fast) + groq(s.model_groq_fast) + ghm(s.model_github_fast)
-                 + cfw(s.model_cloudflare_fast) + mis(s.model_mistral_fast) + orr(s.model_openrouter) + oll(s.model_ollama)),
+                 + cfw(s.model_cloudflare_fast) + orr(s.model_openrouter) + oll(s.model_ollama)),
         "deep": deep,
         "code": deep,
         # Vision: Gemini only for now (others vary by model); Ollama vision added later.
