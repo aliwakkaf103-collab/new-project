@@ -92,7 +92,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     app = FastAPI(title="new-project", lifespan=lifespan)
 
     @app.get("/health")
-    async def health():
+    async def health_endpoint():
         return {"status": "ok", "env": s.app_env,
                 "providers": {k: router.available(k) for k in ("fast", "deep")},
                 "telegram": bot is not None}
