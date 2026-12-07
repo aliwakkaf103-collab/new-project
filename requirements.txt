@@ -19,3 +19,4 @@ python-pptx>=1.0
 pillow>=10
 cryptography>=43
 fastmcp>=3.0
+e2b-code-interpreter>=1.0

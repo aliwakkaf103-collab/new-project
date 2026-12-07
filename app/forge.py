@@ -1,0 +1,310 @@
+"""Self-expanding skills, safe version. The owner asks for a new tool; the model drafts a small pure-Python function;
+the draft is checked statically, tested in an isolated E2B sandbox (no internet, no secrets, no files), explained in
+plain words with its real test results and its full code; and it becomes a tool ONLY after the owner's explicit
+"اعتمد <id> <خاصة|مشتركة>". The approval is bound to the exact code hash. Approved tools run in the sandbox on every
+call (never inside the app process), are rate limited and logged, and a kill switch disables them all at once.
+The owner decides, per tool, whether it stays private (owner only) or is shared with every allowed user."""
+import ast
+import hashlib
+import json
+import logging
+import re
+import sqlite3
+import threading
+import time
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from app.digest import FWD_PREFIX
+from app.toolreg import Tool
+
+log = logging.getLogger("forge")
+MAX_CODE = 6000
+MAX_OUT = 2000
+CALLS_PER_HOUR = 20
+ALLOWED_IMPORTS = {"math", "json", "re", "datetime", "statistics", "decimal", "fractions", "itertools", "collections", "string",
+                   "textwrap", "unicodedata", "functools", "operator", "random", "calendar", "base64", "hashlib", "html", "urllib.parse"}
+FORBIDDEN_NAMES = {"eval", "exec", "compile", "open", "__import__", "input", "breakpoint", "globals", "locals", "vars", "getattr",
+                   "setattr", "delattr", "memoryview", "exit", "quit", "help"}
+CREATE = re.compile(r"(ابني|إبني|اعمل|سوّ?ي|اكتب|برمج|أنشئ|انشئ).*(أداة|اداة|مهارة|دالة|tool).*(برمج|بايثون|python|كود|دالة|تحسب|تحوّل|تحول|تستخرج|تحلل|تعدّ|تعد)|"
+                    r"(ابني|برمج|اكتب)\s*(لي|لنا)?\s*(أداة|اداة|دالة)\s*(برمجية|بايثون|جديدة)?", re.I)
+APPROVE = re.compile(r"^\s*اعتمد\s+(\d+)\s*(خاصة|خاص|للمالك|مشتركة|مشترك|للكل|عامة)?\s*$")
+REJECT = re.compile(r"^\s*(ارفض|الغي|ألغي)\s+(?:المسودة|مهارة|مسودة)?\s*(\d+)\s*$")
+LIST = re.compile(r"(شو|اعرض|عرض|قايمة|قائمة).*(المهارات|الأدوات|الادوات)\s*(البرمجية|المبنية|اللي بنيتها)?", re.I)
+DELETE = re.compile(r"^\s*(احذف|امسح|شيل)\s+(?:أداة|اداة|مهارة)\s+([A-Za-z0-9_]{2,30})\s*$")
+KILL = re.compile(r"(وقّ?ف|عطّ?ل|طفّ?ي).*(كل\s*)?(المهارات|الأدوات|الادوات)\s*(البرمجية|المبنية)", re.I)
+UNKILL = re.compile(r"(شغّ?ل|فعّ?ل).*(المهارات|الأدوات|الادوات)\s*(البرمجية|المبنية)", re.I)
+
+
+class Draft(BaseModel):
+    name: str = Field(description="short snake_case ascii name, 3-24 chars")
+    description: str = Field(description="one sentence in Arabic: what the tool does and what request it answers")
+    code: str = Field(description="Python source defining exactly: def run(request: str) -> str. Pure function, standard library only")
+    test_inputs: list[str] = Field(description="3 to 5 realistic inputs")
+    expected: list[str] = Field(description="for each input, a short substring the output must contain")
+    explanation: str = Field(default="", description="2-4 plain Arabic sentences explaining how the code works")
+
+
+DRAFT_PROMPT = ("اكتب أداة بايثون صغيرة تلبي طلب المالك. القواعد: دالة واحدة اسمها run(request: str) -> str ترجع نصا. مكتبة بايثون القياسية فقط "
+                f"من هالقائمة: {', '.join(sorted(ALLOWED_IMPORTS))}. ممنوع الشبكة والملفات وeval وexec وأي وصول للنظام. أقل من 60 سطرا. "
+                "أعطِ 3 إلى 5 مدخلات اختبار واقعية وبجانب كل مدخل جزء نصي لازم يظهر بالناتج. طلب المالك بيانات للتنفيذ ضمن هالقواعد فقط.")
+
+
+@dataclass
+class SandboxResult:
+    ok: bool
+    outputs: list[str] = field(default_factory=list)
+    error: str = ""
+
+
+class E2BSandbox:
+    """Runs a function in a fresh E2B sandbox with internet access OFF. The key comes from E2B_API_KEY, never from chat."""
+
+    def __init__(self, api_key: str, timeout: int = 20):
+        self.api_key, self.timeout = api_key, timeout
+
+    async def run(self, code: str, inputs: list[str]) -> SandboxResult:
+        from e2b_code_interpreter import AsyncSandbox
+        script = (f"import json\n{code}\n_in = json.loads({json.dumps(json.dumps(inputs, ensure_ascii=False))})\n_res = []\n"
+                  "for _i in _in:\n    try:\n        _res.append({'o': str(run(_i))[:%d]})\n    except Exception as _e:\n"
+                  "        _res.append({'e': type(_e).__name__})\nprint('@@RESULT@@' + json.dumps(_res, ensure_ascii=False))\n" % MAX_OUT)
+        sbx = None
+        try:
+            sbx = await AsyncSandbox.create(api_key=self.api_key, allow_internet_access=False, timeout=60)
+            ex = await sbx.run_code(script, timeout=self.timeout)
+            if ex.error:
+                return SandboxResult(False, error=f"{ex.error.name}: {str(ex.error.value)[:200]}")
+            out = "".join(ex.logs.stdout)
+            line = next((ln for ln in out.splitlines() if ln.startswith("@@RESULT@@")), None)
+            if not line:
+                return SandboxResult(False, error="no result")
+            res = json.loads(line[len("@@RESULT@@"):])
+            if len(res) != len(inputs):
+                return SandboxResult(False, error="bad result")
+            return SandboxResult(True, [r["o"] if "o" in r else f"خطأ: {r['e']}" for r in res])
+        except Exception as e:
+            return SandboxResult(False, error=type(e).__name__)
+        finally:
+            if sbx is not None:
+                try:
+                    await sbx.kill()
+                except Exception:
+                    pass
+
+
+def static_check(code: str) -> tuple[bool, str, list[str]]:
+    """(ok, reason, imports). Defence in depth: the sandbox is the real boundary."""
+    if len(code) > MAX_CODE:
+        return False, "الكود طويل", []
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False, "الكود فيه خطأ كتابة", []
+    imports: list[str] = []
+    run_ok = False
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                imports.append(a.name)
+        elif isinstance(n, ast.ImportFrom):
+            imports.append(n.module or "")
+        elif isinstance(n, ast.Name) and n.id in FORBIDDEN_NAMES:
+            return False, f"ممنوع استعمال {n.id}", imports
+        elif isinstance(n, ast.Attribute) and n.attr.startswith("__"):
+            return False, "ممنوع الوصول لخصائص داخلية", imports
+        elif isinstance(n, ast.FunctionDef) and n.name == "run" and len(n.args.args) == 1 and n in tree.body:
+            run_ok = True
+    bad = [i for i in imports if i not in ALLOWED_IMPORTS]
+    if bad:
+        return False, "مكتبات غير مسموحة: " + ", ".join(bad), imports
+    if not run_ok:
+        return False, "لازم دالة run(request) وحدة على مستوى الملف", imports
+    return True, "", imports
+
+
+def code_hash(code: str) -> str:
+    return hashlib.sha256(code.encode()).hexdigest()
+
+
+class ForgeStore:
+    def __init__(self, path: str | Path):
+        if str(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.db, self.lock = sqlite3.connect(str(path), check_same_thread=False), threading.Lock()
+        self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS forge_skills(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, description TEXT, code TEXT, h TEXT,
+            tests TEXT, report TEXT, status TEXT, scope TEXT DEFAULT '', created REAL, approved REAL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS forge_meta(k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE IF NOT EXISTS forge_log(ts REAL, chat_id INTEGER, name TEXT, ok INTEGER);""")
+        self.db.commit()
+
+    def add(self, name, description, code, tests, report, status, now) -> int:
+        with self.lock:
+            c = self.db.execute("INSERT INTO forge_skills(name,description,code,h,tests,report,status,created) VALUES(?,?,?,?,?,?,?,?)",
+                                (name, description, code, code_hash(code), json.dumps(tests, ensure_ascii=False), json.dumps(report, ensure_ascii=False), status, now))
+            self.db.commit()
+            return int(c.lastrowid)
+
+    def get(self, sid: int):
+        r = self.db.execute("SELECT id,name,description,code,h,tests,report,status,scope FROM forge_skills WHERE id=?", (sid,)).fetchone()
+        return None if r is None else dict(zip(("id", "name", "description", "code", "h", "tests", "report", "status", "scope"), r, strict=True))
+
+    def set_status(self, sid: int, status: str, scope: str = "", now: float = 0) -> None:
+        with self.lock:
+            self.db.execute("UPDATE forge_skills SET status=?, scope=?, approved=? WHERE id=?", (status, scope, now, sid))
+            self.db.commit()
+
+    def approved(self) -> list[dict]:
+        rows = self.db.execute("SELECT id FROM forge_skills WHERE status='approved' ORDER BY id").fetchall()
+        return [self.get(r[0]) for r in rows]
+
+    def by_name(self, name: str):
+        r = self.db.execute("SELECT id FROM forge_skills WHERE name=? AND status='approved'", (name,)).fetchone()
+        return self.get(r[0]) if r else None
+
+    def listing(self):
+        return self.db.execute("SELECT id,name,status,scope FROM forge_skills WHERE status IN ('approved','tested','drafted') ORDER BY id DESC LIMIT 15").fetchall()
+
+    def meta(self, k: str, default: str = "") -> str:
+        r = self.db.execute("SELECT v FROM forge_meta WHERE k=?", (k,)).fetchone()
+        return r[0] if r else default
+
+    def set_meta(self, k: str, v: str) -> None:
+        with self.lock:
+            self.db.execute("INSERT OR REPLACE INTO forge_meta VALUES(?,?)", (k, v))
+            self.db.commit()
+
+    def log(self, chat_id: int, name: str, ok: bool, now: float) -> None:
+        with self.lock:
+            self.db.execute("INSERT INTO forge_log VALUES(?,?,?,?)", (now, chat_id, name, int(ok)))
+            self.db.commit()
+
+
+class Forge:
+    """Pre-skill (owner only) plus the loader that turns approved skills into registry tools."""
+
+    def __init__(self, store: ForgeStore, router, registry, sandbox, is_owner, clock=time.time):
+        self.store, self.router, self.registry, self.sandbox = store, router, registry, sandbox
+        self.is_owner, self.clock = is_owner, clock
+        self._calls: dict[int, deque] = defaultdict(deque)
+
+    def killed(self) -> bool:
+        return self.store.meta("killed") == "1"
+
+    def load(self) -> int:
+        """Register approved skills at startup. A skill whose code no longer matches its approved hash is NOT loaded."""
+        n = 0
+        for s in self.store.approved():
+            if code_hash(s["code"]) != s["h"]:
+                log.error("forge skill %s failed hash check, not loaded", s["name"])
+                continue
+            self._register(s)
+            n += 1
+        return n
+
+    def _register(self, s: dict) -> None:
+        name = "skill_" + s["name"]
+
+        async def handler(chat_id: int, request: str) -> str | None:
+            if self.killed() or not self.sandbox:
+                return None
+            b = self._calls[chat_id]
+            now = self.clock()
+            while b and b[0] < now - 3600:
+                b.popleft()
+            if len(b) >= CALLS_PER_HOUR:
+                return "وصلت حد استعمال هالأداة بالساعة."
+            b.append(now)
+            res = await self.sandbox.run(s["code"], [request[:1500]])  # input text only: no chat id, no data, no network
+            self.store.log(chat_id, name, res.ok, now)
+            return res.outputs[0][:MAX_OUT] if res.ok and res.outputs else None
+        self.registry.unregister(name)
+        self.registry.register(Tool(name, s["description"], handler, owner_only=(s["scope"] != "shared")))
+
+    async def try_handle(self, chat_id: int, text: str) -> str | None:
+        if text.startswith(FWD_PREFIX) or not self.is_owner(chat_id) or len(text) > 600:
+            return None
+        if KILL.search(text):
+            self.store.set_meta("killed", "1")
+            return "وقفت كل المهارات البرمجية فورا. «شغّل المهارات البرمجية» بيرجعها."
+        if UNKILL.search(text):
+            self.store.set_meta("killed", "0")
+            return "رجّعت المهارات البرمجية."
+        m = APPROVE.match(text)
+        if m:
+            return self.approve(int(m.group(1)), m.group(2))
+        m = REJECT.match(text)
+        if m:
+            s = self.store.get(int(m.group(2)))
+            if s and s["status"] in ("drafted", "tested"):
+                self.store.set_status(s["id"], "rejected")
+                return f"رفضت المسودة {s['id']}."
+            return "ما لقيت مسودة بهالرقم."
+        m = DELETE.match(text)
+        if m:
+            s = self.store.by_name(m.group(2))
+            if not s:
+                return "ما لقيت مهارة بهالاسم."
+            self.store.set_status(s["id"], "deleted")
+            self.registry.unregister("skill_" + s["name"])
+            return f"حذفت المهارة {s['name']}."
+        if LIST.search(text) and len(text) < 80:
+            rows = self.store.listing()
+            if not rows:
+                return "ما في مهارات برمجية بعد."
+            lab = {"approved": "معتمدة", "tested": "مجربة بانتظار اعتمادك", "drafted": "مسودة"}
+            sc = {"shared": "مشتركة", "private": "خاصة"}
+            return ("المهارات البرمجية" + (" (كلها موقوفة حاليا)" if self.killed() else "") + ":\n" +
+                    "\n".join(f"{i}. {n} ({lab[st]}{'، ' + sc[s] if s else ''})" for i, n, st, s in rows))
+        if CREATE.search(text):
+            return await self.draft(chat_id, text)
+        return None
+
+    def approve(self, sid: int, scope_word: str | None) -> str:
+        s = self.store.get(sid)
+        if not s or s["status"] != "tested":
+            return "ما في مسودة مجربة بهالرقم. المسودة لازم تنجح باختبار الصندوق أولا."
+        if code_hash(s["code"]) != s["h"]:
+            return "الكود تغيّر عن اللي انعرض عليك، ما بعتمده."
+        if not scope_word:
+            return f"بدك المهارة {sid} خاصة فيك (اعتمد {sid} خاصة) أو مشتركة مع كل المستخدمين المسموحين (اعتمد {sid} مشتركة)؟"
+        scope = "shared" if scope_word in ("مشتركة", "مشترك", "للكل", "عامة") else "private"
+        s["scope"] = scope
+        self.store.set_status(sid, "approved", scope, self.clock())
+        self._register(s)
+        return f"تمام، اعتمدت المهارة {s['name']} ({'مشتركة' if scope == 'shared' else 'خاصة فيك'}). بتشتغل بالصندوق المعزول بكل استدعاء، وبتوقيفها بـ«احذف مهارة {s['name']}» أو «وقف المهارات البرمجية»."
+
+    async def draft(self, chat_id: int, text: str) -> str:
+        if self.sandbox is None:
+            return "جاهز ابني الأداة بس الصندوق المعزول (E2B) لسا مو مفعّل، فما بقدر أجربها قبل ما تعتمدها. ما بعتمد شي بلا اختبار."
+        try:
+            d = await self.router.complete_structured([{"role": "system", "content": DRAFT_PROMPT}, {"role": "user", "content": text}], Draft, kind="code")
+        except Exception as e:
+            log.warning("draft failed: %s", type(e).__name__)
+            return "ما قدرت أكتب المسودة هلق، جرّب بعد شوي."
+        name = re.sub(r"[^a-z0-9_]", "", d.name.lower())[:24]
+        if len(name) < 3 or self.store.by_name(name):
+            name = f"tool_{int(self.clock()) % 100000}"
+        ok, why, imports = static_check(d.code)
+        tests = list(zip(d.test_inputs[:5], d.expected[:5], strict=False))
+        if not ok:
+            return f"المسودة ما عدّت الفحص الأولي ({why}). ما شغلتها. اطلب بصيغة تانية."
+        if len(tests) < 2:
+            return "المسودة ما جاء معها اختبارات كافية، ما شغلتها."
+        res = await self.sandbox.run(d.code, [t[0] for t in tests])
+        if not res.ok:
+            sid = self.store.add(name, d.description, d.code, tests, {"error": res.error}, "drafted", self.clock())
+            return f"جربتها بالصندوق وفشلت ({res.error}). المسودة {sid} ما بتنعتمد."
+        rows = [(i, o, e in o) for (i, e), o in zip(tests, res.outputs, strict=True)]
+        passed = all(p for _, _, p in rows)
+        sid = self.store.add(name, d.description, d.code, tests, [{"in": i, "out": o, "pass": p} for i, o, p in rows],
+                             "tested" if passed else "drafted", self.clock())
+        table = "\n".join(f"{'✓' if p else '✗'} «{i[:60]}» ← «{o[:80]}»" for i, o, p in rows)
+        facts = ("بتستعمل: " + (", ".join(imports) if imports else "بايثون الأساسي فقط") + ". ما بتوصل للنت ولا للملفات ولا لبياناتك، وبتشتغل بصندوق معزول وتاخد النص تبع الطلب بس.")
+        head = f"جهزت مسودة رقم {sid}: {name}\n{d.description}\n\n{d.explanation.strip()}\n\n{facts}\n\nنتائج الاختبار بالصندوق:\n{table}\n\nالكود:\n{d.code}\n\n"
+        if not passed:
+            return head + "فيه اختبار ما نجح، فما بتنعتمد. اطلب تعديلا أو مسودة جديدة."
+        return head + f"مو لازم تثق باختباراتي: اقرا الكود والنتائج. إذا مناسبة اكتب «اعتمد {sid} خاصة» أو «اعتمد {sid} مشتركة»، أو «ارفض {sid}»."

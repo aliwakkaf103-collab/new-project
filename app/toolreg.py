@@ -44,16 +44,25 @@ class ToolRegistry:
         self._tools: dict[str, Tool] = {}
         self.is_owner = is_owner or (lambda chat_id: True)
         self.mcp = FastMCP("assistant-tools")
+        self._mcp_names: set[str] = set()
 
     def register(self, tool: Tool) -> None:
         if tool.name in self._tools:
             raise ValueError(f"duplicate tool {tool.name}")
         self._tools[tool.name] = tool
+        if tool.name in self._mcp_names:  # re-registered after unregister: the MCP entry looks the tool up live
+            return
+        self._mcp_names.add(tool.name)
+        name = tool.name
 
         async def fn(request: str) -> str:
-            return await self._invoke(tool, request)
+            t = self._tools.get(name)  # looked up at call time so unregister() takes effect at once
+            return await self._invoke(t, request) if t else "الأداة غير متاحة."
         fn.__name__ = tool.name
         self.mcp.tool(name=tool.name, description=tool.description)(fn)
+
+    def unregister(self, name: str) -> bool:
+        return self._tools.pop(name, None) is not None
 
     def allowed(self, chat_id: int) -> list[Tool]:
         return [t for t in self._tools.values() if not t.owner_only or self.is_owner(chat_id)]

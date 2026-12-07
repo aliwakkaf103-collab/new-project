@@ -12,7 +12,7 @@ from aiogram.types import BufferedInputFile, Message
 
 from app.brain.assistant import Assistant
 from app.conversation import Batcher
-from app.digest import Collector, origin_label
+from app.digest import FWD_PREFIX, Collector, origin_label
 from app.voice import should_speak
 
 log = logging.getLogger("telegram")
@@ -157,7 +157,7 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
         task = asyncio.create_task(keep_typing(m.bot, m.chat.id, stop))
         try:
             if len(lines) == 1 or digest is None:
-                answer = await reply_to(m, "(رسالة محوّلة) " + "\n".join(lines))
+                answer = await reply_to(m, FWD_PREFIX + "\n".join(lines))
             else:
                 answer = await digest.run(m.chat.id, lines)
         except Exception:

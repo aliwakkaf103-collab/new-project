@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     telegram_admin_user_id: int = 0  # the owner; always allowed, only one who manages the whitelist. 0 = first allowed id
     admin_api_token: str = ""  # enables /admin/status and /admin/ask; 64 random chars, never in code
     resend_api_key: str = ""
+    e2b_api_key: str = ""
     escalation_email: str = "aliwakkaf103@gmail.com"
     email_from: str = "onboarding@resend.dev"
     data_dir: str = "data"

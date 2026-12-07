@@ -5,6 +5,7 @@ import asyncio
 
 from app.profiles import clean_name
 
+FWD_PREFIX = "(رسالة محوّلة) "
 MAX_ITEMS = 200
 MAX_ITEM_CHARS = 1500
 MAX_TOTAL_CHARS = 45000

@@ -23,6 +23,7 @@ from app.docs import DocReader, gemini_native
 from app.expiry import Expiry, ExpiryStore
 from app.extras import Actionable, CouncilSkill, NotesSkill, NotesStore, SkillsSkill, SkillStore
 from app.focus import Focus, FocusStore
+from app.forge import E2BSandbox, Forge, ForgeStore
 from app.hooks import Hooks, HookStore, build_hooks_router
 from app.images import Images
 from app.ledger import Ledger, LedgerStore
@@ -82,7 +83,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     hooks = Hooks(HookStore(f"{s.data_dir}/app.db"), router, reminders, notes_store, lambda cid: cid in allow.ids, s.public_base_url)
     whitelist = WhitelistSkill(allow)
     tools = build_tools(profiles, reminders, alerts, focus, notes_store, gold, researcher, router, whitelist)
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry])
+    sandbox = E2BSandbox(s.e2b_api_key) if s.e2b_api_key else None
+    forge = Forge(ForgeStore(f"{s.data_dir}/app.db"), router, tools, sandbox, profiles.is_owner)
+    forge.load()
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, forge, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry])
     assistant.convlog = convlog
     voice_engine = Voice(s.data_dir, s.gemini_api_key, s.stt_model, groq_api_key=s.groq_api_key)
     dp = build_dispatcher(assistant, allow, router.stats,
@@ -185,7 +189,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
 
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.13", convlog=convlog))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.14", convlog=convlog))
 
     return app
 

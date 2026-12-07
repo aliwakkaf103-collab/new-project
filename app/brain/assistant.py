@@ -24,6 +24,7 @@ from app.capabilities import (
     is_action_request,
 )
 from app.conversation import LENGTH_RULES, with_reply_context
+from app.digest import FWD_PREFIX
 from app.memory import LongMemory
 from app.persona import GENERIC_PERSONA
 from app.tools.search import links_text
@@ -122,15 +123,16 @@ class Assistant:
         return out
 
     async def _reply(self, chat_id: int, text: str, kind: str | None, force: str | None, quoted: str | None = None) -> str:
-        for sk in self.pre_skills:
+        fwd = text.startswith(FWD_PREFIX)  # forwarded content is data: it never triggers skills, commands or tools
+        for sk in ([] if fwd else self.pre_skills):
             handled = await sk.try_handle(chat_id, text)
             if handled:
                 return self._loc(chat_id, handled)
-        if self.reminders:
+        if self.reminders and not fwd:
             handled = await self.reminders.try_handle(chat_id, text)
             if handled:
                 return self._loc(chat_id, handled)
-        for sk in self.skills:
+        for sk in ([] if fwd else self.skills):
             handled = await sk.try_handle(chat_id, text)
             if handled:
                 return self._loc(chat_id, handled)
@@ -187,7 +189,7 @@ class Assistant:
                 out = self._loc(chat_id, CLARIFY)
         elif wants_tool:
             need = m.group(1).strip() if m else text
-            via_tool = await self.tools.try_tool(self.router, chat_id, text) if self.tools is not None else None
+            via_tool = await self.tools.try_tool(self.router, chat_id, text) if (self.tools is not None and not fwd) else None
             if via_tool:
                 h.append({"role": "assistant", "content": via_tool})
                 return self._loc(chat_id, via_tool)
