@@ -99,6 +99,7 @@ class ModelRouter:
         self.usage_tokens: dict[str, int] = defaultdict(int)
         self.failures: dict[str, int] = defaultdict(int)
         self.warn_at = warn_at or {}
+        self.fail_streak = 0  # consecutive requests where every provider failed (health monitor)
         self.last: Result | None = None  # the model that produced the most recent answer
 
     @classmethod
@@ -172,12 +173,14 @@ class ModelRouter:
             self.usage_tokens[c.key] += tokens
             res = Result(text, c.model, c.provider, usage={"total_tokens": tokens})
             self.last = res
+            self.fail_streak = 0
             if use_cache:
                 if len(self._cache) >= self._cache_size:
                     self._cache.pop(next(iter(self._cache)))
                 self._cache[ck] = res
             self._check_quota(c.key)
             return res
+        self.fail_streak += 1
         raise AllProvidersFailed(errors)
 
     async def complete_structured(self, messages: list[dict], response_model: type, kind: str = "fast",

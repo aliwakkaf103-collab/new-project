@@ -51,6 +51,21 @@ async def gemini_stt(data: bytes, mime: str, api_key: str, model: str, retries: 
     raise RuntimeError(f"stt failed: {type(last).__name__}")
 
 
+async def groq_whisper(data: bytes, mime: str, api_key: str, model: str = "whisper-large-v3-turbo",
+                       transport=None) -> str:
+    """Free fallback STT (Groq-hosted Whisper) for when Gemini audio is down or out of quota."""
+    import httpx
+    ext = "ogg" if "ogg" in mime or "opus" in mime else mime.split("/")[-1] or "ogg"
+    async with httpx.AsyncClient(timeout=60, transport=transport) as c:
+        r = await c.post("https://api.groq.com/openai/v1/audio/transcriptions",
+                         headers={"Authorization": f"Bearer {api_key}"},
+                         files={"file": (f"voice.{ext}", data, mime)},
+                         data={"model": model, "language": "ar", "response_format": "text"})
+    if r.status_code != 200:
+        raise RuntimeError(f"groq stt http {r.status_code}")
+    return r.text.strip()
+
+
 async def edge_tts_mp3(text: str, voice: str, path: Path) -> None:
     import edge_tts
     await edge_tts.Communicate(text, voice).save(str(path))
@@ -70,16 +85,25 @@ async def to_ogg_opus(src: Path, dst: Path) -> None:
 
 class Voice:
     def __init__(self, data_dir: str, api_key: str = "", stt_model: str = "gemini-3.5-flash",
-                 stt_fn=None, tts_fn=None, convert_fn=None, voice: str = VOICE):
+                 stt_fn=None, tts_fn=None, convert_fn=None, voice: str = VOICE,
+                 fallback_stt_fn=None, groq_api_key: str = ""):
         self.dir = Path(data_dir) / "tts_cache"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.api_key, self.stt_model, self.voice = api_key, stt_model, voice
         self.stt_fn = stt_fn or gemini_stt
         self.tts_fn = tts_fn or edge_tts_mp3
         self.convert_fn = convert_fn or to_ogg_opus
+        self.groq_api_key = groq_api_key
+        self.fallback_stt_fn = fallback_stt_fn or (groq_whisper if groq_api_key else None)
 
     async def transcribe(self, data: bytes, mime: str = "audio/ogg") -> str:
-        return await self.stt_fn(data, mime, self.api_key, self.stt_model)
+        try:
+            return await self.stt_fn(data, mime, self.api_key, self.stt_model)
+        except Exception as e:
+            if not self.fallback_stt_fn:
+                raise
+            log.warning("primary stt failed (%s), trying whisper fallback", type(e).__name__)
+            return await self.fallback_stt_fn(data, mime, self.groq_api_key)
 
     async def synthesize(self, text: str) -> bytes | None:
         """OGG/Opus bytes for Telegram, or None if TTS is down (caller then sends text only)."""

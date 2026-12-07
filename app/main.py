@@ -21,6 +21,7 @@ from app.images import Images
 from app.logging_setup import setup_logging
 from app.memory import LongMemory, build_mem0
 from app.memory_cmds import MemoryCommands
+from app.ops import Health
 from app.reminders import Reminders, ReminderStore
 from app.tools.gold import GoldSkill
 from app.tools.mail import EnvMailCredentials, MailSkill
@@ -49,17 +50,18 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         skills.insert(0, mail)
     expiry = Expiry(ExpiryStore(f"{s.data_dir}/app.db"), router, gemini_native, s.gemini_api_key, s.stt_model)
     brief = Brief(BriefStore(f"{s.data_dir}/app.db"), gold, mail, reminders.store, alerts.store)
+    health = Health(router, s.data_dir, list(s.telegram_allowed_user_ids))
     prefs = PrefStore(f"{s.data_dir}/prefs.json")
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, pre_skills=[MemoryCommands(memory), PrefSkill(prefs), alerts, brief, expiry])
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, pre_skills=[MemoryCommands(memory), PrefSkill(prefs), health, alerts, brief, expiry])
     dp = build_dispatcher(assistant, s.telegram_allowed_user_ids, router.stats,
-                          Voice(s.data_dir, s.gemini_api_key, s.stt_model),
+                          Voice(s.data_dir, s.gemini_api_key, s.stt_model, groq_api_key=s.groq_api_key),
                           DocReader(router, s.gemini_api_key, s.stt_model), expiry, Images(router))
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        loop_task = alert_task = brief_task = expiry_task = None
+        loop_task = alert_task = brief_task = expiry_task = health_task = None
         if bot is not None:
             async def send(chat_id: int, text: str):
                 await bot.send_message(chat_id, text)
@@ -67,6 +69,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             alert_task = asyncio.create_task(alerts.run_forever(send))
             brief_task = asyncio.create_task(brief.run_forever(send))
             expiry_task = asyncio.create_task(expiry.run_forever(send))
+            health_task = asyncio.create_task(health.run_forever(send))
         if bot is not None and s.public_base_url:
             await bot.set_webhook(f"{s.public_base_url.rstrip('/')}/telegram/webhook",
                                   secret_token=s.telegram_webhook_secret or None,
@@ -81,6 +84,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             brief_task.cancel()
         if expiry_task:
             expiry_task.cancel()
+        if health_task:
+            health_task.cancel()
         if bot is not None:
             await bot.session.close()
 

@@ -44,8 +44,8 @@ class Settings(BaseSettings):
     # pro-latest has no free quota.
     model_gemini_fast: str = "gemini/gemini-flash-lite-latest,gemini/gemini-3.5-flash"
     model_gemini_deep: str = "gemini/gemini-3.5-flash,gemini/gemini-flash-latest,gemini/gemini-flash-lite-latest"
-    model_groq_fast: str = "groq/openai/gpt-oss-20b,groq/qwen/qwen3.8-27b"
-    model_groq_deep: str = "groq/openai/gpt-oss-120b,groq/qwen/qwen3.8-27b"
+    model_groq_fast: str = "groq/openai/gpt-oss-20b,groq/qwen/qwen3.8-27b,groq/allam-2-7b"
+    model_groq_deep: str = "groq/openai/gpt-oss-120b,groq/qwen/qwen3.8-27b,groq/allam-2-7b"
     model_openrouter: str = "openrouter/openrouter/free"
     # OpenAI-compatible endpoints go through LiteLLM's openai/ prefix with an api_base (ids are env-overridable).
     model_github_fast: str = "openai/openai/gpt-4.1-mini"

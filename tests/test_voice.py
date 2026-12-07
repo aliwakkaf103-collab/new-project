@@ -90,3 +90,30 @@ async def test_live_roundtrip_tts_then_stt(tmp_path):
     heard = await v.transcribe(ogg)
     print(heard)
     assert "اجتماع" in heard or "الاجتماع" in heard
+
+
+async def test_stt_falls_back_to_whisper(tmp_path):
+    async def bad(*a): raise RuntimeError("503")
+    async def wh(d, m, k): return f"w:{k}"
+    v = Voice(str(tmp_path), "k", "m", stt_fn=bad, fallback_stt_fn=wh, groq_api_key="gk")
+    assert await v.transcribe(b"x") == "w:gk"
+    import pytest
+    with pytest.raises(RuntimeError):
+        await Voice(str(tmp_path), "k", "m", stt_fn=bad).transcribe(b"x")
+
+
+async def test_groq_whisper_request_shape():
+    import httpx
+
+    from app.voice import groq_whisper
+    seen = {}
+
+    def h(req):
+        seen["auth"], seen["url"], seen["body"] = req.headers["authorization"], str(req.url), req.read()
+        return httpx.Response(200, text=" كيفك \n")
+    assert await groq_whisper(b"abc", "audio/ogg", "gk", transport=httpx.MockTransport(h)) == "كيفك"
+    assert seen["auth"] == "Bearer gk" and "audio/transcriptions" in seen["url"] and b"whisper-large-v3-turbo" in seen["body"]
+    bad = httpx.MockTransport(lambda r: httpx.Response(429))
+    import pytest
+    with pytest.raises(RuntimeError):
+        await groq_whisper(b"a", "audio/ogg", "gk", transport=bad)
