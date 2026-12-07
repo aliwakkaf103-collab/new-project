@@ -65,7 +65,7 @@ async def keep_typing(bot: Any, chat_id: int, stop: asyncio.Event, interval: flo
             pass
 
 
-def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None) -> Router:
+def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None) -> Router:
     r = Router()
     allowed = allowed_ids.ids if hasattr(allowed_ids, "ids") else set(allowed_ids)  # live set: whitelist edits apply at once
     batcher = Batcher()
@@ -88,10 +88,17 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
         if ogg:
             await m.answer_voice(BufferedInputFile(ogg, filename="reply.ogg"))
 
+    def seen(m: Message) -> None:
+        if profiles is not None and m.from_user is not None:
+            profiles.seen(m.chat.id, m.from_user.first_name)
+
+    def loc(m: Message, s: str) -> str:
+        return profiles.localize(m.chat.id, s) if profiles is not None else s
+
     async def maybe_sample(m: Message) -> None:
         prefs = getattr(assistant, "prefs", None)
         if voice is not None and prefs is not None and prefs.sample.pop(m.chat.id, False):
-            await speak(m, "هيك صوتي الجديد يا علي. شو رأيك فيه؟")
+            await speak(m, loc(m, "هيك صوتي الجديد يا علي. شو رأيك فيه؟"))
 
     async def guard_secret(m: Message, text: str | None) -> bool:
         """Key intake and key commands. A message holding a key is deleted FIRST, before validation, before anything
@@ -118,7 +125,8 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
 
     @r.message(Command("start"))
     async def start(m: Message):
-        await m.answer("أهلين علي، أنا جاهز. اكتب أي شي.")
+        seen(m)
+        await m.answer(loc(m, "أهلين علي، أنا جاهز. اكتب أي شي."))
 
     @r.message(Command("reset"))
     async def reset(m: Message):
@@ -136,6 +144,7 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
 
     @r.message(F.text)
     async def text(m: Message):
+        seen(m)
         if await guard_secret(m, m.text):
             return
         merged = await batcher.submit(m.chat.id, m.text)
@@ -162,6 +171,7 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
 
     @r.message(F.voice)
     async def on_voice(m: Message):
+        seen(m)
         if voice is None:
             await m.answer("وصلتني رسالتك الصوتية، بس الصوت لسا ما اشتغل عندي، اكتبلي هلق.")
             return
@@ -191,6 +201,7 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
 
     @r.message(F.document | F.photo)
     async def on_file(m: Message):
+        seen(m)
         if docs is None:
             await m.answer("وصلني الملف بس قراءة الملفات لسا ما اشتغلت عندي.")
             return
@@ -234,9 +245,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     return r
 
 
-def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None) -> Dispatcher:
+def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None) -> Dispatcher:
     dp = Dispatcher()
-    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable))
+    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles))
     return dp
 
 

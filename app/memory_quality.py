@@ -23,9 +23,11 @@ def norm(t: str) -> str:
     return re.sub(r"[\W_]+", " ", normalize_ar(t)).strip().lower()
 
 
-def make_summarizer(router):
-    async def summarize(items: list[str]) -> str:
-        msgs = [{"role": "system", "content": SUMMARY_RULES}, {"role": "user", "content": "\n".join(f"- {i}" for i in items)}]
+def make_summarizer(router, profiles=None):
+    async def summarize(items: list[str], chat_id: int | None = None) -> str:
+        rules = SUMMARY_RULES if profiles is None or chat_id is None else profiles.localize(chat_id, SUMMARY_RULES)
+        msgs = [{"role": "system", "content": rules}, {"role": "user", "content": "\n".join(f"- {i}" for i in items)}]
         res = await router.complete(msgs, kind="deep")
         return res.text.strip()
+    summarize.per_user = True
     return summarize

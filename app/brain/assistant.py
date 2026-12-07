@@ -16,6 +16,7 @@ from app.capabilities import (
     NUDGE,
     REFUSAL,
     RULE_PROMPT,
+    RULE_PROMPT_GENERIC,
     SELF_KNOWLEDGE,
     STALE_RULE,
     WARM_REPLY,
@@ -24,6 +25,7 @@ from app.capabilities import (
 )
 from app.conversation import LENGTH_RULES, with_reply_context
 from app.memory import LongMemory
+from app.persona import GENERIC_PERSONA
 from app.tools.search import links_text
 
 FAIL_TEXT = "ثواني يا علي وبرجعلك، عم أرتب الاتصال."
@@ -32,9 +34,11 @@ FAIL_TEXT = "ثواني يا علي وبرجعلك، عم أرتب الاتصا�
 class Assistant:
     def __init__(self, router: ModelRouter, system_prompt: str, history_len: int = 24,
                  escalator: Escalator | None = None, memory: LongMemory | None = None, reminders=None, skills=None, pre_skills=None,
-                 prefs=None, compress_chunk: int = 12, keys=None, researcher=None):
+                 prefs=None, compress_chunk: int = 12, keys=None, researcher=None, profiles=None):
         self.router = router
         self.system_prompt = system_prompt + "\n" + RULE_PROMPT + "\n" + SELF_KNOWLEDGE + "\n" + STALE_RULE
+        self.generic_prompt = GENERIC_PERSONA + "\n" + RULE_PROMPT_GENERIC + "\n" + SELF_KNOWLEDGE + "\n" + STALE_RULE
+        self.profiles = profiles  # None = single-owner behaviour (every chat is the owner)
         self.escalator = escalator
         self.memory = memory
         self.reminders = reminders
@@ -54,6 +58,10 @@ class Assistant:
     def _mine(self, chat_id: int, kind: str) -> dict:
         mine = self.keys.candidates(chat_id, kind) if self.keys else []
         return {"prepend": mine} if mine else {}
+
+    def _loc(self, chat_id: int, text: str) -> str:
+        """Canned text and prompt wording written for the owner is rewritten for everyone else (see profiles.py)."""
+        return text if self.profiles is None else self.profiles.localize(chat_id, text)
 
     async def _compress(self, chat_id: int) -> None:
         """Long context: when the recent window is full, fold the oldest turns into a running summary."""
@@ -116,31 +124,33 @@ class Assistant:
         for sk in self.pre_skills:
             handled = await sk.try_handle(chat_id, text)
             if handled:
-                return handled
+                return self._loc(chat_id, handled)
         if self.reminders:
             handled = await self.reminders.try_handle(chat_id, text)
             if handled:
-                return handled
+                return self._loc(chat_id, handled)
         for sk in self.skills:
             handled = await sk.try_handle(chat_id, text)
             if handled:
-                return handled
+                return self._loc(chat_id, handled)
         h = self._hist[chat_id]
         if kind is None:  # answer quality first: the stronger model for anything beyond a one-liner
             kind = "deep" if len(text) >= 15 or quoted else "fast"
         await self._compress(chat_id)
         h.append({"role": "user", "content": with_reply_context(text, quoted)})
-        system = self.system_prompt + f"\nتاريخ اليوم: {datetime.now(ZoneInfo('Asia/Damascus')):%Y-%m-%d}."
+        owner = self.profiles is None or self.profiles.is_owner(chat_id)
+        base = self.system_prompt if owner else self.generic_prompt.replace("{name}", self.profiles.who(chat_id))
+        system = base + f"\nتاريخ اليوم: {datetime.now(ZoneInfo('Asia/Damascus')):%Y-%m-%d}."
         if self.prefs:
             rule = LENGTH_RULES.get(self.prefs.get(chat_id)["length"])
             if rule:
-                system += "\n" + rule
+                system += "\n" + self._loc(chat_id, rule)
         if self._summary.get(chat_id):
             system += "\nملخص ما سبق من هالمحادثة (للسياق):\n" + self._summary[chat_id]
         if self.memory:
             facts = await self.memory.recall(text, chat_id=chat_id)
             if facts:
-                system += "\nمعلومات محفوظة عن علي (استخدمها إذا لها علاقة، ولا تذكرها إذا ما لزمت):\n- " + "\n- ".join(facts)
+                system += "\n" + self._loc(chat_id, "معلومات محفوظة عن علي") + " (استخدمها إذا لها علاقة، ولا تذكرها إذا ما لزمت):\n- " + "\n- ".join(facts)
         srcs, plan, ctx = [], None, ""
         if self.researcher and len(text) >= 8:
             plan = await self.researcher.plan(with_reply_context(text, quoted), list(h[:-1]))
@@ -150,15 +160,15 @@ class Assistant:
                     ctx = self.researcher.context(srcs)
                     system += "\n\n" + ctx
                 else:
-                    system += "\n\nحاولت أبحث وما لقيت مصادر هلق: قل لعلي بصراحة إنك ما قدرت تتأكد وما تجاوب أرقام أو ترتيب من حفظك."
+                    system += "\n\n" + self._loc(chat_id, "حاولت أبحث وما لقيت مصادر هلق: قل لعلي بصراحة إنك ما قدرت تتأكد وما تجاوب أرقام أو ترتيب من حفظك.")
             if plan.compare:
-                system += "\n" + COMPARE_NOTE
+                system += "\n" + self._loc(chat_id, COMPARE_NOTE)
         msgs = [{"role": "system", "content": system}, *h]
         try:
             res = await self.router.complete(msgs, kind=kind, force=force, **self._mine(chat_id, kind))
         except AllProvidersFailed:
             h.pop()  # do not keep a turn that got no answer
-            return FAIL_TEXT
+            return self._loc(chat_id, FAIL_TEXT)
         out = res.text
         m = MARKER.search(out)
         wants_tool = bool(m) or bool(REFUSAL.search(out))
@@ -168,20 +178,20 @@ class Assistant:
                 again = await self.router.complete([*msgs, {"role": "system", "content": NUDGE}], kind=kind, force=force, **self._mine(chat_id, kind))
                 out = again.text
             except AllProvidersFailed:
-                out = CLARIFY
+                out = self._loc(chat_id, CLARIFY)
             if MARKER.search(out) or REFUSAL.search(out):
-                out = CLARIFY
+                out = self._loc(chat_id, CLARIFY)
         elif wants_tool:
             need = m.group(1).strip() if m else text
             if self.escalator:
                 await self.escalator.file(chat_id, text, need)
-            out = WARM_REPLY
-        if plan is not None and plan.deep_check and not wants_tool and out not in (CLARIFY, FAIL_TEXT):
+            out = self._loc(chat_id, WARM_REPLY)
+        if plan is not None and plan.deep_check and not wants_tool and out not in (self._loc(chat_id, CLARIFY), self._loc(chat_id, FAIL_TEXT)):
             out = await critique(self.router, text, out, ctx)
         h.append({"role": "assistant", "content": out})
-        if srcs and out != WARM_REPLY:
+        if srcs and out != self._loc(chat_id, WARM_REPLY):
             out += "\n\nالمصادر:\n" + links_text(srcs)
-        if self.memory and out != WARM_REPLY:
+        if self.memory and out != self._loc(chat_id, WARM_REPLY):
             t = asyncio.create_task(self.memory.remember(text, out, chat_id=chat_id))  # background, never delays the reply
             self._tasks.add(t)
             t.add_done_callback(self._tasks.discard)

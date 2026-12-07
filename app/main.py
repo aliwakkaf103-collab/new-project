@@ -26,6 +26,7 @@ from app.memory import LongMemory, build_mem0
 from app.memory_cmds import MemoryCommands
 from app.memory_quality import make_summarizer
 from app.ops import Health
+from app.profiles import Profiles
 from app.reminders import Reminders, ReminderStore
 from app.tools.gold import GoldSkill
 from app.tools.mail import EnvMailCredentials, MailSkill
@@ -64,15 +65,16 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     keyflow = KeyFlow(UserKeyStore(f"{s.data_dir}/app.db", ksecret) if ksecret else None)
     admins = [s.telegram_admin_user_id] if s.telegram_admin_user_id else list(s.telegram_allowed_user_ids[:1])
     allow = AllowList(f"{s.data_dir}/app.db", s.telegram_allowed_user_ids, admins)
+    profiles = Profiles(f"{s.data_dir}/app.db", allow.admins)
     convlog = ConversationLog(f"{s.data_dir}/app.db")
     prefs = PrefStore(f"{s.data_dir}/prefs.json")
     researcher = Researcher(router, searcher)
     actionable = Actionable(router, reminders.store)
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, pre_skills=[WhitelistSkill(allow), actionable, NotesSkill(NotesStore(f"{s.data_dir}/app.db")), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), MemoryCommands(memory, summarize=make_summarizer(router)), PrefSkill(prefs), health, alerts, brief, expiry])
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, pre_skills=[WhitelistSkill(allow), actionable, NotesSkill(NotesStore(f"{s.data_dir}/app.db")), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry])
     assistant.convlog = convlog
     dp = build_dispatcher(assistant, allow, router.stats,
                           Voice(s.data_dir, s.gemini_api_key, s.stt_model, groq_api_key=s.groq_api_key),
-                          DocReader(router, s.gemini_api_key, s.stt_model), expiry, Images(router), keyflow, actionable)
+                          DocReader(router, s.gemini_api_key, s.stt_model), expiry, Images(router), keyflow, actionable, profiles)
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
 
@@ -158,11 +160,11 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         if not info:
             raise HTTPException(404, "unknown id")
         if bot is not None:
-            await bot.send_message(info["chat_id"], READY_REPLY.format(request=info["message"]))
+            await bot.send_message(info["chat_id"], profiles.localize(info["chat_id"], READY_REPLY.format(request=info["message"])))
         return {"id": rid, "status": "done"}
 
     from app.admin_api import build_admin_router
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.3", convlog=convlog))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.6", convlog=convlog))
 
     return app
 

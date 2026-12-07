@@ -49,7 +49,7 @@ class MemoryCommands:
             if SHOW.match(t) and not RAW.match(t) and self.summarize:
                 try:
                     dated = [f"{strip_dates(x['memory'])} ({x['created_at']})" if x["created_at"] else strip_dates(x["memory"]) for x in items]
-                    return await self.summarize(dated)
+                    return await (self.summarize(dated, chat_id) if getattr(self.summarize, "per_user", False) else self.summarize(dated))
                 except Exception:
                     pass  # fall through to the plain list
             lines = [f"{i}. {f}" for i, f in enumerate(facts, 1)]
