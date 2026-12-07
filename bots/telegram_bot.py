@@ -64,7 +64,7 @@ async def keep_typing(bot: Any, chat_id: int, stop: asyncio.Event, interval: flo
             pass
 
 
-def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None) -> Router:
+def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None) -> Router:
     r = Router()
     allowed = set(allowed_ids)
 
@@ -139,7 +139,11 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
                 answer = "الملف أكبر من 19 ميغا، ما قدرت أحمّله. ابعته مضغوط أكتر وبقرأه."
             else:
                 buf = await m.bot.download(f)
-                answer = await docs.read(buf.read(), name, mime, m.caption or "")
+                if expiry is not None and expiry.wants_document(m.caption):
+                    from app.docs import detect_mime
+                    answer = await expiry.from_document(m.chat.id, buf.read(), detect_mime(name, mime))
+                else:
+                    answer = await docs.read(buf.read(), name, mime, m.caption or "")
         except Exception:
             answer = "ما قدرت أحمّل الملف هلق، ابعته مرة تانية."
         finally:
@@ -154,9 +158,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     return r
 
 
-def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None) -> Dispatcher:
+def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None) -> Dispatcher:
     dp = Dispatcher()
-    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs))
+    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry))
     return dp
 
 
