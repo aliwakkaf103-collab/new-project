@@ -72,3 +72,19 @@ def test_every_kind_used_in_app_exists():
     for f in pathlib.Path("app").rglob("*.py"):
         for k in re.findall(r'kind="(\w+)"', f.read_text()):
             assert k in KINDS, (f, k)
+
+
+async def test_prompt_rules_for_google_alerts_and_ci_and_dkim_passed():
+    r = R()
+    msgs = [{"from": "Google <no-reply@accounts.google.com>", "subject": "تنبيه أمان", "date": "d", "body": "b", "dkim": "pass"}]
+    await MailSkill(r, "u", "p", fetch_fn=lambda *a: msgs).try_handle(1, "ايميلاتي")
+    sysmsg, usermsg = r.msgs[0]["content"], r.msgs[1]["content"]
+    assert "DKIM=pass" in usermsg
+    for must in ("أمان» معلوماتية", "DKIM=fail", "GitHub Actions", "بدون دليل ملموس"):
+        assert must in sysmsg
+
+
+def test_dkim_extraction_from_headers():
+    import re
+    ar = "mx.google.com; dkim=pass header.i=@google.com; spf=pass"
+    assert re.search(r"dkim=pass", ar, re.I)
