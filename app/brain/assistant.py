@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict, deque
+from collections import defaultdict
 
 from app.brain.picker import describe_last
 from app.brain.picker import parse as parse_pick
@@ -17,14 +17,16 @@ from app.capabilities import (
     Escalator,
     is_action_request,
 )
+from app.conversation import LENGTH_RULES, with_reply_context
 from app.memory import LongMemory
 
 FAIL_TEXT = "ثواني يا علي وبرجعلك، عم أرتب الاتصال."
 
 
 class Assistant:
-    def __init__(self, router: ModelRouter, system_prompt: str, history_len: int = 20,
-                 escalator: Escalator | None = None, memory: LongMemory | None = None, reminders=None, skills=None, pre_skills=None):
+    def __init__(self, router: ModelRouter, system_prompt: str, history_len: int = 24,
+                 escalator: Escalator | None = None, memory: LongMemory | None = None, reminders=None, skills=None, pre_skills=None,
+                 prefs=None, compress_chunk: int = 12):
         self.router = router
         self.system_prompt = system_prompt + "\n" + RULE_PROMPT
         self.escalator = escalator
@@ -35,7 +37,28 @@ class Assistant:
         self._tasks: set = set()
         self.pinned: dict[int, str] = {}  # manual model per chat; empty = automatic router
         self.last_used: dict[int, object] = {}
-        self._hist: dict[int, deque] = defaultdict(lambda: deque(maxlen=history_len))
+        self.prefs = prefs  # PrefStore or None
+        self.history_len, self.compress_chunk = history_len, compress_chunk
+        self._hist: dict[int, list] = defaultdict(list)
+        self._summary: dict[int, str] = {}
+
+    async def _compress(self, chat_id: int) -> None:
+        """Long context: when the recent window is full, fold the oldest turns into a running summary."""
+        h = self._hist[chat_id]
+        if len(h) <= self.history_len:
+            return
+        old, rest = h[: self.compress_chunk], h[self.compress_chunk:]
+        convo = "\n".join(f"{'علي' if m['role'] == 'user' else 'المساعد'}: {m['content']}" for m in old)
+        prev = self._summary.get(chat_id, "")
+        prompt = ("لخّص هالمحادثة بنقاط قصيرة تحفظ كل الوقائع والقرارات والأسماء والأرقام والمهام المفتوحة. "
+                  "ادمجها مع الملخص السابق إن وجد. اكتب الملخص فقط.\n\nالملخص السابق:\n" + (prev or "(لا يوجد)") +
+                  "\n\nالمحادثة:\n" + convo)
+        try:
+            res = await self.router.complete([{"role": "user", "content": prompt}], kind="fast")
+            self._summary[chat_id] = res.text.strip()[:3000]
+        except Exception:
+            pass  # keep the old summary; still trim so memory never grows without bound
+        self._hist[chat_id] = rest if len(rest) <= self.history_len * 2 else rest[-self.history_len:]
 
     def _pick_reply(self, chat_id: int, cmd) -> str:
         models = self.router.all_models()
@@ -54,7 +77,7 @@ class Assistant:
         self.pinned[chat_id] = cmd.alias
         return f"تمام، رح جاوبك بنموذج «{cmd.alias}» لحد ما تقولي /model auto."
 
-    async def reply(self, chat_id: int, text: str, kind: str = "fast") -> str:
+    async def reply(self, chat_id: int, text: str, kind: str = "fast", quoted: str | None = None) -> str:
         cmd = parse_pick(text)
         force = self.pinned.get(chat_id)
         if cmd:
@@ -65,7 +88,7 @@ class Assistant:
             else:
                 return self._pick_reply(chat_id, cmd)
         self.router.last = None
-        out = await self._reply(chat_id, text, kind, force)
+        out = await self._reply(chat_id, text, kind, force, quoted)
         used = self.router.last
         if used is not None:
             self.last_used[chat_id] = used
@@ -74,7 +97,7 @@ class Assistant:
                 out += f"\n\n(النموذج «{force}» ما ردّ، جاوب {used.provider}: {used.model} بدله.)"
         return out
 
-    async def _reply(self, chat_id: int, text: str, kind: str, force: str | None) -> str:
+    async def _reply(self, chat_id: int, text: str, kind: str, force: str | None, quoted: str | None = None) -> str:
         for sk in self.pre_skills:
             handled = await sk.try_handle(chat_id, text)
             if handled:
@@ -88,8 +111,15 @@ class Assistant:
             if handled:
                 return handled
         h = self._hist[chat_id]
-        h.append({"role": "user", "content": text})
+        await self._compress(chat_id)
+        h.append({"role": "user", "content": with_reply_context(text, quoted)})
         system = self.system_prompt
+        if self.prefs:
+            rule = LENGTH_RULES.get(self.prefs.get(chat_id)["length"])
+            if rule:
+                system += "\n" + rule
+        if self._summary.get(chat_id):
+            system += "\nملخص ما سبق من هالمحادثة (للسياق):\n" + self._summary[chat_id]
         if self.memory:
             facts = await self.memory.recall(text)
             if facts:
@@ -126,3 +156,4 @@ class Assistant:
 
     def reset(self, chat_id: int) -> None:
         self._hist.pop(chat_id, None)
+        self._summary.pop(chat_id, None)

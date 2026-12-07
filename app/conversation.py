@@ -1,0 +1,118 @@
+"""Conversation layer (tree 3.1.3, 3.2.1, 3.3.2, 3.3.3): Arabic normalization, reply-to context,
+rapid-message batching, learned preferences (answer length, voice vs text)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+
+_TASHKEEL = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u0640]")
+_MAP = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ة": "ه", "ؤ": "و", "ئ": "ي",
+                      "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4", "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9"})
+
+
+def normalize_ar(text: str) -> str:
+    """Strip diacritics/tatweel and unify letter variants so commands match however Ali types them."""
+    return _TASHKEEL.sub("", text).translate(_MAP)
+
+
+def with_reply_context(text: str, quoted: str | None, limit: int = 600) -> str:
+    """Text the model sees when Ali replies to an earlier message. Skills still get the plain text."""
+    q = (quoted or "").strip()
+    if not q:
+        return text
+    if len(q) > limit:
+        q = q[:limit] + "…"
+    return f"[علي عم يرد على هالرسالة: «{q}»]\n{text}"
+
+
+class Batcher:
+    """Debounce: messages sent within `window` seconds of each other become one turn.
+    The first caller waits and gets the combined text; the others get None (nothing to do)."""
+
+    def __init__(self, window: float = 1.2):
+        self.window = window
+        self._buf: dict[int, list[str]] = {}
+        self._evt: dict[int, asyncio.Event] = {}
+
+    async def submit(self, chat_id: int, text: str) -> str | None:
+        buf = self._buf.setdefault(chat_id, [])
+        buf.append(text)
+        if len(buf) > 1:
+            self._evt[chat_id].set()
+            return None
+        evt = self._evt[chat_id] = asyncio.Event()
+        while True:
+            evt.clear()
+            try:
+                await asyncio.wait_for(evt.wait(), self.window)
+            except asyncio.TimeoutError:
+                break
+        self._evt.pop(chat_id, None)
+        return "\n".join(self._buf.pop(chat_id))
+
+
+LENGTH_RULES = {
+    "short": "علي بده ردود مختصرة جدا: جملتين أو ثلاث إلا إذا طلب تفصيلا.",
+    "detailed": "علي بده ردود مفصلة وشاملة مع أمثلة وخطوات إذا لزم.",
+}
+
+
+class PrefStore:
+    """Small JSON file per deployment: {chat_id: {"length": short|normal|detailed, "voice": auto|always|never}}."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self._d: dict[str, dict] = {}
+        try:
+            with open(path, encoding="utf-8") as f:
+                self._d = json.load(f)
+        except (OSError, ValueError):
+            pass
+
+    def get(self, chat_id: int) -> dict:
+        return {"length": "normal", "voice": "auto", **self._d.get(str(chat_id), {})}
+
+    def set(self, chat_id: int, **kw) -> None:
+        self._d.setdefault(str(chat_id), {}).update(kw)
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self._d, f, ensure_ascii=False)
+        os.replace(tmp, self.path)
+
+
+def _p(s: str) -> re.Pattern:
+    return re.compile(normalize_ar(s))
+
+
+_RULES = [
+    (_p(r"(رد|جاوب\w*|ابعت\w*)\s*(علي|لي)?\s*(ب)?(ال)?صوت\s*(دايما|دائما|كل\s*مره)|(خليك|خلي)\s*ردودك\s*صوتيه"), {"voice": "always"},
+     "تمام، من هلق برد عليك بصوت (وبنص كمان)."),
+    (_p(r"(لا|ما)\s*(تبعت\w*|ترد\w*|تجاوب\w*)\s*(علي|لي)?\s*(ب)?صوت|بدون\s*صوت|بلا\s*صوت|وقف\s*(ال)?رد\s*(ال)?صوتي"), {"voice": "never"},
+     "تمام، ما عاد ببعتلك صوت، نص بس."),
+    (_p(r"(رجع|خلي)\s*(ال)?(صوت|رد\s*(ال)?صوتي)\s*تلقائي|(صوت|رد\s*(ال)?صوتي)\s*تلقائي"), {"voice": "auto"},
+     "تمام، بجاوب بصوت بس لما تبعتلي صوت وكان الرد قصير."),
+    (_p(r"(جاوبني|ردودك|خليك|خلي\s*ردودك|رد\s*علي)\s*(بشكل\s*)?(مختصر|مختصره|قصير|قصيره|بالاختصار)|اختصر\s*(بردودك|اكتر|اكثر)"), {"length": "short"},
+     "تمام، ردودي رح تكون مختصرة."),
+    (_p(r"(جاوبني|ردودك|خليك|خلي\s*ردودك|رد\s*علي)\s*(بشكل\s*)?(مفصل\w*|بالتفصيل|طويل\w*)|فصل\s*(اكتر|اكثر|بردودك)"), {"length": "detailed"},
+     "تمام، رح فصّل أكثر بردودي."),
+    (_p(r"(طول|حجم)\s*(ال)?رد\s*(عادي|طبيعي)|رجع\s*(طول|حجم)\s*(ال)?رد\s*(عادي|طبيعي)?"), {"length": "normal"},
+     "تمام، رجعت طول الرد للوضع العادي."),
+]
+
+
+class PrefSkill:
+    def __init__(self, store: PrefStore):
+        self.store = store
+
+    async def try_handle(self, chat_id: int, text: str) -> str | None:
+        t = normalize_ar(text.strip())
+        if len(t) > 80:
+            return None
+        for pat, change, reply in _RULES:
+            if pat.search(t):
+                self.store.set(chat_id, **change)
+                return reply
+        return None

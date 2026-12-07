@@ -8,10 +8,12 @@ from __future__ import annotations
 import re
 import time
 
-FORGET_ALL = re.compile(r"^(انس[يى]?|امسح|احذف|forget)\s*(كل\s*(شي|شيء|ذاكرتك|الذاكرة|ما\s*تعرف)|الذاكرة\s*كلها|everything)\s*[.!؟?]*$", re.I)
-FORGET = re.compile(r"^(?:انس[يى]|انسَ|انسى|امسح\s*من\s*ذاكرتك|احذف\s*من\s*ذاكرتك|forget(?:\s+that)?)\s+(.+)$", re.I | re.S)
-SHOW = re.compile(r"^(/memory|شو\s*بتعرف\s*عني|اعرض\s*ذاكرتك|صدّ?ر\s*ذاكرتك|صدّ?ر\s*ذاكرتي|اعرض\s*ذاكرتي|شو\s*في\s*بذاكرتك|export\s+memory)\s*[؟?]*$", re.I)
-CONFIRM = re.compile(r"^أكّ?د\s*المسح\s*[.!]*$")
+from app.conversation import _TASHKEEL, normalize_ar
+
+FORGET_ALL = re.compile(r"^(انس[يى]?|امسح|احذف|forget)\s*(كل\s*(شي|شيء|ذاكرتك|الذاكره|ما\s*تعرف)|الذاكره\s*كلها|everything)\s*[.!؟?]*$", re.I)
+FORGET = re.compile(r"^(?:انس[يى]?|امسح\s*من\s*ذاكرتك|احذف\s*من\s*ذاكرتك|forget(?:\s+that)?)\s+(.+)$", re.I | re.S)
+SHOW = re.compile(r"^(/memory|شو\s*بتعرف\s*عني|اعرض\s*ذاكرتك|صدر\s*ذاكرتك|صدر\s*ذاكرتي|اعرض\s*ذاكرتي|شو\s*في\s*بذاكرتك|export\s+memory)\s*[؟?]*$", re.I)
+CONFIRM = re.compile(r"^اكد\s*المسح\s*[.!]*$")
 CONFIRM_TTL = 120
 
 
@@ -21,7 +23,8 @@ class MemoryCommands:
         self._pending: dict[int, float] = {}
 
     async def try_handle(self, chat_id: int, text: str) -> str | None:
-        t = text.strip()
+        orig = _TASHKEEL.sub("", text.strip())  # same length as the normalized text, original letters kept
+        t = normalize_ar(orig)
         if CONFIRM.match(t):
             ts = self._pending.pop(chat_id, None)
             if ts is None or self.clock() - ts > CONFIRM_TTL:
@@ -39,7 +42,8 @@ class MemoryCommands:
             return f"هاد كل اللي بعرفه عنك ({len(items)}):\n" + "\n".join(lines) + "\n\nلحذف شي قلي «انسى ...» وبوصفه."
         m = FORGET.match(t)
         if m:
-            gone = await self.memory.forget(m.group(1).strip())
+            q = orig[m.start(1):m.end(1)] if len(orig) == len(t) else m.group(1)
+            gone = await self.memory.forget(q.strip())
             if not gone:
                 return "ما لقيت شي بذاكرتي يطابق هالشي، يعني ما في شي أنساه."
             return "نسيت (حذفتها فعلا):\n" + "\n".join(f"- {g}" for g in gone) + "\nإذا حذفت شي غلط قلي وبعيد حفظه."

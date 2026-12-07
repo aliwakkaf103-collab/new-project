@@ -14,6 +14,7 @@ from app.brain.router import ModelRouter
 from app.brief import Brief, BriefStore
 from app.capabilities import READY_REPLY, CapabilityStore, Escalator, resend_notifier
 from app.config import Settings, get_settings
+from app.conversation import PrefSkill, PrefStore
 from app.docs import DocReader, gemini_native
 from app.expiry import Expiry, ExpiryStore
 from app.images import Images
@@ -48,7 +49,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         skills.insert(0, mail)
     expiry = Expiry(ExpiryStore(f"{s.data_dir}/app.db"), router, gemini_native, s.gemini_api_key, s.stt_model)
     brief = Brief(BriefStore(f"{s.data_dir}/app.db"), gold, mail, reminders.store, alerts.store)
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, pre_skills=[MemoryCommands(memory), alerts, brief, expiry])
+    prefs = PrefStore(f"{s.data_dir}/prefs.json")
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, pre_skills=[MemoryCommands(memory), PrefSkill(prefs), alerts, brief, expiry])
     dp = build_dispatcher(assistant, s.telegram_allowed_user_ids, router.stats,
                           Voice(s.data_dir, s.gemini_api_key, s.stt_model),
                           DocReader(router, s.gemini_api_key, s.stt_model), expiry, Images(router))

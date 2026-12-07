@@ -11,6 +11,7 @@ from aiogram.filters import Command
 from aiogram.types import BufferedInputFile, Message
 
 from app.brain.assistant import Assistant
+from app.conversation import Batcher
 from app.voice import should_speak
 
 log = logging.getLogger("telegram")
@@ -67,9 +68,21 @@ async def keep_typing(bot: Any, chat_id: int, stop: asyncio.Event, interval: flo
 def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None) -> Router:
     r = Router()
     allowed = set(allowed_ids)
+    batcher = Batcher()
+
+    def voice_pref(chat_id: int) -> str:
+        return assistant.prefs.get(chat_id)["voice"] if getattr(assistant, "prefs", None) else "auto"
+
+    def quoted_of(m: Message) -> str | None:
+        q = getattr(m, "reply_to_message", None)
+        return (q.text or q.caption) if q else None
 
     # Only Ali gets any reply. Everyone else is ignored silently.
     r.message.filter(F.from_user.id.in_(allowed) if allowed else F.from_user.id == -1)
+
+    async def reply_to(m: Message, text: str) -> str:
+        q = quoted_of(m)
+        return await (assistant.reply(m.chat.id, text, quoted=q) if q else assistant.reply(m.chat.id, text))
 
     @r.message(Command("start"))
     async def start(m: Message):
@@ -91,21 +104,28 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
 
     @r.message(F.text)
     async def text(m: Message):
+        merged = await batcher.submit(m.chat.id, m.text)
+        if merged is None:
+            return  # folded into the first message of this burst
         stop = asyncio.Event()
         task = asyncio.create_task(keep_typing(m.bot, m.chat.id, stop))
         try:
-            if images is not None and images.wants_generation(m.text):
-                img, note = await images.generate(m.text)
+            if images is not None and images.wants_generation(merged):
+                img, note = await images.generate(merged)
                 if img:
                     await m.answer_photo(BufferedInputFile(img, filename="image.jpg"), caption=note)
                     return
                 answer = note
             else:
-                answer = await assistant.reply(m.chat.id, m.text)
+                answer = await reply_to(m, merged)
         finally:
             stop.set()
             await task
         await send_chunks(m, answer)
+        if voice is not None and voice_pref(m.chat.id) == "always" and should_speak(answer, True):
+            ogg = await voice.synthesize(answer)
+            if ogg:
+                await m.answer_voice(BufferedInputFile(ogg, filename="reply.ogg"))
 
     @r.message(F.voice)
     async def on_voice(m: Message):
@@ -124,12 +144,12 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
                 await m.answer("ما قدرت أسمع التسجيل منيح، فيك تعيده أو تكتبلي؟")
                 return
             await m.answer(f"سمعتك: {heard}")
-            answer = await assistant.reply(m.chat.id, heard)
+            answer = await reply_to(m, heard)
         finally:
             stop.set()
             await task
         await send_chunks(m, answer)
-        if should_speak(answer, True):
+        if voice_pref(m.chat.id) != "never" and should_speak(answer, True):
             ogg = await voice.synthesize(answer)
             if ogg:
                 await m.answer_voice(BufferedInputFile(ogg, filename="reply.ogg"))
