@@ -43,7 +43,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     router = router or ModelRouter.from_settings(s)
     notify = resend_notifier(s.resend_api_key, s.escalation_email, s.email_from) if s.resend_api_key else None
     escalator = escalator or Escalator(CapabilityStore(f"{s.data_dir}/app.db"), notify)
-    memory = memory or LongMemory(build_mem0(s.gemini_api_key, s.data_dir, s.mem0_llm_model) if s.gemini_api_key else None)
+    admin_chat = s.telegram_admin_user_id or (s.telegram_allowed_user_ids[0] if s.telegram_allowed_user_ids else 0)
+    # one memory space per Telegram chat; the owner's older "ali" space stays his, so nothing is lost
+    memory = memory or LongMemory(build_mem0(s.gemini_api_key, s.data_dir, s.mem0_llm_model) if s.gemini_api_key else None,
+                                  legacy={admin_chat: "ali"} if admin_chat else None)
     reminders = reminders or Reminders(ReminderStore(f"{s.data_dir}/app.db"), router)
     gold = GoldSkill()
     alerts = Alerts(AlertStore(f"{s.data_dir}/app.db"), router, report_fn=lambda: gold.try_handle(0, "سعر الذهب"))

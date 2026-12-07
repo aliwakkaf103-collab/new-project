@@ -43,17 +43,25 @@ def build_mem0(gemini_api_key: str, data_dir: str = "data", llm_model: str = "ge
 
 class LongMemory:
     def __init__(self, backend: MemoryBackend | None, user_id: str = "ali", top_k: int = 5,
-                 retry_delays: tuple[float, ...] = (3.0, 8.0)):
+                 retry_delays: tuple[float, ...] = (3.0, 8.0), legacy: dict[int, str] | None = None):
         self.backend = backend
         self.retry_delays = retry_delays
-        self.user_id = user_id
+        self.user_id = user_id  # space used when no chat is given (legacy single-user callers)
         self.top_k = top_k
+        # chat ids whose memories already live under an older mem0 user_id (Ali: "ali"), so nothing is re-keyed or lost
+        self.legacy = dict(legacy or {})
 
-    async def recall(self, query: str) -> list[str]:
+    def uid(self, chat_id: int | None) -> str:
+        """The mem0 user_id for a chat. One private space per Telegram chat id; two chats never share a space."""
+        if chat_id is None:
+            return self.user_id
+        return self.legacy.get(chat_id) or f"tg:{chat_id}"
+
+    async def recall(self, query: str, chat_id: int | None = None) -> list[str]:
         if not self.backend:
             return []
         try:
-            res = await asyncio.to_thread(self.backend.search, query, filters={"user_id": self.user_id},
+            res = await asyncio.to_thread(self.backend.search, query, filters={"user_id": self.uid(chat_id)},
                                           top_k=self.top_k)
             items = res["results"] if isinstance(res, dict) else res
             return [x["memory"] for x in items if x.get("memory")][: self.top_k]
@@ -61,16 +69,16 @@ class LongMemory:
             log.error("recall failed: %s", type(e).__name__)
             return []
 
-    async def remember(self, user_text: str, assistant_text: str) -> None:
+    async def remember(self, user_text: str, assistant_text: str, chat_id: int | None = None) -> None:
         """Save in the background. Free-tier models hit short 503/429 spikes, so retry with backoff."""
         if not self.backend:
             return
         msgs = [{"role": "user", "content": user_text}, {"role": "assistant", "content": assistant_text}]
         for attempt in range(len(self.retry_delays) + 1):
             try:
-                await asyncio.to_thread(self.backend.add, msgs, user_id=self.user_id)
+                await asyncio.to_thread(self.backend.add, msgs, user_id=self.uid(chat_id))
                 try:
-                    await self.dedupe_exact()  # nothing is dropped except exact repeats
+                    await self.dedupe_exact(chat_id)  # nothing is dropped except exact repeats
                 except Exception as e:
                     log.error("dedupe failed: %s", type(e).__name__)
                 return
@@ -81,12 +89,12 @@ class LongMemory:
                 if attempt < len(self.retry_delays):
                     await asyncio.sleep(self.retry_delays[attempt])
 
-    async def list_all(self) -> list[dict]:
+    async def list_all(self, chat_id: int | None = None) -> list[dict]:
         """Every stored memory: [{id, memory, created_at}]. Empty on failure."""
         if not self.backend:
             return []
         try:
-            res = await asyncio.to_thread(self.backend.get_all, filters={"user_id": self.user_id}, top_k=1000)
+            res = await asyncio.to_thread(self.backend.get_all, filters={"user_id": self.uid(chat_id)}, top_k=1000)
             items = res["results"] if isinstance(res, dict) else res
             return [{"id": x.get("id"), "memory": x.get("memory", ""), "created_at": (x.get("created_at") or "")[:10]}
                     for x in items if x.get("memory")]
@@ -94,12 +102,12 @@ class LongMemory:
             log.error("list failed: %s", type(e).__name__)
             return []
 
-    async def forget(self, query: str, limit: int = 3) -> list[str]:
+    async def forget(self, query: str, limit: int = 3, chat_id: int | None = None) -> list[str]:
         """Really delete the memories that best match the query. Returns the deleted texts."""
         if not self.backend:
             return []
         try:
-            res = await asyncio.to_thread(self.backend.search, query, filters={"user_id": self.user_id}, top_k=limit)
+            res = await asyncio.to_thread(self.backend.search, query, filters={"user_id": self.uid(chat_id)}, top_k=limit)
             items = res["results"] if isinstance(res, dict) else res
             gone = []
             for x in items[:limit]:
@@ -111,9 +119,9 @@ class LongMemory:
             log.error("forget failed: %s", type(e).__name__)
             return []
 
-    async def forget_all(self) -> int:
+    async def forget_all(self, chat_id: int | None = None) -> int:
         n = 0
-        for x in await self.list_all():
+        for x in await self.list_all(chat_id):
             try:
                 await asyncio.to_thread(self.backend.delete, x["id"])
                 n += 1
@@ -121,11 +129,11 @@ class LongMemory:
                 log.error("delete failed: %s", type(e).__name__)
         return n
 
-    async def dedupe_exact(self) -> int:
+    async def dedupe_exact(self, chat_id: int | None = None) -> int:
         """Delete memories whose text is identical (after Arabic normalization) to an older one. Nothing else is touched."""
         from app.memory_quality import norm
         seen, removed = set(), 0
-        for x in await self.list_all():  # oldest first is not guaranteed, so the first seen wins
+        for x in await self.list_all(chat_id):  # oldest first is not guaranteed, so the first seen wins
             k = norm(x["memory"])
             if k in seen:
                 try:

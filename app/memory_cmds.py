@@ -33,16 +33,16 @@ class MemoryCommands:
             ts = self._pending.pop(chat_id, None)
             if ts is None or self.clock() - ts > CONFIRM_TTL:
                 return "ما في طلب مسح كامل بانتظار التأكيد."
-            n = await self.memory.forget_all()
+            n = await self.memory.forget_all(chat_id=chat_id)
             return f"مسحت كل ذاكرتي عنك ({n} معلومة). بلّشنا من الصفر."
         if FORGET_ALL.match(t):
             self._pending[chat_id] = self.clock()
             return "هيك بمسح كل شي بعرفه عنك وما بيرجع. إذا متأكد اكتب «أكد المسح» خلال دقيقتين."
         if CLEAN.match(t):
-            n = await self.memory.dedupe_exact()
+            n = await self.memory.dedupe_exact(chat_id=chat_id)
             return f"شلت {n} معلومة مكررة بالنص، وباقي ذاكرتك متل ما هي." if n else "ما لقيت أي تكرار، ذاكرتك نظيفة."
         if RAW.match(t) or SHOW.match(t):
-            items = await self.memory.list_all()
+            items = await self.memory.list_all(chat_id=chat_id)
             if not items:
                 return "ما عندي شي محفوظ عنك لسا."
             facts = [strip_dates(x["memory"]) for x in items]
@@ -57,7 +57,7 @@ class MemoryCommands:
         m = FORGET.match(t)
         if m:
             q = orig[m.start(1):m.end(1)] if len(orig) == len(t) else m.group(1)
-            gone = await self.memory.forget(q.strip())
+            gone = await self.memory.forget(q.strip(), chat_id=chat_id)
             if not gone:
                 return "ما لقيت شي بذاكرتي يطابق هالشي، يعني ما في شي أنساه."
             return "نسيت (حذفتها فعلا):\n" + "\n".join(f"- {g}" for g in gone) + "\nإذا حذفت شي غلط قلي وبعيد حفظه."

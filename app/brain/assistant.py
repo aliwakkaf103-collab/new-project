@@ -137,7 +137,7 @@ class Assistant:
         if self._summary.get(chat_id):
             system += "\nملخص ما سبق من هالمحادثة (للسياق):\n" + self._summary[chat_id]
         if self.memory:
-            facts = await self.memory.recall(text)
+            facts = await self.memory.recall(text, chat_id=chat_id)
             if facts:
                 system += "\nمعلومات محفوظة عن علي (استخدمها إذا لها علاقة، ولا تذكرها إذا ما لزمت):\n- " + "\n- ".join(facts)
         srcs = []
@@ -176,7 +176,7 @@ class Assistant:
         if srcs and out != WARM_REPLY:
             out += "\n\nالمصادر:\n" + links_text(srcs)
         if self.memory and out != WARM_REPLY:
-            t = asyncio.create_task(self.memory.remember(text, out))  # background, never delays the reply
+            t = asyncio.create_task(self.memory.remember(text, out, chat_id=chat_id))  # background, never delays the reply
             self._tasks.add(t)
             t.add_done_callback(self._tasks.discard)
         return out

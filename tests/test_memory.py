@@ -40,7 +40,7 @@ async def test_recall_injected_and_remember_runs_in_background():
     assert await a.reply(1, "شو بحب أشرب؟") == "تمام"
     assert "القهوة بدون سكر" in seen["system"]
     await asyncio.gather(*a._tasks)
-    assert b.added and b.added[0][1]["user_id"] == "ali"
+    assert b.added and b.added[0][1]["user_id"] == "tg:1"
 
 
 async def test_memory_failure_never_blocks_reply():
@@ -89,3 +89,43 @@ async def test_model_not_found_is_not_retried():
 def test_mem0_defaults_are_concrete_ids():
     from app.config import Settings
     assert "latest" not in Settings(_env_file=None).mem0_llm_model
+
+
+class SpaceBackend:
+    """Fake mem0 that honours user_id like the real one."""
+    def __init__(self):
+        self.rows = []  # (id, user_id, memory)
+        self.n = 0
+
+    def add(self, messages, user_id=None, **kw):
+        self.n += 1
+        self.rows.append((f"m{self.n}", user_id, messages[0]["content"]))
+
+    def _mine(self, uid):
+        return [{"id": i, "memory": m, "created_at": "2026-01-01"} for i, u, m in self.rows if u == uid]
+
+    def search(self, query, filters=None, top_k=5, **kw):
+        return {"results": self._mine(filters["user_id"])[:top_k]}
+
+    def get_all(self, filters=None, **kw):
+        return {"results": self._mine(filters["user_id"])}
+
+    def delete(self, mid):
+        self.rows = [r for r in self.rows if r[0] != mid]
+
+
+async def test_two_users_memories_never_leak_and_owner_keeps_old_space():
+    b = SpaceBackend()
+    b.rows.append(("old", "ali", "عندي قطة اسمها لولو"))  # an entry saved before per-user spaces existed
+    m = LongMemory(b, retry_delays=(0,), legacy={7699273772: "ali"})
+    await m.remember("اسمي سامر", "اهلا", chat_id=222)
+    await m.remember("اسمي ليلى", "اهلا", chat_id=333)
+    assert await m.recall("قطة", chat_id=7699273772) == ["عندي قطة اسمها لولو"]  # owner's old data still found
+    assert await m.recall("اسم", chat_id=222) == ["اسمي سامر"] and await m.recall("اسم", chat_id=333) == ["اسمي ليلى"]
+    assert [x["memory"] for x in await m.list_all(chat_id=222)] == ["اسمي سامر"]
+    assert await m.forget("x", chat_id=222) == ["اسمي سامر"] and await m.list_all(chat_id=333)  # forget only touches own space
+    await m.remember("اسمي ليلى", "اهلا", chat_id=333)  # exact repeat in 333 is deduped without touching others
+    assert len(await m.list_all(chat_id=333)) == 1 and len(await m.list_all(chat_id=7699273772)) == 1
+    assert await m.forget_all(chat_id=222) == 0 and len(await m.list_all(chat_id=333)) == 1
+    assert await m.forget_all(chat_id=333) == 1 and len(await m.list_all(chat_id=7699273772)) == 1
+    assert m.uid(9_000_000_001) not in (m.uid(7699273772), m.uid(222))  # admin API chats get their own space
