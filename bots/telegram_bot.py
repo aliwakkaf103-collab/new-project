@@ -64,7 +64,7 @@ async def keep_typing(bot: Any, chat_id: int, stop: asyncio.Event, interval: flo
             pass
 
 
-def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None) -> Router:
+def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None) -> Router:
     r = Router()
     allowed = set(allowed_ids)
 
@@ -90,7 +90,14 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
         stop = asyncio.Event()
         task = asyncio.create_task(keep_typing(m.bot, m.chat.id, stop))
         try:
-            answer = await assistant.reply(m.chat.id, m.text)
+            if images is not None and images.wants_generation(m.text):
+                img, note = await images.generate(m.text)
+                if img:
+                    await m.answer_photo(BufferedInputFile(img, filename="image.jpg"), caption=note)
+                    return
+                answer = note
+            else:
+                answer = await assistant.reply(m.chat.id, m.text)
         finally:
             stop.set()
             await task
@@ -139,7 +146,13 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
                 answer = "الملف أكبر من 19 ميغا، ما قدرت أحمّله. ابعته مضغوط أكتر وبقرأه."
             else:
                 buf = await m.bot.download(f)
-                if expiry is not None and expiry.wants_document(m.caption):
+                if images is not None and images.wants_edit(m.caption) and (mime or "").startswith("image/"):
+                    out, fname, desc = await images.edit(buf.read(), m.caption)
+                    if out:
+                        await m.answer_document(BufferedInputFile(out, filename=fname), caption=desc)
+                        return
+                    answer = desc
+                elif expiry is not None and expiry.wants_document(m.caption):
                     from app.docs import detect_mime
                     answer = await expiry.from_document(m.chat.id, buf.read(), detect_mime(name, mime))
                 else:
@@ -158,9 +171,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     return r
 
 
-def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None) -> Dispatcher:
+def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None) -> Dispatcher:
     dp = Dispatcher()
-    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry))
+    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images))
     return dp
 
 

@@ -16,6 +16,7 @@ from app.capabilities import READY_REPLY, CapabilityStore, Escalator, resend_not
 from app.config import Settings, get_settings
 from app.docs import DocReader, gemini_native
 from app.expiry import Expiry, ExpiryStore
+from app.images import Images
 from app.logging_setup import setup_logging
 from app.memory import LongMemory, build_mem0
 from app.reminders import Reminders, ReminderStore
@@ -49,7 +50,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, pre_skills=[alerts, brief, expiry])
     dp = build_dispatcher(assistant, s.telegram_allowed_user_ids, router.stats,
                           Voice(s.data_dir, s.gemini_api_key, s.stt_model),
-                          DocReader(router, s.gemini_api_key, s.stt_model), expiry)
+                          DocReader(router, s.gemini_api_key, s.stt_model), expiry, Images(router))
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
 
