@@ -12,6 +12,7 @@ from aiogram.types import BufferedInputFile, Message
 
 from app.brain.assistant import Assistant
 from app.conversation import Batcher
+from app.digest import Collector, origin_label
 from app.voice import should_speak
 
 log = logging.getLogger("telegram")
@@ -65,10 +66,11 @@ async def keep_typing(bot: Any, chat_id: int, stop: asyncio.Event, interval: flo
             pass
 
 
-def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None) -> Router:
+def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None) -> Router:
     r = Router()
     allowed = allowed_ids.ids if hasattr(allowed_ids, "ids") else set(allowed_ids)  # live set: whitelist edits apply at once
     batcher = Batcher()
+    collector = Collector()
 
     def voice_pref(chat_id: int) -> str:
         return assistant.prefs.get(chat_id)["voice"] if getattr(assistant, "prefs", None) else "auto"
@@ -141,6 +143,30 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     @r.message(Command("model"))
     async def model_cmd(m: Message):
         await send_chunks(m, await assistant.reply(m.chat.id, m.text))
+
+    @r.message(F.forward_origin, F.text)
+    async def on_forward(m: Message):
+        """Forwarded pile -> one digest (decisions, asks, short summary). A single forward is just a normal turn."""
+        seen(m)
+        if await guard_secret(m, m.text):
+            return
+        lines = await collector.submit(m.chat.id, f"[{origin_label(m)}]: {m.text}")
+        if lines is None:
+            return
+        stop = asyncio.Event()
+        task = asyncio.create_task(keep_typing(m.bot, m.chat.id, stop))
+        try:
+            if len(lines) == 1 or digest is None:
+                answer = await reply_to(m, "(رسالة محوّلة) " + "\n".join(lines))
+            else:
+                answer = await digest.run(m.chat.id, lines)
+        except Exception:
+            log.exception("digest failed")
+            answer = "ثواني وبرجعلك، عم أرتب التلخيص."
+        finally:
+            stop.set()
+            await task
+        await send_chunks(m, answer)
 
     @r.message(F.text)
     async def text(m: Message):
@@ -245,9 +271,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     return r
 
 
-def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None) -> Dispatcher:
+def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None) -> Dispatcher:
     dp = Dispatcher()
-    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles))
+    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest))
     return dp
 
 

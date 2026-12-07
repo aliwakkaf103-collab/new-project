@@ -17,6 +17,7 @@ from app.brief import Brief, BriefStore
 from app.capabilities import READY_REPLY, CapabilityStore, Escalator, resend_notifier
 from app.config import Settings, get_settings
 from app.conversation import PrefSkill, PrefStore
+from app.digest import Digest
 from app.docs import DocReader, gemini_native
 from app.expiry import Expiry, ExpiryStore
 from app.extras import Actionable, CouncilSkill, NotesSkill, NotesStore, SkillsSkill, SkillStore
@@ -74,7 +75,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     assistant.convlog = convlog
     dp = build_dispatcher(assistant, allow, router.stats,
                           Voice(s.data_dir, s.gemini_api_key, s.stt_model, groq_api_key=s.groq_api_key),
-                          DocReader(router, s.gemini_api_key, s.stt_model), expiry, Images(router), keyflow, actionable, profiles)
+                          DocReader(router, s.gemini_api_key, s.stt_model), expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles))
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
 
@@ -164,7 +165,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         return {"id": rid, "status": "done"}
 
     from app.admin_api import build_admin_router
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.6", convlog=convlog))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.7", convlog=convlog))
 
     return app
 
