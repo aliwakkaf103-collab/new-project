@@ -10,6 +10,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 
 from app.access import AllowList, ConversationLog, WhitelistSkill
 from app.alerts import Alerts, AlertStore
+from app.botname import BotNameSkill
 from app.brain.assistant import Assistant
 from app.brain.research import Researcher
 from app.brain.router import ModelRouter
@@ -71,7 +72,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     prefs = PrefStore(f"{s.data_dir}/prefs.json")
     researcher = Researcher(router, searcher)
     actionable = Actionable(router, reminders.store)
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, pre_skills=[WhitelistSkill(allow), actionable, NotesSkill(NotesStore(f"{s.data_dir}/app.db")), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry])
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, pre_skills=[WhitelistSkill(allow), BotNameSkill(profiles, router), actionable, NotesSkill(NotesStore(f"{s.data_dir}/app.db")), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry])
     assistant.convlog = convlog
     dp = build_dispatcher(assistant, allow, router.stats,
                           Voice(s.data_dir, s.gemini_api_key, s.stt_model, groq_api_key=s.groq_api_key),
@@ -165,7 +166,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         return {"id": rid, "status": "done"}
 
     from app.admin_api import build_admin_router
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.7", convlog=convlog))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.8", convlog=convlog))
 
     return app
 

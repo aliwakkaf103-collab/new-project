@@ -26,6 +26,7 @@ class Profiles:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db, self.lock = sqlite3.connect(str(path), check_same_thread=False), threading.Lock()
         self.db.execute("CREATE TABLE IF NOT EXISTS profiles(chat_id INTEGER PRIMARY KEY, name TEXT)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS bot_names(chat_id INTEGER PRIMARY KEY, name TEXT)")
         self.db.commit()
         self.owners = owners  # live set (AllowList.admins)
         self._cache: dict[int, str | None] = {}
@@ -58,3 +59,19 @@ class Profiles:
         who = self.name(chat_id)
         text = re.sub(rf"\s*يا\s+علي(?![\w{_AR}])", f" يا {who}" if who else "", text)
         return _TOKEN.sub(who or "صديقي", text)
+
+    def bot_name(self, chat_id: int) -> str | None:
+        """The name this user gave the assistant (per user; None = default, unnamed)."""
+        r = self.db.execute("SELECT name FROM bot_names WHERE chat_id=?", (chat_id,)).fetchone()
+        return r[0] if r else None
+
+    def set_bot_name(self, chat_id: int, raw: str | None) -> str | None:
+        n = clean_name(raw)
+        n = n[:20].strip() if n else None
+        with self.lock:
+            if n:
+                self.db.execute("INSERT OR REPLACE INTO bot_names VALUES(?,?)", (chat_id, n))
+            else:
+                self.db.execute("DELETE FROM bot_names WHERE chat_id=?", (chat_id,))
+            self.db.commit()
+        return n

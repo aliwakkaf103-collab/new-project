@@ -140,6 +140,9 @@ class Assistant:
         h.append({"role": "user", "content": with_reply_context(text, quoted)})
         owner = self.profiles is None or self.profiles.is_owner(chat_id)
         base = self.system_prompt if owner else self.generic_prompt.replace("{name}", self.profiles.who(chat_id))
+        bn = self.profiles.bot_name(chat_id) if self.profiles is not None else None
+        if bn:
+            base += f"\nالمستخدم سمّاك «{bn}»: هذا اسمك عنده، استعمله إذا عرّفت عن نفسك أو سألك عن اسمك."
         system = base + f"\nتاريخ اليوم: {datetime.now(ZoneInfo('Asia/Damascus')):%Y-%m-%d}."
         if self.prefs:
             rule = LENGTH_RULES.get(self.prefs.get(chat_id)["length"])
