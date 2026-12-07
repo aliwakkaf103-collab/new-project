@@ -108,3 +108,31 @@ def test_reset_command():
     c, bot = make_client()
     c.post("/telegram/webhook", json=upd(7, "/reset"), headers=H)
     assert any("جديدة" in t for _, t in bot.sent)
+
+
+def test_app_starts_with_lifespan_and_background_loops(tmp_path):
+    """Regression: startup (lifespan) must create every background loop. A route named like a local object once broke this."""
+    import asyncio
+
+    async def comp(model, messages, **kw):
+        raise RuntimeError("no model needed")
+
+    router = ModelRouter({"fast": [Candidate("p", "m")]}, completion=comp)
+    s = Settings(telegram_allowed_user_ids=[7], telegram_webhook_secret="sec", data_dir=str(tmp_path), _env_file=None)
+    bot = FakeBot()
+    created = []
+    real = asyncio.create_task
+
+    def spy(coro, *a, **k):
+        t = real(coro, *a, **k)
+        created.append(t)
+        return t
+
+    asyncio.create_task = spy
+    try:
+        with TestClient(create_app(s, router, bot)) as c:
+            assert c.get("/health").json()["status"] == "ok"
+            assert len(created) >= 5  # reminders, alerts, brief, expiry, health
+            assert not any(t.done() and t.exception() for t in created if t.done() and not t.cancelled())
+    finally:
+        asyncio.create_task = real
