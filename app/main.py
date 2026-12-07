@@ -26,6 +26,7 @@ from app.focus import Focus, FocusStore
 from app.forge import E2BSandbox, Forge, ForgeStore
 from app.hooks import Hooks, HookStore, build_hooks_router
 from app.images import Images
+from app.intent import IntentRouter
 from app.ledger import Ledger, LedgerStore
 from app.logging_setup import setup_logging
 from app.memory import LongMemory, build_mem0
@@ -89,7 +90,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     forge = Forge(ForgeStore(f"{s.data_dir}/app.db"), router, tools, sandbox, profiles.is_owner)
     forge.load()
     team = Team(router, searcher)
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, forge, TeamNote(escalator), team, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry])
+    teamnote = TeamNote(escalator)
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, forge, teamnote, team, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
     assistant.convlog = convlog
     voice_engine = Voice(s.data_dir, s.gemini_api_key, s.stt_model, groq_api_key=s.groq_api_key)
     dp = build_dispatcher(assistant, allow, router.stats,
@@ -193,7 +195,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
 
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.15.3", convlog=convlog))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.16", convlog=convlog))
 
     return app
 

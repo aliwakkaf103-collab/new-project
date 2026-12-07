@@ -13,6 +13,7 @@ from aiogram.types import BufferedInputFile, Message
 from app.brain.assistant import Assistant
 from app.conversation import Batcher
 from app.digest import FWD_PREFIX, Collector, origin_label
+from app.format import tidy
 from app.voice import spoken_form, voice_ask
 
 log = logging.getLogger("telegram")
@@ -42,7 +43,7 @@ def split_message(text: str, limit: int = MAX_LEN) -> list[str]:
 
 
 async def send_chunks(message: Message, text: str, retries: int = 3, base_delay: float = 0.5) -> None:
-    for chunk in split_message(text):
+    for chunk in split_message(tidy(text)):
         for attempt in range(retries):
             try:
                 await message.answer(chunk)

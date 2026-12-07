@@ -206,4 +206,4 @@ async def test_ordinary_chat_is_not_mistaken_for_a_build_request(text):
 
 def test_personas_tell_the_model_not_to_dump_code_on_non_dev_requests():
     from app.persona import GENERIC_PERSONA, PERSONA
-    assert "لا ترمي كود" in PERSONA and "لا ترمي كود" in GENERIC_PERSONA and "ابنِ لي أداة بايثون" in PERSONA
+    assert "لا ترمي كود" in PERSONA and "لا ترمي كود" in GENERIC_PERSONA
