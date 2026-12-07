@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     gmail_app_password: str = ""
     stt_model: str = "gemini-3.5-flash"  # concrete id, works on v1 and v1beta
     mem0_llm_model: str = "gemini-3.5-flash-lite"  # concrete id: works on v1 and v1beta
+    user_keys_secret: str = ""  # encrypts per-user API keys at rest; falls back to the internal/webhook secret
     internal_api_secret: str = ""  # falls back to telegram_webhook_secret when empty
     resend_api_key: str = ""
     escalation_email: str = "aliwakkaf103@gmail.com"

@@ -26,6 +26,7 @@ from app.reminders import Reminders, ReminderStore
 from app.tools.gold import GoldSkill
 from app.tools.mail import EnvMailCredentials, MailSkill
 from app.tools.search import SearchSkill
+from app.userkeys import KeyFlow, UserKeyStore
 from app.voice import Voice
 from bots.telegram_bot import build_dispatcher, make_bot
 
@@ -51,11 +52,13 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     expiry = Expiry(ExpiryStore(f"{s.data_dir}/app.db"), router, gemini_native, s.gemini_api_key, s.stt_model)
     brief = Brief(BriefStore(f"{s.data_dir}/app.db"), gold, mail, reminders.store, alerts.store)
     health = Health(router, s.data_dir, list(s.telegram_allowed_user_ids))
+    ksecret = s.user_keys_secret or s.internal_api_secret or s.telegram_webhook_secret
+    keyflow = KeyFlow(UserKeyStore(f"{s.data_dir}/app.db", ksecret) if ksecret else None)
     prefs = PrefStore(f"{s.data_dir}/prefs.json")
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, pre_skills=[MemoryCommands(memory), PrefSkill(prefs), health, alerts, brief, expiry])
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, pre_skills=[MemoryCommands(memory), PrefSkill(prefs), health, alerts, brief, expiry])
     dp = build_dispatcher(assistant, s.telegram_allowed_user_ids, router.stats,
                           Voice(s.data_dir, s.gemini_api_key, s.stt_model, groq_api_key=s.groq_api_key),
-                          DocReader(router, s.gemini_api_key, s.stt_model), expiry, Images(router))
+                          DocReader(router, s.gemini_api_key, s.stt_model), expiry, Images(router), keyflow)
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
 

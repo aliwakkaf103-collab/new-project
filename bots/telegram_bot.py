@@ -65,7 +65,7 @@ async def keep_typing(bot: Any, chat_id: int, stop: asyncio.Event, interval: flo
             pass
 
 
-def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None) -> Router:
+def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None) -> Router:
     r = Router()
     allowed = set(allowed_ids)
     batcher = Batcher()
@@ -104,6 +104,16 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
 
     @r.message(F.text)
     async def text(m: Message):
+        if keyflow is not None:  # before batching/assistant/memory: a pasted key must never reach them
+            kr = await keyflow.handle(m.chat.id, m.text)
+            if kr is not None:
+                if kr.delete_message:
+                    try:
+                        await m.delete()
+                    except Exception:
+                        pass  # no permission/too old: the reply still tells the user to delete it
+                await send_chunks(m, kr.text)
+                return
         merged = await batcher.submit(m.chat.id, m.text)
         if merged is None:
             return  # folded into the first message of this burst
@@ -195,9 +205,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     return r
 
 
-def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None) -> Dispatcher:
+def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None) -> Dispatcher:
     dp = Dispatcher()
-    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images))
+    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow))
     return dp
 
 

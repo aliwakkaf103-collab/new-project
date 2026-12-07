@@ -132,7 +132,7 @@ class ModelRouter:
         return hashlib.sha256(json.dumps([kind, messages], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
     async def complete(self, messages: list[dict], kind: str = "fast", *, use_cache: bool = False,
-                       force: str | None = None, **params: Any) -> Result:
+                       force: str | None = None, prepend: list[Candidate] | None = None, **params: Any) -> Result:
         if kind not in KINDS:
             raise ValueError(f"unknown kind {kind}")
         ck = self._cache_key(kind, messages) if use_cache else ""
@@ -141,6 +141,9 @@ class ModelRouter:
             return Result(r.text, r.model, r.provider, cached=True, usage=r.usage)
 
         chain = self.chains.get(kind, [])
+        if prepend:  # per-user keys (in-bot key entry) go ahead of the shared chain
+            chain = list(prepend) + chain
+            use_cache = False
         if force:  # manual pick goes first; the normal chain stays behind it as the safety net
             picked = self.resolve(force)
             chain = picked + [c for c in chain if all(c.key != p.key for p in picked)]

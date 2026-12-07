@@ -26,7 +26,7 @@ FAIL_TEXT = "ثواني يا علي وبرجعلك، عم أرتب الاتصا�
 class Assistant:
     def __init__(self, router: ModelRouter, system_prompt: str, history_len: int = 24,
                  escalator: Escalator | None = None, memory: LongMemory | None = None, reminders=None, skills=None, pre_skills=None,
-                 prefs=None, compress_chunk: int = 12):
+                 prefs=None, compress_chunk: int = 12, keys=None):
         self.router = router
         self.system_prompt = system_prompt + "\n" + RULE_PROMPT
         self.escalator = escalator
@@ -37,10 +37,15 @@ class Assistant:
         self._tasks: set = set()
         self.pinned: dict[int, str] = {}  # manual model per chat; empty = automatic router
         self.last_used: dict[int, object] = {}
+        self.keys = keys  # KeyFlow: per-user API keys tried before the shared chain
         self.prefs = prefs  # PrefStore or None
         self.history_len, self.compress_chunk = history_len, compress_chunk
         self._hist: dict[int, list] = defaultdict(list)
         self._summary: dict[int, str] = {}
+
+    def _mine(self, chat_id: int, kind: str) -> dict:
+        mine = self.keys.candidates(chat_id, kind) if self.keys else []
+        return {"prepend": mine} if mine else {}
 
     async def _compress(self, chat_id: int) -> None:
         """Long context: when the recent window is full, fold the oldest turns into a running summary."""
@@ -126,7 +131,7 @@ class Assistant:
                 system += "\nمعلومات محفوظة عن علي (استخدمها إذا لها علاقة، ولا تذكرها إذا ما لزمت):\n- " + "\n- ".join(facts)
         msgs = [{"role": "system", "content": system}, *h]
         try:
-            res = await self.router.complete(msgs, kind=kind, force=force)
+            res = await self.router.complete(msgs, kind=kind, force=force, **self._mine(chat_id, kind))
         except AllProvidersFailed:
             h.pop()  # do not keep a turn that got no answer
             return FAIL_TEXT
@@ -136,7 +141,7 @@ class Assistant:
         if wants_tool and not is_action_request(text):
             # Question or chat: never escalate. Ask the model again for a direct answer.
             try:
-                again = await self.router.complete([*msgs, {"role": "system", "content": NUDGE}], kind=kind, force=force)
+                again = await self.router.complete([*msgs, {"role": "system", "content": NUDGE}], kind=kind, force=force, **self._mine(chat_id, kind))
                 out = again.text
             except AllProvidersFailed:
                 out = CLARIFY
