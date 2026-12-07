@@ -19,6 +19,7 @@ from app.expiry import Expiry, ExpiryStore
 from app.images import Images
 from app.logging_setup import setup_logging
 from app.memory import LongMemory, build_mem0
+from app.memory_cmds import MemoryCommands
 from app.reminders import Reminders, ReminderStore
 from app.tools.gold import GoldSkill
 from app.tools.mail import EnvMailCredentials, MailSkill
@@ -47,7 +48,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         skills.insert(0, mail)
     expiry = Expiry(ExpiryStore(f"{s.data_dir}/app.db"), router, gemini_native, s.gemini_api_key, s.stt_model)
     brief = Brief(BriefStore(f"{s.data_dir}/app.db"), gold, mail, reminders.store, alerts.store)
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, pre_skills=[alerts, brief, expiry])
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, pre_skills=[MemoryCommands(memory), alerts, brief, expiry])
     dp = build_dispatcher(assistant, s.telegram_allowed_user_ids, router.stats,
                           Voice(s.data_dir, s.gemini_api_key, s.stt_model),
                           DocReader(router, s.gemini_api_key, s.stt_model), expiry, Images(router))

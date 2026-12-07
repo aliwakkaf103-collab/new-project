@@ -76,3 +76,43 @@ class LongMemory:
                     return  # wrong model id: retrying cannot help
                 if attempt < len(self.retry_delays):
                     await asyncio.sleep(self.retry_delays[attempt])
+
+    async def list_all(self) -> list[dict]:
+        """Every stored memory: [{id, memory, created_at}]. Empty on failure."""
+        if not self.backend:
+            return []
+        try:
+            res = await asyncio.to_thread(self.backend.get_all, filters={"user_id": self.user_id}, top_k=1000)
+            items = res["results"] if isinstance(res, dict) else res
+            return [{"id": x.get("id"), "memory": x.get("memory", ""), "created_at": (x.get("created_at") or "")[:10]}
+                    for x in items if x.get("memory")]
+        except Exception as e:
+            log.error("list failed: %s", type(e).__name__)
+            return []
+
+    async def forget(self, query: str, limit: int = 3) -> list[str]:
+        """Really delete the memories that best match the query. Returns the deleted texts."""
+        if not self.backend:
+            return []
+        try:
+            res = await asyncio.to_thread(self.backend.search, query, filters={"user_id": self.user_id}, top_k=limit)
+            items = res["results"] if isinstance(res, dict) else res
+            gone = []
+            for x in items[:limit]:
+                if x.get("id") and x.get("memory"):
+                    await asyncio.to_thread(self.backend.delete, x["id"])
+                    gone.append(x["memory"])
+            return gone
+        except Exception as e:
+            log.error("forget failed: %s", type(e).__name__)
+            return []
+
+    async def forget_all(self) -> int:
+        n = 0
+        for x in await self.list_all():
+            try:
+                await asyncio.to_thread(self.backend.delete, x["id"])
+                n += 1
+            except Exception as e:
+                log.error("delete failed: %s", type(e).__name__)
+        return n
