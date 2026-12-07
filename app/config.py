@@ -21,6 +21,11 @@ class Settings(BaseSettings):
     openrouter_api_key: str = ""
     ollama_base_url: str = ""
 
+    resend_api_key: str = ""
+    escalation_email: str = "Aliwakkaf103@gmail.com"
+    email_from: str = "onboarding@resend.dev"
+    data_dir: str = "data"
+
     # Model names move weekly on free tiers: override by env (comma list = fallback order).
     # Verified live 2026-12-07 with the key: flash-lite-latest and 3.5-flash answer; 2.5-* are retired for new users;
     # pro-latest has no free quota.

@@ -9,6 +9,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 
 from app.brain.assistant import Assistant
 from app.brain.router import ModelRouter
+from app.capabilities import CapabilityStore, Escalator, resend_notifier
 from app.config import Settings, get_settings
 from app.logging_setup import setup_logging
 from bots.telegram_bot import build_dispatcher, make_bot
@@ -16,11 +17,14 @@ from bots.telegram_bot import build_dispatcher, make_bot
 log = logging.getLogger("app")
 
 
-def create_app(settings: Settings | None = None, router: ModelRouter | None = None, bot=None) -> FastAPI:
+def create_app(settings: Settings | None = None, router: ModelRouter | None = None, bot=None,
+               escalator: Escalator | None = None) -> FastAPI:
     s = settings or get_settings()
     setup_logging()
     router = router or ModelRouter.from_settings(s)
-    assistant = Assistant(router, s.system_prompt)
+    notify = resend_notifier(s.resend_api_key, s.escalation_email, s.email_from) if s.resend_api_key else None
+    escalator = escalator or Escalator(CapabilityStore(f"{s.data_dir}/app.db"), notify)
+    assistant = Assistant(router, s.system_prompt, escalator=escalator)
     dp = build_dispatcher(assistant, s.telegram_allowed_user_ids, router.stats)
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
