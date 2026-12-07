@@ -83,9 +83,21 @@ class CapabilityStore:
         self.db.commit()
         return {"chat_id": row[0], "message": row[1], "need": row[2]} if row else None
 
+    def list(self, status: str = "open") -> list[dict]:
+        q = "SELECT id,ts,chat_id,message,need,status,notified FROM capability_requests"
+        rows = self.db.execute(q + (" WHERE status=?" if status != "all" else "") + " ORDER BY ts",
+                               (status,) if status != "all" else ()).fetchall()
+        return [{"id": r[0], "ts": r[1], "chat_id": r[2], "message": r[3], "need": r[4], "status": r[5],
+                 "emailed": bool(r[6])} for r in rows]
+
+    def set_status(self, rid: str, status: str) -> bool:
+        cur = self.db.execute("UPDATE capability_requests SET status=? WHERE id=?", (status, rid))
+        self.db.commit()
+        return cur.rowcount > 0
+
     def open_requests(self) -> list[tuple]:
         return self.db.execute(
-            "SELECT id,chat_id,message,need,notified FROM capability_requests WHERE status='open'").fetchall()
+            "SELECT id,chat_id,message,need,notified FROM capability_requests WHERE status IN ('open','acked')").fetchall()
 
 
 def resend_notifier(api_key: str, to: str, sender: str = "onboarding@resend.dev",

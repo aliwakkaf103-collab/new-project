@@ -10,7 +10,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 
 from app.brain.assistant import Assistant
 from app.brain.router import ModelRouter
-from app.capabilities import CapabilityStore, Escalator, resend_notifier
+from app.capabilities import READY_REPLY, CapabilityStore, Escalator, resend_notifier
 from app.config import Settings, get_settings
 from app.logging_setup import setup_logging
 from app.memory import LongMemory, build_mem0
@@ -70,6 +70,42 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         update = Update.model_validate(await request.json(), context={"bot": bot})
         await dp.feed_update(bot, update)
         return {"ok": True}
+
+    internal_secret = s.internal_api_secret or s.telegram_webhook_secret
+
+    def check_internal(secret: str | None) -> None:
+        if not internal_secret:
+            raise HTTPException(503, "internal api disabled")
+        if not secrets.compare_digest(secret or "", internal_secret):
+            raise HTTPException(403, "bad secret")
+
+    store = escalator.store
+
+    @app.get("/internal/capability-requests")
+    async def list_requests(status: str = "open", x_internal_secret: str | None = Header(default=None)):
+        """Polled by the lead. status: open (default), acked, done, all."""
+        check_internal(x_internal_secret)
+        if status not in ("open", "acked", "done", "all"):
+            raise HTTPException(400, "bad status")
+        return {"requests": store.list(status)}
+
+    @app.post("/internal/capability-requests/{rid}/ack")
+    async def ack_request(rid: str, x_internal_secret: str | None = Header(default=None)):
+        check_internal(x_internal_secret)
+        if not store.set_status(rid, "acked"):
+            raise HTTPException(404, "unknown id")
+        return {"id": rid, "status": "acked"}
+
+    @app.post("/internal/capability-requests/{rid}/done")
+    async def done_request(rid: str, x_internal_secret: str | None = Header(default=None)):
+        """Capability landed: close it and tell Ali to try his original request."""
+        check_internal(x_internal_secret)
+        info = store.close(rid)
+        if not info:
+            raise HTTPException(404, "unknown id")
+        if bot is not None:
+            await bot.send_message(info["chat_id"], READY_REPLY.format(request=info["message"]))
+        return {"id": rid, "status": "done"}
 
     return app
 

@@ -25,6 +25,7 @@ class Settings(BaseSettings):
 
     system_prompt: str = PERSONA
 
+    internal_api_secret: str = ""  # falls back to telegram_webhook_secret when empty
     resend_api_key: str = ""
     escalation_email: str = "aliwakkaf103@gmail.com"
     email_from: str = "onboarding@resend.dev"
