@@ -16,7 +16,7 @@ from collections import defaultdict, deque
 from pathlib import Path
 
 from fastapi import APIRouter, Cookie, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from app.format import tidy
@@ -223,6 +223,10 @@ def build_web_router(assistant, allowed, store: WebStore, send_code, profiles=No
         resp.headers["Cache-Control"] = "no-store"
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["Referrer-Policy"] = "no-referrer"
+
+    @r.get("/", include_in_schema=False)
+    async def root():
+        return RedirectResponse("/chat", status_code=307)
 
     @r.get("/favicon.ico")
     @r.get("/favicon.svg")

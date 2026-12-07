@@ -231,3 +231,21 @@ def test_favicon_is_served():
     c, *_ = mk()
     r = c.get("/favicon.ico")
     assert r.status_code == 200 and r.headers["content-type"].startswith("image/svg+xml") and b"<svg" in r.content
+
+
+def test_android_wrapper_is_https_only_and_has_just_the_internet_permission():
+    import pathlib
+    import re
+    root = pathlib.Path(__file__).resolve().parent.parent / "android"
+    man = (root / "AndroidManifest.xml").read_text()
+    assert re.findall(r'uses-permission android:name="([^"]+)"', man) == ["android.permission.INTERNET"]
+    assert 'usesCleartextTraffic="false"' in man and 'allowBackup="false"' in man
+    assert (root / "res/values/strings.xml").read_text().count("https://") == 1
+    java = (root / "src/app/korona/MainActivity.java").read_text()
+    assert "addJavascriptInterface" not in java and "setAllowFileAccess(false)" in java  # no bridge from page to device
+
+
+def test_root_redirects_to_chat():
+    c, *_ = mk()
+    r = c.get("/", follow_redirects=False)
+    assert r.status_code == 307 and r.headers["location"] == "/chat"

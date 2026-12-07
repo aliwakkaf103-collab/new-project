@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">كورونا</string>
+    <!-- The site this app wraps. build.sh overwrites it from SITE_URL. -->
+    <string name="site_url">https://new-project-assistant-production.up.railway.app/chat</string>
+    <string name="offline">ما في اتصال بالإنترنت. تأكد من الشبكة وجرب كمان مرة.</string>
+    <string name="retry">إعادة المحاولة</string>
+</resources>
