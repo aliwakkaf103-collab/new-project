@@ -9,17 +9,21 @@ import re
 import time
 
 from app.conversation import _TASHKEEL, normalize_ar
+from app.memory_quality import strip_dates
 
 FORGET_ALL = re.compile(r"^(انس[يى]?|امسح|احذف|forget)\s*(كل\s*(شي|شيء|ذاكرتك|الذاكره|ما\s*تعرف)|الذاكره\s*كلها|everything)\s*[.!؟?]*$", re.I)
 FORGET = re.compile(r"^(?:انس[يى]?|امسح\s*من\s*ذاكرتك|احذف\s*من\s*ذاكرتك|forget(?:\s+that)?)\s+(.+)$", re.I | re.S)
+RAW = re.compile(r"^(/memory\s*raw|اعرض\s*ذاكرتك\s*(كامله|الخام)|الذاكره\s*الخام|القايمه\s*الكامله)\s*[؟?]*$", re.I)
+CLEAN = re.compile(r"^(/memory\s*clean|شيل\s*المكرر\w*|نظف\s*(ذاكرتك|ذاكرتي|الذاكره)|رتب\s*(ذاكرتك|الذاكره))\s*[؟?.!]*$", re.I)
 SHOW = re.compile(r"^(/memory|شو\s*بتعرف\s*عني|اعرض\s*ذاكرتك|صدر\s*ذاكرتك|صدر\s*ذاكرتي|اعرض\s*ذاكرتي|شو\s*في\s*بذاكرتك|export\s+memory)\s*[؟?]*$", re.I)
 CONFIRM = re.compile(r"^اكد\s*المسح\s*[.!]*$")
 CONFIRM_TTL = 120
 
 
 class MemoryCommands:
-    def __init__(self, memory, clock=time.time):
+    def __init__(self, memory, clock=time.time, summarize=None):
         self.memory, self.clock = memory, clock
+        self.summarize = summarize
         self._pending: dict[int, float] = {}
 
     async def try_handle(self, chat_id: int, text: str) -> str | None:
@@ -34,11 +38,21 @@ class MemoryCommands:
         if FORGET_ALL.match(t):
             self._pending[chat_id] = self.clock()
             return "هيك بمسح كل شي بعرفه عنك وما بيرجع. إذا متأكد اكتب «أكد المسح» خلال دقيقتين."
-        if SHOW.match(t):
+        if CLEAN.match(t):
+            n = await self.memory.dedupe_exact()
+            return f"شلت {n} معلومة مكررة بالنص، وباقي ذاكرتك متل ما هي." if n else "ما لقيت أي تكرار، ذاكرتك نظيفة."
+        if RAW.match(t) or SHOW.match(t):
             items = await self.memory.list_all()
             if not items:
                 return "ما عندي شي محفوظ عنك لسا."
-            lines = [f"{i}. {x['memory']}" + (f" ({x['created_at']})" if x["created_at"] else "") for i, x in enumerate(items, 1)]
+            facts = [strip_dates(x["memory"]) for x in items]
+            if SHOW.match(t) and not RAW.match(t) and self.summarize:
+                try:
+                    dated = [f"{strip_dates(x['memory'])} ({x['created_at']})" if x["created_at"] else strip_dates(x["memory"]) for x in items]
+                    return await self.summarize(dated)
+                except Exception:
+                    pass  # fall through to the plain list
+            lines = [f"{i}. {f}" for i, f in enumerate(facts, 1)]
             return f"هاد كل اللي بعرفه عنك ({len(items)}):\n" + "\n".join(lines) + "\n\nلحذف شي قلي «انسى ...» وبوصفه."
         m = FORGET.match(t)
         if m:

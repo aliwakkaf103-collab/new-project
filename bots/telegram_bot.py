@@ -80,6 +80,38 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     # Only Ali gets any reply. Everyone else is ignored silently.
     r.message.filter(F.from_user.id.in_(allowed) if allowed else F.from_user.id == -1)
 
+    def tts_voice(chat_id: int):
+        return assistant.prefs.get(chat_id)["tts"] if getattr(assistant, "prefs", None) else None
+
+    async def speak(m: Message, text: str) -> None:
+        ogg = await voice.synthesize(text, voice=tts_voice(m.chat.id))
+        if ogg:
+            await m.answer_voice(BufferedInputFile(ogg, filename="reply.ogg"))
+
+    async def maybe_sample(m: Message) -> None:
+        prefs = getattr(assistant, "prefs", None)
+        if voice is not None and prefs is not None and prefs.sample.pop(m.chat.id, False):
+            await speak(m, "هيك صوتي الجديد يا علي. شو رأيك فيه؟")
+
+    async def guard_secret(m: Message, text: str | None) -> bool:
+        """Key intake and key commands. A message holding a key is deleted FIRST, before validation, before anything
+        else can see it; the reply only says it was deleted if the delete worked. Returns True when handled."""
+        if keyflow is None or not text:
+            return False
+        from app.userkeys import fill_deleted
+        deleted = None
+        if keyflow.is_secret(text):
+            try:
+                await m.delete()
+                deleted = True
+            except Exception:
+                deleted = False
+        kr = await keyflow.handle(m.chat.id, text)
+        if kr is None:
+            return False
+        await send_chunks(m, fill_deleted(kr.text, deleted))
+        return True
+
     async def reply_to(m: Message, text: str) -> str:
         q = quoted_of(m)
         return await (assistant.reply(m.chat.id, text, quoted=q) if q else assistant.reply(m.chat.id, text))
@@ -104,16 +136,8 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
 
     @r.message(F.text)
     async def text(m: Message):
-        if keyflow is not None:  # before batching/assistant/memory: a pasted key must never reach them
-            kr = await keyflow.handle(m.chat.id, m.text)
-            if kr is not None:
-                if kr.delete_message:
-                    try:
-                        await m.delete()
-                    except Exception:
-                        pass  # no permission/too old: the reply still tells the user to delete it
-                await send_chunks(m, kr.text)
-                return
+        if await guard_secret(m, m.text):
+            return
         merged = await batcher.submit(m.chat.id, m.text)
         if merged is None:
             return  # folded into the first message of this burst
@@ -133,9 +157,8 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
             await task
         await send_chunks(m, answer)
         if voice is not None and voice_pref(m.chat.id) == "always" and should_speak(answer, True):
-            ogg = await voice.synthesize(answer)
-            if ogg:
-                await m.answer_voice(BufferedInputFile(ogg, filename="reply.ogg"))
+            await speak(m, answer)
+        await maybe_sample(m)
 
     @r.message(F.voice)
     async def on_voice(m: Message):
@@ -153,6 +176,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
             if not heard or heard.startswith("[غير مفهوم"):
                 await m.answer("ما قدرت أسمع التسجيل منيح، فيك تعيده أو تكتبلي؟")
                 return
+            if keyflow is not None and keyflow.is_secret(heard):
+                await guard_secret(m, heard)  # a key spoken aloud: remove the voice note, never echo the transcript
+                return
             await m.answer(f"سمعتك: {heard}")
             answer = await reply_to(m, heard)
         finally:
@@ -160,14 +186,15 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
             await task
         await send_chunks(m, answer)
         if voice_pref(m.chat.id) != "never" and should_speak(answer, True):
-            ogg = await voice.synthesize(answer)
-            if ogg:
-                await m.answer_voice(BufferedInputFile(ogg, filename="reply.ogg"))
+            await speak(m, answer)
+        await maybe_sample(m)
 
     @r.message(F.document | F.photo)
     async def on_file(m: Message):
         if docs is None:
             await m.answer("وصلني الملف بس قراءة الملفات لسا ما اشتغلت عندي.")
+            return
+        if await guard_secret(m, m.caption):
             return
         stop = asyncio.Event()
         task = asyncio.create_task(keep_typing(m.bot, m.chat.id, stop))

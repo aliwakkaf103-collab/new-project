@@ -143,6 +143,15 @@ def parse_add(text: str) -> tuple[str | None, str | None, str]:
     return None, (tokens[0] if tokens else None), ""
 
 
+DEL_OK = "حذفت رسالتك من المحادثة للأمان."
+DEL_FAIL = "ما قدرت أحذف رسالتك تلقائيا: احذفها بإيدك هلق (ضغطة مطولة ثم حذف عند الطرفين) للأمان."
+
+
+def fill_deleted(text: str, deleted: bool | None) -> str:
+    """The reply only claims the message was deleted when the delete really happened."""
+    return text.replace("{DEL}", DEL_OK if deleted else DEL_FAIL).strip()
+
+
 def looks_like_key(text: str) -> bool:
     return any(t.startswith(p) for t in _TOKEN.findall(text) for s in PROVIDERS.values() for p in s["prefix"])
 
@@ -164,6 +173,10 @@ class KeyFlow:
         for p, k, e in self.store.get(chat_id):
             out += candidates_for(p, k, e, kind)
         return out
+
+    def is_secret(self, text: str) -> bool:
+        """True when the message holds (or is meant to add) a key: the caller deletes it BEFORE anything else happens."""
+        return self.store is not None and bool(ADD.match(text.strip()) or looks_like_key(text))
 
     async def handle(self, chat_id: int, text: str) -> Reply | None:
         t = text.strip()
@@ -195,7 +208,7 @@ class KeyFlow:
                              delete_message=True)
             if provider == "cloudflare" and not extra:
                 return Reply("Cloudflare بدها رقم الحساب (Account ID) مع الرمز: ضيف مفتاح cloudflare ACCOUNT_ID TOKEN. "
-                             "حذفت رسالتك للأمان.", delete_message=True)
+                             "{DEL}", delete_message=True)
             cands = candidates_for(provider, key, extra)
             note = ""
             last: Exception | None = None
@@ -216,8 +229,8 @@ class KeyFlow:
             if last is not None:
                 why = scrub(f"{type(last).__name__}: {str(last)[:160]}", key, extra)
                 return Reply(f"جربت مفتاح {provider} وما اشتغل ({why}). تأكد إنه نسخته كامل وإنه فعّال، وجرب مرة ثانية. "
-                             "حذفت رسالتك للأمان.", delete_message=True)
+                             "{DEL}", delete_message=True)
             self.store.add(chat_id, provider, key, extra)
             return Reply(f"تمام، مفتاح {provider} ({mask(key)}) اشتغل وانحفظ مشفّر{note}. من هلق بجاوبك فيه أولا، وإذا خلصت حصته برجع للمشترك. "
-                         "حذفت رسالتك من المحادثة للأمان.", delete_message=True)
+                         "{DEL}", delete_message=True)
         return None

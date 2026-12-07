@@ -10,6 +10,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 
 from app.alerts import Alerts, AlertStore
 from app.brain.assistant import Assistant
+from app.brain.research import Researcher
 from app.brain.router import ModelRouter
 from app.brief import Brief, BriefStore
 from app.capabilities import READY_REPLY, CapabilityStore, Escalator, resend_notifier
@@ -21,6 +22,7 @@ from app.images import Images
 from app.logging_setup import setup_logging
 from app.memory import LongMemory, build_mem0
 from app.memory_cmds import MemoryCommands
+from app.memory_quality import make_summarizer
 from app.ops import Health
 from app.reminders import Reminders, ReminderStore
 from app.tools.gold import GoldSkill
@@ -44,7 +46,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     reminders = reminders or Reminders(ReminderStore(f"{s.data_dir}/app.db"), router)
     gold = GoldSkill()
     alerts = Alerts(AlertStore(f"{s.data_dir}/app.db"), router, report_fn=lambda: gold.try_handle(0, "سعر الذهب"))
-    skills = [gold, SearchSkill(router)]
+    searcher = SearchSkill(router)
+    skills = [gold, searcher]
     mail = None
     if s.gmail_address and s.gmail_app_password:
         mail = MailSkill(router, EnvMailCredentials(s.gmail_address, s.gmail_app_password, s.telegram_allowed_user_ids))
@@ -55,7 +58,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     ksecret = s.user_keys_secret or s.internal_api_secret or s.telegram_webhook_secret
     keyflow = KeyFlow(UserKeyStore(f"{s.data_dir}/app.db", ksecret) if ksecret else None)
     prefs = PrefStore(f"{s.data_dir}/prefs.json")
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, pre_skills=[MemoryCommands(memory), PrefSkill(prefs), health, alerts, brief, expiry])
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=Researcher(router, searcher), pre_skills=[MemoryCommands(memory, summarize=make_summarizer(router)), PrefSkill(prefs), health, alerts, brief, expiry])
     dp = build_dispatcher(assistant, s.telegram_allowed_user_ids, router.stats,
                           Voice(s.data_dir, s.gemini_api_key, s.stt_model, groq_api_key=s.groq_api_key),
                           DocReader(router, s.gemini_api_key, s.stt_model), expiry, Images(router), keyflow)

@@ -69,6 +69,10 @@ class LongMemory:
         for attempt in range(len(self.retry_delays) + 1):
             try:
                 await asyncio.to_thread(self.backend.add, msgs, user_id=self.user_id)
+                try:
+                    await self.dedupe_exact()  # nothing is dropped except exact repeats
+                except Exception as e:
+                    log.error("dedupe failed: %s", type(e).__name__)
                 return
             except Exception as e:
                 log.error("remember failed (attempt %d): %s: %s", attempt + 1, type(e).__name__, str(e)[:300])
@@ -116,3 +120,19 @@ class LongMemory:
             except Exception as e:
                 log.error("delete failed: %s", type(e).__name__)
         return n
+
+    async def dedupe_exact(self) -> int:
+        """Delete memories whose text is identical (after Arabic normalization) to an older one. Nothing else is touched."""
+        from app.memory_quality import norm
+        seen, removed = set(), 0
+        for x in await self.list_all():  # oldest first is not guaranteed, so the first seen wins
+            k = norm(x["memory"])
+            if k in seen:
+                try:
+                    await asyncio.to_thread(self.backend.delete, x["id"])
+                    removed += 1
+                except Exception as e:
+                    log.error("dedupe delete failed: %s", type(e).__name__)
+            else:
+                seen.add(k)
+        return removed

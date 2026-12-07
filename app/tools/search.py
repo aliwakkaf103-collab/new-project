@@ -47,13 +47,11 @@ class SearchSkill:
     def matches(self, text: str) -> bool:
         return bool(SEARCH_RE.search(text))
 
-    async def try_handle(self, chat_id: int, text: str) -> str | None:
-        if not self.matches(text):
-            return None
-        q = clean_query(text)
-        hits = await asyncio.to_thread(self.search_fn, q, self.n)
+    async def gather(self, q: str) -> list[tuple[str, str, str]]:
+        """Search and read the pages: [(title, url, text)]. Empty when nothing readable."""
+        hits = [h for h in await asyncio.to_thread(self.search_fn, q, self.n) if str(h.get("href", "")).startswith("http")]
         if not hits:
-            return "حاولت أدور بس ما طلعلي نتائج هلق، جرب صياغة تانية أو بعيد المحاولة بعد شوي."
+            return []
         c = self.client or httpx.AsyncClient(timeout=12, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"})
         try:
             async def grab(h):
@@ -67,7 +65,16 @@ class SearchSkill:
         finally:
             if self.client is None:
                 await c.aclose()
-        srcs = [(h["title"], h["href"], b) for h, b in zip(hits, bodies) if b]
+        return [(h["title"], h["href"], b) for h, b in zip(hits, bodies) if b]
+
+    async def try_handle(self, chat_id: int, text: str) -> str | None:
+        """Explicit "ابحث عن ..." requests."""
+        if not self.matches(text):
+            return None
+        q = clean_query(text)
+        if not await asyncio.to_thread(self.search_fn, q, 1):
+            return "حاولت أدور بس ما طلعلي نتائج هلق، جرب صياغة تانية أو بعيد المحاولة بعد شوي."
+        srcs = await self.gather(q)
         if not srcs:
             return "لقيت نتائج بس ما قدرت أقرأ محتواها هلق."
         ctx = "\n\n".join(f"[{i}] {t}\n{b}" for i, (t, _, b) in enumerate(srcs, 1))
@@ -78,5 +85,8 @@ class SearchSkill:
             ans = res.text.strip()
         except Exception:
             ans = "ما قدرت ألخص هلق، هي المصادر اللي لقيتها:"
-        links = "\n".join(f"[{i}] {t[:70]} - {u}" for i, (t, u, _) in enumerate(srcs, 1))
-        return f"{ans}\n\nالمصادر:\n{links}"
+        return f"{ans}\n\nالمصادر:\n{links_text(srcs)}"
+
+
+def links_text(srcs) -> str:
+    return "\n".join(f"[{i}] {t[:70]} - {u}" for i, (t, u, _) in enumerate(srcs, 1))

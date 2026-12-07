@@ -14,7 +14,8 @@ from pathlib import Path
 
 log = logging.getLogger("voice")
 VOICE_MAX_CHARS = 450
-VOICE = "ar-SY-AmanyNeural"  # warm female Syrian (per tree 4.2.1); ar-SY-LaithNeural is the male option
+VOICE = "gemini:Erinome"  # Gemini TTS with Syrian delivery; falls back to Edge ar-SY-Amany automatically
+EDGE_FALLBACK = "ar-SY-AmanyNeural"  # warm female Syrian (per tree 4.2.1); ar-SY-LaithNeural is the male option
 STT_PROMPT = ("فرّغ هالتسجيل الصوتي حرفيا كما قيل (لهجة سورية غالبا). اكتب النص فقط بدون أي شرح. "
               "إذا ما في كلام مفهوم اكتب: [غير مفهوم]")
 _LINK = re.compile(r"https?://|\[\d+\]")
@@ -66,6 +67,57 @@ async def groq_whisper(data: bytes, mime: str, api_key: str, model: str = "whisp
     return r.text.strip()
 
 
+GEMINI_TTS_MODELS = ("gemini-3.8-flash-tts", "gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts")
+TTS_STYLE = "Say the following in natural Damascus Syrian Arabic dialect (not formal Arabic), warm and friendly, like a friend talking: "
+GEMINI_VOICES = {"Kore": "أنثى", "Callirrhoe": "أنثى", "Erinome": "أنثى", "Laomedeia": "أنثى", "Achernar": "أنثى",
+                 "Aoede": "أنثى", "Leda": "أنثى", "Zephyr": "أنثى", "Gacrux": "أنثى", "Sulafat": "أنثى",
+                 "Autonoe": "أنثى", "Despina": "أنثى", "Vindemiatrix": "أنثى",
+                 "Puck": "ذكر", "Charon": "ذكر", "Fenrir": "ذكر", "Orus": "ذكر", "Algenib": "ذكر", "Achird": "ذكر",
+                 "Alnilam": "ذكر"}
+EDGE_VOICES = {"ar-SY-AmanyNeural": "سوري أنثى (الصوت القديم)", "ar-SY-LaithNeural": "سوري ذكر",
+               "ar-LB-LaylaNeural": "لبناني أنثى", "ar-LB-RamiNeural": "لبناني ذكر",
+               "ar-EG-SalmaNeural": "مصري أنثى", "ar-EG-ShakirNeural": "مصري ذكر",
+               "ar-SA-HamedNeural": "سعودي ذكر", "ar-SA-ZariyahNeural": "سعودي أنثى"}
+
+
+def _wav(pcm: bytes, rate: int = 24000) -> bytes:
+    import io
+    import wave
+    b = io.BytesIO()
+    with wave.open(b, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(pcm)
+    return b.getvalue()
+
+
+async def gemini_tts_audio(text: str, voice_name: str, api_key: str, retries: int = 1) -> bytes:
+    """WAV bytes from Gemini TTS (free key). Tries the TTS models in order."""
+    from google import genai
+    from google.genai import types
+    client = genai.Client(api_key=api_key)
+    cfg = types.GenerateContentConfig(
+        response_modalities=["AUDIO"],
+        speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(
+            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name))))
+    last: Exception | None = None
+    for model in GEMINI_TTS_MODELS:
+        for i in range(retries + 1):
+            try:
+                r = await client.aio.models.generate_content(model=model, contents=TTS_STYLE + text, config=cfg)
+                pcm = r.candidates[0].content.parts[0].inline_data.data
+                if pcm:
+                    return _wav(pcm)
+                raise RuntimeError("empty audio")
+            except Exception as e:
+                last = e
+                if "404" in str(e) or "NOT_FOUND" in str(e) or "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
+                    break  # next model; retrying cannot help
+                await asyncio.sleep(0.8)
+    raise RuntimeError(f"gemini tts failed: {type(last).__name__}")
+
+
 async def edge_tts_mp3(text: str, voice: str, path: Path) -> None:
     import edge_tts
     await edge_tts.Communicate(text, voice).save(str(path))
@@ -86,7 +138,7 @@ async def to_ogg_opus(src: Path, dst: Path) -> None:
 class Voice:
     def __init__(self, data_dir: str, api_key: str = "", stt_model: str = "gemini-3.5-flash",
                  stt_fn=None, tts_fn=None, convert_fn=None, voice: str = VOICE,
-                 fallback_stt_fn=None, groq_api_key: str = ""):
+                 fallback_stt_fn=None, groq_api_key: str = "", gemini_tts_fn=None):
         self.dir = Path(data_dir) / "tts_cache"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.api_key, self.stt_model, self.voice = api_key, stt_model, voice
@@ -94,6 +146,8 @@ class Voice:
         self.tts_fn = tts_fn or edge_tts_mp3
         self.convert_fn = convert_fn or to_ogg_opus
         self.groq_api_key = groq_api_key
+        self.gemini_tts_fn = gemini_tts_fn or (gemini_tts_audio if api_key else None)
+        self._gem_down_until = 0.0
         self.fallback_stt_fn = fallback_stt_fn or (groq_whisper if groq_api_key else None)
 
     async def transcribe(self, data: bytes, mime: str = "audio/ogg") -> str:
@@ -105,20 +159,36 @@ class Voice:
             log.warning("primary stt failed (%s), trying whisper fallback", type(e).__name__)
             return await self.fallback_stt_fn(data, mime, self.groq_api_key)
 
-    async def synthesize(self, text: str) -> bytes | None:
-        """OGG/Opus bytes for Telegram, or None if TTS is down (caller then sends text only)."""
+    async def synthesize(self, text: str, voice: str | None = None) -> bytes | None:
+        """OGG/Opus bytes for Telegram, or None if every TTS engine is down (caller then sends text only).
+        voice is "gemini:Erinome" or "edge:ar-SY-AmanyNeural"; Gemini failures fall back to the Edge Syrian voice."""
+        import time
         text = speakable(text).strip()
-        key = hashlib.sha256(f"{self.voice}|{text}".encode()).hexdigest()[:32]
+        spec = voice or self.voice
+        if spec.startswith("edge:"):
+            spec = spec[5:]
+        elif not spec.startswith("gemini:") and "Neural" not in spec:
+            spec = "gemini:" + spec
+        key = hashlib.sha256(f"{spec}|{text}".encode()).hexdigest()[:32]
         ogg = self.dir / f"{key}.ogg"
         if ogg.exists():
             return ogg.read_bytes()
-        mp3 = self.dir / f"{key}.mp3"
+        src = self.dir / f"{key}.src"
         try:
-            await self.tts_fn(text, self.voice, mp3)
-            await self.convert_fn(mp3, ogg)
+            if spec.startswith("gemini:") and self.gemini_tts_fn and time.monotonic() >= self._gem_down_until:
+                try:
+                    src.write_bytes(await self.gemini_tts_fn(text, spec[7:], self.api_key))
+                    await self.convert_fn(src, ogg)
+                    return ogg.read_bytes()
+                except Exception as e:
+                    self._gem_down_until = time.monotonic() + 300  # quota/outage: skip Gemini for 5 minutes
+                    log.warning("gemini tts failed, using edge: %s", type(e).__name__)
+            edge = spec if "Neural" in spec else EDGE_FALLBACK
+            await self.tts_fn(text, edge, src)
+            await self.convert_fn(src, ogg)
             return ogg.read_bytes()
         except Exception as e:
             log.warning("tts failed: %s", type(e).__name__)
             return None
         finally:
-            mp3.unlink(missing_ok=True)
+            src.unlink(missing_ok=True)

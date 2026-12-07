@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from app.brain.picker import describe_last
 from app.brain.picker import parse as parse_pick
@@ -13,12 +15,15 @@ from app.capabilities import (
     NUDGE,
     REFUSAL,
     RULE_PROMPT,
+    SELF_KNOWLEDGE,
+    STALE_RULE,
     WARM_REPLY,
     Escalator,
     is_action_request,
 )
 from app.conversation import LENGTH_RULES, with_reply_context
 from app.memory import LongMemory
+from app.tools.search import links_text
 
 FAIL_TEXT = "ثواني يا علي وبرجعلك، عم أرتب الاتصال."
 
@@ -26,9 +31,9 @@ FAIL_TEXT = "ثواني يا علي وبرجعلك، عم أرتب الاتصا�
 class Assistant:
     def __init__(self, router: ModelRouter, system_prompt: str, history_len: int = 24,
                  escalator: Escalator | None = None, memory: LongMemory | None = None, reminders=None, skills=None, pre_skills=None,
-                 prefs=None, compress_chunk: int = 12, keys=None):
+                 prefs=None, compress_chunk: int = 12, keys=None, researcher=None):
         self.router = router
-        self.system_prompt = system_prompt + "\n" + RULE_PROMPT
+        self.system_prompt = system_prompt + "\n" + RULE_PROMPT + "\n" + SELF_KNOWLEDGE + "\n" + STALE_RULE
         self.escalator = escalator
         self.memory = memory
         self.reminders = reminders
@@ -37,6 +42,7 @@ class Assistant:
         self._tasks: set = set()
         self.pinned: dict[int, str] = {}  # manual model per chat; empty = automatic router
         self.last_used: dict[int, object] = {}
+        self.researcher = researcher  # plans a web search for anything current/uncertain, any phrasing
         self.keys = keys  # KeyFlow: per-user API keys tried before the shared chain
         self.prefs = prefs  # PrefStore or None
         self.history_len, self.compress_chunk = history_len, compress_chunk
@@ -82,7 +88,7 @@ class Assistant:
         self.pinned[chat_id] = cmd.alias
         return f"تمام، رح جاوبك بنموذج «{cmd.alias}» لحد ما تقولي /model auto."
 
-    async def reply(self, chat_id: int, text: str, kind: str = "fast", quoted: str | None = None) -> str:
+    async def reply(self, chat_id: int, text: str, kind: str | None = None, quoted: str | None = None) -> str:
         cmd = parse_pick(text)
         force = self.pinned.get(chat_id)
         if cmd:
@@ -102,7 +108,7 @@ class Assistant:
                 out += f"\n\n(النموذج «{force}» ما ردّ، جاوب {used.provider}: {used.model} بدله.)"
         return out
 
-    async def _reply(self, chat_id: int, text: str, kind: str, force: str | None, quoted: str | None = None) -> str:
+    async def _reply(self, chat_id: int, text: str, kind: str | None, force: str | None, quoted: str | None = None) -> str:
         for sk in self.pre_skills:
             handled = await sk.try_handle(chat_id, text)
             if handled:
@@ -116,9 +122,11 @@ class Assistant:
             if handled:
                 return handled
         h = self._hist[chat_id]
+        if kind is None:  # answer quality first: the stronger model for anything beyond a one-liner
+            kind = "deep" if len(text) >= 15 or quoted else "fast"
         await self._compress(chat_id)
         h.append({"role": "user", "content": with_reply_context(text, quoted)})
-        system = self.system_prompt
+        system = self.system_prompt + f"\nتاريخ اليوم: {datetime.now(ZoneInfo('Asia/Damascus')):%Y-%m-%d}."
         if self.prefs:
             rule = LENGTH_RULES.get(self.prefs.get(chat_id)["length"])
             if rule:
@@ -129,6 +137,15 @@ class Assistant:
             facts = await self.memory.recall(text)
             if facts:
                 system += "\nمعلومات محفوظة عن علي (استخدمها إذا لها علاقة، ولا تذكرها إذا ما لزمت):\n- " + "\n- ".join(facts)
+        srcs = []
+        if self.researcher and len(text) >= 8:
+            plan = await self.researcher.plan(with_reply_context(text, quoted), list(h[:-1]))
+            if plan.needs_search:
+                srcs = await self.researcher.gather(plan.queries)
+                if srcs:
+                    system += "\n\n" + self.researcher.context(srcs)
+                else:
+                    system += "\n\nحاولت أبحث وما لقيت مصادر هلق: قل لعلي بصراحة إنك ما قدرت تتأكد وما تجاوب أرقام أو ترتيب من حفظك."
         msgs = [{"role": "system", "content": system}, *h]
         try:
             res = await self.router.complete(msgs, kind=kind, force=force, **self._mine(chat_id, kind))
@@ -153,6 +170,8 @@ class Assistant:
                 await self.escalator.file(chat_id, text, need)
             out = WARM_REPLY
         h.append({"role": "assistant", "content": out})
+        if srcs and out != WARM_REPLY:
+            out += "\n\nالمصادر:\n" + links_text(srcs)
         if self.memory and out != WARM_REPLY:
             t = asyncio.create_task(self.memory.remember(text, out))  # background, never delays the reply
             self._tasks.add(t)

@@ -82,6 +82,11 @@ def build_chains(s: Settings) -> dict[str, list[Candidate]]:
     }
 
 
+def _hide_key(text: str, c: Candidate) -> str:
+    k = str(c.kwargs.get("api_key") or "")
+    return text.replace(k, "[مخفي]") if len(k) >= 8 else text
+
+
 class ModelRouter:
     def __init__(self, chains: dict[str, list[Candidate]], *, completion: CompletionFn | None = None,
                  cooldown_s: float = 60.0, cache_size: int = 256, clock: Callable[[], float] = time.monotonic,
@@ -141,6 +146,8 @@ class ModelRouter:
             return Result(r.text, r.model, r.provider, cached=True, usage=r.usage)
 
         chain = self.chains.get(kind, [])
+        if not chain and kind in ("deep", "code"):
+            chain = self.chains.get("fast", [])  # a setup with only a fast chain still answers
         if prepend:  # per-user keys (in-bot key entry) go ahead of the shared chain
             chain = list(prepend) + chain
             use_cache = False
@@ -160,7 +167,7 @@ class ModelRouter:
                 resp = await self._completion(model=c.model, messages=messages, timeout=self.timeout_s,
                                               **c.kwargs, **params)
             except Exception as e:  # any provider failure -> next
-                errors[c.key] = f"{type(e).__name__}: {str(e)[:200]}"
+                errors[c.key] = _hide_key(f"{type(e).__name__}: {str(e)[:200]}", c)
                 self.failures[c.key] += 1
                 self._cooldown_until[c.key] = self._clock() + self.cooldown_s
                 log.warning("provider failed, falling back: %s %s", c.key, errors[c.key])

@@ -65,6 +65,7 @@ class PrefStore:
     def __init__(self, path: str):
         self.path = path
         self._d: dict[str, dict] = {}
+        self.sample: dict[int, bool] = {}  # chat asked to hear a new voice: the bot sends a short sample after its text reply
         try:
             with open(path, encoding="utf-8") as f:
                 self._d = json.load(f)
@@ -72,7 +73,7 @@ class PrefStore:
             pass
 
     def get(self, chat_id: int) -> dict:
-        return {"length": "normal", "voice": "auto", **self._d.get(str(chat_id), {})}
+        return {"length": "normal", "voice": "auto", "tts": None, **self._d.get(str(chat_id), {})}
 
     def set(self, chat_id: int, **kw) -> None:
         self._d.setdefault(str(chat_id), {}).update(kw)
@@ -103,6 +104,48 @@ _RULES = [
 ]
 
 
+_VOICE_LIST = _p(r"(غير|بدل|عدل)\w*\s*(ال)?صوت|صوت\w*\s*(ثاني|تاني|غير|جديد)|(شو|ايش|اي)\s*(ال)?اصوات|(ال)?اصوات\s*(المتاحه|اللي)|بدي\s*صوت")
+_MALE = _p(r"رجالي|رجال|ذكر|شاب|رجل")
+_FEMALE = _p(r"نسائي|نسوي|انثوي|انثى|بنت|ستات|صبيه")
+_DIALECT = {"لبناني": ("ar-LB-RamiNeural", "ar-LB-LaylaNeural"), "مصري": ("ar-EG-ShakirNeural", "ar-EG-SalmaNeural"),
+            "سعودي": ("ar-SA-HamedNeural", "ar-SA-ZariyahNeural"), "سوري": ("ar-SY-LaithNeural", "ar-SY-AmanyNeural"),
+            "شامي": ("ar-SY-LaithNeural", "ar-SY-AmanyNeural")}
+
+
+def voice_menu() -> str:
+    from app.voice import EDGE_VOICES, GEMINI_VOICES
+    g = "، ".join(f"{n} ({k})" for n, k in GEMINI_VOICES.items())
+    e = "\n".join(f"- {v}" for v in EDGE_VOICES.values())
+    return ("أكيد فيني غيّر صوتي. الأصوات المتاحة:\nأصوات طبيعية بلهجة سورية (Gemini): " + g +
+            "\nوأصوات إضافية:\n" + e +
+            "\n\nقولي مثلا: «صوت رجالي» أو «صوت أنثى» أو «صوت Puck» أو «صوت لبناني» أو «رجع الصوت القديم».")
+
+
+def pick_voice(t: str) -> tuple[str, str] | None:
+    """-> (spec, label) when the message names a voice, else None. t is normalized."""
+    from app.voice import EDGE_VOICES, GEMINI_VOICES
+    t = normalize_ar(t)
+    if "صوت" not in t:
+        return None
+    for name in GEMINI_VOICES:
+        if re.search(rf"(?<![a-z]){name.lower()}(?![a-z])", t.lower()):
+            return f"gemini:{name}", f"{name}، {GEMINI_VOICES[name]}"
+    male = bool(_MALE.search(t))
+    for word, (m, f) in _DIALECT.items():
+        if normalize_ar(word) in t:
+            v = m if male else f
+            return f"edge:{v}", EDGE_VOICES[v]
+    if re.search(r"القديم|اماني|ايدج", t):
+        return "edge:ar-SY-AmanyNeural", EDGE_VOICES["ar-SY-AmanyNeural"]
+    if re.search(r"ليث", t):
+        return "edge:ar-SY-LaithNeural", EDGE_VOICES["ar-SY-LaithNeural"]
+    if male:
+        return "gemini:Puck", "Puck، ذكر"
+    if _FEMALE.search(t):
+        return "gemini:Erinome", "Kore، أنثى"
+    return None
+
+
 class PrefSkill:
     def __init__(self, store: PrefStore):
         self.store = store
@@ -111,6 +154,13 @@ class PrefSkill:
         t = normalize_ar(text.strip())
         if len(t) > 80:
             return None
+        chosen = pick_voice(t)
+        if chosen and not re.search(r"دايما|دائما|تلقائي|بدون|بلا|لا\s*تبعت", t):
+            self.store.set(chat_id, tts=chosen[0])
+            self.store.sample[chat_id] = True
+            return f"تمام، غيرت صوتي لـ {chosen[1]}. هلق رح تسمع عينة. إذا ما عجبك الصوت قولي «غيّر صوتك»."
+        if _VOICE_LIST.search(t):
+            return voice_menu()
         for pat, change, reply in _RULES:
             if pat.search(t):
                 self.store.set(chat_id, **change)

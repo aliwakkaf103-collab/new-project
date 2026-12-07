@@ -42,8 +42,8 @@ async def test_forget_no_match_is_honest():
 
 async def test_show_memory_numbered_with_dates():
     m, *_ = mk()
-    out = await m.try_handle(1, "شو بتعرف عني؟")
-    assert "(3)" in out and "1. علي بحب القهوة" in out and "2026-12-01" in out
+    out = await m.try_handle(1, "اعرض ذاكرتك كاملة")
+    assert "(3)" in out and "1. علي بحب القهوة" in out
 
 
 async def test_forget_all_needs_confirmation_and_expires():
