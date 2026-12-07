@@ -22,6 +22,10 @@ class Settings(BaseSettings):
     groq_api_key: str = ""
     openrouter_api_key: str = ""
     ollama_base_url: str = ""
+    github_models_token: str = ""  # a GitHub token with models access; free, rate-limited, no card
+    mistral_api_key: str = ""  # La Plateforme "Free mode", no card
+    cloudflare_account_id: str = ""  # Workers AI: 10,000 neurons/day free, no card
+    cloudflare_api_token: str = ""
 
     system_prompt: str = PERSONA
 
@@ -43,6 +47,13 @@ class Settings(BaseSettings):
     model_groq_fast: str = "groq/llama-3.3-70b-versatile"
     model_groq_deep: str = "groq/openai/gpt-oss-120b"
     model_openrouter: str = "openrouter/meta-llama/llama-3.3-70b-instruct:free"
+    # OpenAI-compatible endpoints go through LiteLLM's openai/ prefix with an api_base (ids are env-overridable).
+    model_github_fast: str = "openai/openai/gpt-4.1-mini"
+    model_github_deep: str = "openai/openai/gpt-4.1,openai/meta/llama-3.3-70b-instruct"
+    model_mistral_fast: str = "mistral/mistral-small-latest"
+    model_mistral_deep: str = "mistral/mistral-large-latest"
+    model_cloudflare_fast: str = "openai/@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    model_cloudflare_deep: str = "openai/@cf/openai/gpt-oss-120b"
     model_ollama: str = "ollama/qwen3:8b"
 
 

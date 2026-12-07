@@ -81,3 +81,25 @@ def test_build_chains_only_with_keys():
     c = build_chains(Settings(gemini_api_key="k", groq_api_key="g", ollama_base_url="http://x", _env_file=None))
     assert [x.provider for x in c["deep"]] == ["gemini"] * 3 + ["groq", "ollama"]
     assert {x.provider for x in c["vision"]} == {"gemini"}
+
+
+def test_new_free_providers_join_chain_only_with_credentials_and_in_order():
+    from app.brain.router import build_chains
+    from app.config import Settings
+    base = build_chains(Settings(gemini_api_key="k", _env_file=None))
+    assert {c.provider for c in base["fast"]} == {"gemini"}
+    s = Settings(gemini_api_key="k", groq_api_key="g", github_models_token="gh", mistral_api_key="m",
+                 cloudflare_account_id="acc", cloudflare_api_token="cf", openrouter_api_key="o", _env_file=None)
+    c = build_chains(s)
+    order = []
+    for x in c["deep"]:
+        if x.provider not in order:
+            order.append(x.provider)
+    assert order == ["gemini", "groq", "github", "cloudflare", "mistral", "openrouter"]
+    gh = next(x for x in c["fast"] if x.provider == "github")
+    assert gh.kwargs["api_base"] == "https://models.github.ai/inference" and gh.model.startswith("openai/")
+    cf = next(x for x in c["fast"] if x.provider == "cloudflare")
+    assert "/accounts/acc/ai/v1" in cf.kwargs["api_base"]
+    # half-configured Cloudflare (token without account id) must not be added
+    half = build_chains(Settings(cloudflare_api_token="cf", _env_file=None))
+    assert not half["fast"]
