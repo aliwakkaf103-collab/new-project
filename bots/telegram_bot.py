@@ -85,6 +85,10 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
         s = router_stats() if router_stats else {}
         await m.answer(f"شغال. إحصاء النماذج: {s}")
 
+    @r.message(Command("model"))
+    async def model_cmd(m: Message):
+        await send_chunks(m, await assistant.reply(m.chat.id, m.text))
+
     @r.message(F.text)
     async def text(m: Message):
         stop = asyncio.Event()

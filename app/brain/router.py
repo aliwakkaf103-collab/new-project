@@ -99,10 +99,31 @@ class ModelRouter:
         self.usage_tokens: dict[str, int] = defaultdict(int)
         self.failures: dict[str, int] = defaultdict(int)
         self.warn_at = warn_at or {}
+        self.last: Result | None = None  # the model that produced the most recent answer
 
     @classmethod
     def from_settings(cls, s: Settings, **kw) -> ModelRouter:
         return cls(build_chains(s), **kw)
+
+    def all_models(self) -> list[str]:
+        """Every distinct provider:model across chains, in chain order (for the manual picker)."""
+        seen: list[str] = []
+        for kind in KINDS:
+            for c in self.chains.get(kind, []):
+                if c.key not in seen:
+                    seen.append(c.key)
+        return seen
+
+    def resolve(self, alias: str) -> list[Candidate]:
+        """Candidates whose provider:model contains every word of the alias (case-insensitive)."""
+        words = [w for w in alias.lower().replace("-", " ").replace("/", " ").replace(":", " ").split() if w]
+        out: list[Candidate] = []
+        for kind in KINDS:
+            for c in self.chains.get(kind, []):
+                hay = c.key.lower().replace("-", " ").replace("/", " ").replace(":", " ")
+                if words and all(w in hay for w in words) and all(c.key != o.key for o in out):
+                    out.append(c)
+        return out
 
     def available(self, kind: str) -> list[str]:
         return [c.key for c in self.chains.get(kind, [])]
@@ -111,7 +132,7 @@ class ModelRouter:
         return hashlib.sha256(json.dumps([kind, messages], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
     async def complete(self, messages: list[dict], kind: str = "fast", *, use_cache: bool = False,
-                       **params: Any) -> Result:
+                       force: str | None = None, **params: Any) -> Result:
         if kind not in KINDS:
             raise ValueError(f"unknown kind {kind}")
         ck = self._cache_key(kind, messages) if use_cache else ""
@@ -120,6 +141,10 @@ class ModelRouter:
             return Result(r.text, r.model, r.provider, cached=True, usage=r.usage)
 
         chain = self.chains.get(kind, [])
+        if force:  # manual pick goes first; the normal chain stays behind it as the safety net
+            picked = self.resolve(force)
+            chain = picked + [c for c in chain if all(c.key != p.key for p in picked)]
+            use_cache = False
         if not chain:
             raise AllProvidersFailed({"config": "no provider configured for " + kind})
         now = self._clock()
@@ -146,6 +171,7 @@ class ModelRouter:
             self.usage_calls[c.key] += 1
             self.usage_tokens[c.key] += tokens
             res = Result(text, c.model, c.provider, usage={"total_tokens": tokens})
+            self.last = res
             if use_cache:
                 if len(self._cache) >= self._cache_size:
                     self._cache.pop(next(iter(self._cache)))
