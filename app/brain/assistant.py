@@ -34,10 +34,11 @@ FAIL_TEXT = "ثواني يا علي وبرجعلك، عم أرتب الاتصا�
 class Assistant:
     def __init__(self, router: ModelRouter, system_prompt: str, history_len: int = 24,
                  escalator: Escalator | None = None, memory: LongMemory | None = None, reminders=None, skills=None, pre_skills=None,
-                 prefs=None, compress_chunk: int = 12, keys=None, researcher=None, profiles=None):
+                 prefs=None, compress_chunk: int = 12, keys=None, researcher=None, profiles=None, tools=None):
         self.router = router
         self.system_prompt = system_prompt + "\n" + RULE_PROMPT + "\n" + SELF_KNOWLEDGE + "\n" + STALE_RULE
         self.generic_prompt = GENERIC_PERSONA + "\n" + RULE_PROMPT_GENERIC + "\n" + SELF_KNOWLEDGE + "\n" + STALE_RULE
+        self.tools = tools  # ToolRegistry (FastMCP): one tool step for action requests that would otherwise be escalated
         self.profiles = profiles  # None = single-owner behaviour (every chat is the owner)
         self.escalator = escalator
         self.memory = memory
@@ -186,6 +187,10 @@ class Assistant:
                 out = self._loc(chat_id, CLARIFY)
         elif wants_tool:
             need = m.group(1).strip() if m else text
+            via_tool = await self.tools.try_tool(self.router, chat_id, text) if self.tools is not None else None
+            if via_tool:
+                h.append({"role": "assistant", "content": via_tool})
+                return self._loc(chat_id, via_tool)
             if self.escalator:
                 await self.escalator.file(chat_id, text, need)
             out = self._loc(chat_id, WARM_REPLY)
