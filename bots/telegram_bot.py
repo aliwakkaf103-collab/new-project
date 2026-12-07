@@ -66,7 +66,7 @@ async def keep_typing(bot: Any, chat_id: int, stop: asyncio.Event, interval: flo
             pass
 
 
-def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None) -> Router:
+def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None) -> Router:
     r = Router()
     allowed = allowed_ids.ids if hasattr(allowed_ids, "ids") else set(allowed_ids)  # live set: whitelist edits apply at once
     batcher = Batcher()
@@ -191,6 +191,10 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
             stop.set()
             await task
         await send_chunks(m, answer)
+        if ledger is not None:
+            xf = ledger.take_file(m.chat.id)
+            if xf is not None:
+                await m.answer_document(BufferedInputFile(xf.read_bytes(), filename=xf.name))
         if voice is not None and voice_pref(m.chat.id) == "always" and should_speak(answer, True):
             await speak(m, answer)
         await maybe_sample(m)
@@ -254,7 +258,11 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
                     from app.docs import detect_mime
                     answer = await expiry.from_document(m.chat.id, buf.read(), detect_mime(name, mime))
                 else:
-                    answer = await docs.read(buf.read(), name, mime, m.caption or "")
+                    on = ledger is not None and ledger.active(m.chat.id)
+                    from app.ledger import EXTRACT_NOTE
+                    answer = await docs.read(buf.read(), name, mime, (m.caption or "") + (EXTRACT_NOTE if on else ""))
+                    if on:
+                        answer += await ledger.offer(m.chat.id, answer)
                     if actionable is not None:
                         answer += await actionable.offer(m.chat.id, answer)
         except Exception:
@@ -271,9 +279,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     return r
 
 
-def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None) -> Dispatcher:
+def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None) -> Dispatcher:
     dp = Dispatcher()
-    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest))
+    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest, ledger))
     return dp
 
 
