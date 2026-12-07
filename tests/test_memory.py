@@ -72,3 +72,20 @@ async def test_remember_retries_then_succeeds():
 async def test_remember_gives_up_quietly():
     b = FakeBackend(fail=True)
     await LongMemory(b, retry_delays=(0, 0)).remember("a", "b")
+
+
+async def test_model_not_found_is_not_retried():
+    class NotFound(FakeBackend):
+        n = 0
+
+        def add(self, messages, **kw):
+            NotFound.n += 1
+            raise RuntimeError("LLM extraction failed: 404 NOT_FOUND models/x is not found")
+
+    await LongMemory(NotFound(), retry_delays=(0, 0)).remember("a", "b")
+    assert NotFound.n == 1
+
+
+def test_mem0_defaults_are_concrete_ids():
+    from app.config import Settings
+    assert "latest" not in Settings(_env_file=None).mem0_llm_model

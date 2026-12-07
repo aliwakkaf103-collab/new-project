@@ -27,7 +27,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     router = router or ModelRouter.from_settings(s)
     notify = resend_notifier(s.resend_api_key, s.escalation_email, s.email_from) if s.resend_api_key else None
     escalator = escalator or Escalator(CapabilityStore(f"{s.data_dir}/app.db"), notify)
-    memory = memory or LongMemory(build_mem0(s.gemini_api_key, s.data_dir) if s.gemini_api_key else None)
+    memory = memory or LongMemory(build_mem0(s.gemini_api_key, s.data_dir, s.mem0_llm_model) if s.gemini_api_key else None)
     reminders = reminders or Reminders(ReminderStore(f"{s.data_dir}/app.db"), router)
     assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders)
     dp = build_dispatcher(assistant, s.telegram_allowed_user_ids, router.stats)

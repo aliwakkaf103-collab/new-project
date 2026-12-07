@@ -23,13 +23,15 @@ class MemoryBackend(Protocol):
     def search(self, query: str, **kw: Any) -> Any: ...
 
 
-def build_mem0(gemini_api_key: str, data_dir: str = "data") -> MemoryBackend:
+def build_mem0(gemini_api_key: str, data_dir: str = "data", llm_model: str = "gemini-3.5-flash-lite",
+               embed_model: str = "models/gemini-embedding-001") -> MemoryBackend:
     os.environ.setdefault("MEM0_TELEMETRY", "False")  # privacy: no usage tracking
+    # Mem0 may call the stable v1 API, where "-latest" aliases do not exist: use concrete model ids only.
     from mem0 import Memory
 
     cfg = {
-        "llm": {"provider": "gemini", "config": {"model": "gemini-flash-lite-latest", "api_key": gemini_api_key}},
-        "embedder": {"provider": "gemini", "config": {"model": "models/gemini-embedding-001",
+        "llm": {"provider": "gemini", "config": {"model": llm_model, "api_key": gemini_api_key}},
+        "embedder": {"provider": "gemini", "config": {"model": embed_model,
                                                        "api_key": gemini_api_key, "embedding_dims": 768}},
         "vector_store": {"provider": "qdrant", "config": {"path": f"{data_dir}/qdrant", "embedding_model_dims": 768,
                                                            "collection_name": "ali_memory"}},
@@ -70,5 +72,7 @@ class LongMemory:
                 return
             except Exception as e:
                 log.error("remember failed (attempt %d): %s: %s", attempt + 1, type(e).__name__, str(e)[:300])
+                if "NOT_FOUND" in str(e) or "404" in str(e)[:40]:
+                    return  # wrong model id: retrying cannot help
                 if attempt < len(self.retry_delays):
                     await asyncio.sleep(self.retry_delays[attempt])
