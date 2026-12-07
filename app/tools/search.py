@@ -18,9 +18,14 @@ PROMPT = ("جاوب بالعربية (لهجة سورية بسيطة) على س�
           "اذكر رقم المصدر [1] [2] بجانب كل معلومة. اختصر.")
 
 
+FALLBACK = ("جاوب علي بالعربية (لهجة سورية بسيطة) من معرفتك العامة على طلبه. ابدأ بجملة قصيرة تقول إنك ما قدرت توصل لمصادر حية هلق "
+            "فالجواب من معلوماتك وممكن ما يكون محدّث، وبعدها أعطه الخلاصة المفيدة مباشرة. لا تخترع أرقاما أو أخبارا حديثة؛ "
+            "إذا السؤال عن شي حديث جدا قل بصراحة إنك مو متأكد واقترح كيف يتحقق.")
+
+
 def _ddg(query: str, n: int) -> list[dict]:
     from ddgs import DDGS
-    for be in ("auto", "bing", "yahoo"):
+    for be in ("bing", "yahoo", "brave", "auto"):
         try:
             r = DDGS().text(query, max_results=n, backend=be)
             if r:
@@ -47,11 +52,17 @@ class SearchSkill:
     def matches(self, text: str) -> bool:
         return bool(SEARCH_RE.search(text))
 
-    async def gather(self, q: str) -> list[tuple[str, str, str]]:
-        """Search and read the pages: [(title, url, text)]. Empty when nothing readable."""
-        hits = [h for h in await asyncio.to_thread(self.search_fn, q, self.n) if str(h.get("href", "")).startswith("http")]
-        if not hits:
-            return []
+    async def find(self, q: str) -> list[dict]:
+        """ONE search call (a second one right after often comes back empty from rate limits); retried once after a pause."""
+        for attempt in range(2):
+            hits = [h for h in await asyncio.to_thread(self.search_fn, q, self.n) if str(h.get("href", "")).startswith("http")]
+            if hits:
+                return hits
+            await asyncio.sleep(0 if attempt else 1.0)
+        return []
+
+    async def read(self, hits: list[dict]) -> list[tuple[str, str, str]]:
+        """Read the pages, falling back to the search snippet per page: [(title, url, text)]."""
         c = self.client or httpx.AsyncClient(timeout=12, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"})
         try:
             async def grab(h):
@@ -60,23 +71,30 @@ class SearchSkill:
                     body = await asyncio.to_thread(_extract, r.text) if r.status_code == 200 else ""
                 except Exception:
                     body = ""
-                return body or h.get("body", "")
+                return body or h.get("body", "") or h.get("title", "")
             bodies = await asyncio.gather(*(grab(h) for h in hits))
         finally:
             if self.client is None:
                 await c.aclose()
-        return [(h["title"], h["href"], b) for h, b in zip(hits, bodies) if b]
+        return [(h.get("title", h["href"]), h["href"], b) for h, b in zip(hits, bodies) if b]
+
+    async def gather(self, q: str) -> list[tuple[str, str, str]]:
+        hits = await self.find(q)
+        return await self.read(hits) if hits else []
 
     async def try_handle(self, chat_id: int, text: str) -> str | None:
-        """Explicit "ابحث عن ..." requests."""
+        """Explicit "ابحث عن ..." requests. Always answers: from the pages, else the snippets, else (clearly labelled) general knowledge."""
         if not self.matches(text):
             return None
         q = clean_query(text)
-        if not await asyncio.to_thread(self.search_fn, q, 1):
-            return "حاولت أدور بس ما طلعلي نتائج هلق، جرب صياغة تانية أو بعيد المحاولة بعد شوي."
         srcs = await self.gather(q)
         if not srcs:
-            return "لقيت نتائج بس ما قدرت أقرأ محتواها هلق."
+            try:
+                res = await self.router.complete([{"role": "system", "content": FALLBACK},
+                                                  {"role": "user", "content": q}], kind="deep")
+                return res.text.strip()
+            except Exception:
+                return "حاولت أدور بس ما طلعلي نتائج هلق، جرب صياغة تانية أو بعيد المحاولة بعد شوي."
         ctx = "\n\n".join(f"[{i}] {t}\n{b}" for i, (t, _, b) in enumerate(srcs, 1))
         try:
             res = await self.router.complete([{"role": "system", "content": PROMPT},
