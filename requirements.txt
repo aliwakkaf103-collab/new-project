@@ -9,3 +9,6 @@ aiogram>=3.13
 httpx>=0.27
 mem0ai>=2.0
 tzdata
+ddgs>=9
+trafilatura>=2
+edge-tts>=7

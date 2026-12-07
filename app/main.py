@@ -15,6 +15,8 @@ from app.config import Settings, get_settings
 from app.logging_setup import setup_logging
 from app.memory import LongMemory, build_mem0
 from app.reminders import Reminders, ReminderStore
+from app.tools.gold import GoldSkill
+from app.tools.search import SearchSkill
 from bots.telegram_bot import build_dispatcher, make_bot
 
 log = logging.getLogger("app")
@@ -29,7 +31,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     escalator = escalator or Escalator(CapabilityStore(f"{s.data_dir}/app.db"), notify)
     memory = memory or LongMemory(build_mem0(s.gemini_api_key, s.data_dir, s.mem0_llm_model) if s.gemini_api_key else None)
     reminders = reminders or Reminders(ReminderStore(f"{s.data_dir}/app.db"), router)
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders)
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=[GoldSkill(), SearchSkill(router)])
     dp = build_dispatcher(assistant, s.telegram_allowed_user_ids, router.stats)
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
