@@ -54,7 +54,8 @@ def test_code_login_flow_cookie_flags_and_chat_shares_history_with_telegram():
     r = login(c, sent)
     ck = r.headers["set-cookie"].lower()
     assert "httponly" in ck and "secure" in ck and "samesite=lax" in ck
-    assert c.get("/web/api/me").json() == {"name": "علي", "bot": "كورونا"}
+    m = c.get("/web/api/me").json()
+    assert (m["name"], m["bot"], m["owner"]) == ("علي", "كورونا", False)
     h = c.get("/web/api/history").json()["messages"]
     assert h == [{"role": "user", "text": "قديم"}, {"role": "assistant", "text": "رد قديم"}]  # the same history Telegram uses
     out = c.post("/web/api/send", json={"text": "كيفك"}, headers=H).json()
@@ -139,3 +140,94 @@ def test_sessions_are_stored_hashed():
 def test_bad_ids_are_just_unknown(cid):
     c, a, sent, *_ = mk()
     assert c.post("/web/api/code", json={"chat_id": cid}).status_code == 200 and sent == []
+
+
+# ---- v3.18: the full site (settings, sessions, owner user management, status) ----
+def mk2(tmp_path):
+    from app.access import AllowList
+    from app.conversation import PrefStore
+    from app.profiles import Profiles
+    al = AllowList(tmp_path / "a.db", [5, 6], [5])
+    prefs, prof = PrefStore(str(tmp_path / "p.json")), Profiles(tmp_path / "pr.db", al.admins)
+    store, sent, t = WebStore(":memory:"), [], [1000.0]
+
+    async def send_code(cid, code): sent.append((cid, code))
+    app = FastAPI()
+    app.include_router(build_web_router(Assistant(), al.ids, store, send_code, prof, None, "https://x.example", clock=lambda: t[0], prefs=prefs, allowlist=al, version="9.9", started=900.0))
+    owner, friend = (TestClient(app, base_url="https://x.example") for _ in range(2))
+    for c, cid in ((owner, 5), (friend, 6)):
+        c.post("/web/api/code", json={"chat_id": cid})
+        assert c.post("/web/api/verify", json={"chat_id": cid, "code": sent[-1][1]}).status_code == 200
+    return owner, friend, al, prefs, prof, store, t
+
+
+def test_settings_are_per_user_and_validated(tmp_path):
+    o, f, al, prefs, prof, *_ = mk2(tmp_path)
+    assert o.get("/web/api/settings").json() == {"bot": "", "voice": "auto", "length": "normal"}
+    assert o.post("/web/api/settings", json={"voice": "only"}).status_code == 403  # custom header needed
+    assert o.post("/web/api/settings", json={"voice": "only", "length": "short", "bot": "كورونا"}, headers=H).json()["bot"] == "كورونا"
+    assert o.get("/web/api/settings").json() == {"bot": "كورونا", "voice": "only", "length": "short"}
+    assert f.get("/web/api/settings").json() == {"bot": "", "voice": "auto", "length": "normal"}  # the friend's own settings
+    assert prefs.get(5)["voice"] == "only" and prefs.get(6)["voice"] == "auto"
+    assert o.post("/web/api/settings", json={"voice": "loud"}, headers=H).status_code == 400
+    assert o.post("/web/api/settings", json={"bot": ""}, headers=H).json()["bot"] == "" and prof.bot_name(5) is None
+
+
+def test_sessions_list_revoke_and_never_touch_other_users(tmp_path):
+    o, f, al, prefs, prof, store, t = mk2(tmp_path)
+    assert len(o.get("/web/api/sessions").json()["sessions"]) == 1
+    store.add_session(5, t[0], "Mozilla/5.0 (iPhone) Safari")
+    s = o.get("/web/api/sessions").json()["sessions"]
+    assert len(s) == 2 and sum(x["current"] for x in s) == 1 and any(x["device"] == "Safari على iPhone" for x in s)
+    other = next(x for x in f.get("/web/api/sessions").json()["sessions"])
+    assert o.post("/web/api/sessions/revoke", json={"id": other["id"]}, headers=H).json()["revoked"] == 0  # not his
+    assert f.get("/web/api/me").status_code == 200
+    cur = next(x for x in s if x["current"])
+    assert o.post("/web/api/sessions/revoke", json={"id": cur["id"]}, headers=H).json()["revoked"] == 0  # current stays (use logout)
+    assert o.post("/web/api/sessions/revoke", json={"id": "*"}, headers=H).json()["revoked"] == 1
+    assert len(o.get("/web/api/sessions").json()["sessions"]) == 1 and f.get("/web/api/me").status_code == 200
+
+
+def test_owner_manages_users_friend_cannot(tmp_path):
+    o, f, al, *_ = mk2(tmp_path)
+    assert f.get("/web/api/admin/users").status_code == 403
+    assert f.post("/web/api/admin/users/add", json={"id": 77}, headers=H).status_code == 403
+    assert f.post("/web/api/admin/users/remove", json={"id": 5}, headers=H).status_code == 403
+    assert o.get("/web/api/me").json()["owner"] is True and f.get("/web/api/me").json()["owner"] is False
+    assert [u["id"] for u in o.get("/web/api/admin/users").json()["users"]] == [5, 6]
+    assert o.post("/web/api/admin/users/add", json={"id": 77}).status_code == 403  # header needed
+    assert o.post("/web/api/admin/users/add", json={"id": 77}, headers=H).json()["new"] is True and 77 in al.ids
+    assert o.post("/web/api/admin/users/remove", json={"id": 5}, headers=H).status_code == 400  # the owner stays
+    assert o.post("/web/api/admin/users/add", json={"id": -3}, headers=H).status_code == 422
+    out = o.post("/web/api/admin/users/remove", json={"id": 6}, headers=H).json()
+    assert out["removed"] is True and 6 not in al.ids
+    assert f.get("/web/api/me").status_code == 401  # removed = locked out at once
+
+
+def test_status_page_data_and_nav_is_in_the_page(tmp_path):
+    o, f, *_ = mk2(tmp_path)
+    assert o.get("/web/api/status").json() == {"version": "9.9", "uptime_s": 100, "users": 2}
+    assert f.get("/web/api/status").json()["users"] is None  # the friend does not see the user count
+    html = o.get("/chat").text
+    for k in ("pane-settings", "pane-sessions", "pane-admin", "pane-status", 'id="nav"'):
+        assert k in html
+    assert "innerHTML" not in html
+    assert WebStore(":memory:").sessions(1, 0) == []
+
+
+def test_old_session_table_is_upgraded_in_place(tmp_path):
+    import sqlite3
+    p = tmp_path / "old.db"
+    db = sqlite3.connect(p)
+    db.execute("CREATE TABLE web_sessions(h TEXT PRIMARY KEY, chat_id INTEGER, exp REAL)")
+    db.execute("INSERT INTO web_sessions VALUES('abc',5,9e9)")
+    db.commit()
+    db.close()
+    st = WebStore(p)
+    assert st.sessions(5, 0)[0]["ua"] == "" and st.add_session(5, 1.0, "x")
+
+
+def test_favicon_is_served():
+    c, *_ = mk()
+    r = c.get("/favicon.ico")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("image/svg+xml") and b"<svg" in r.content

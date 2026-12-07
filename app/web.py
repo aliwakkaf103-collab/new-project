@@ -42,15 +42,34 @@ class WebStore:
         CREATE TABLE IF NOT EXISTS web_sessions(h TEXT PRIMARY KEY, chat_id INTEGER, exp REAL);
         CREATE TABLE IF NOT EXISTS web_codes(chat_id INTEGER PRIMARY KEY, h TEXT, exp REAL, tries INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS web_links(h TEXT PRIMARY KEY, chat_id INTEGER, exp REAL);""")
+        for col in ("created REAL DEFAULT 0", "ua TEXT DEFAULT ''"):  # older deployments: add the columns in place
+            try:
+                self.db.execute(f"ALTER TABLE web_sessions ADD COLUMN {col}")
+            except sqlite3.OperationalError:
+                pass
         self.db.commit()
 
-    def add_session(self, chat_id: int, now: float) -> str:
+    def add_session(self, chat_id: int, now: float, ua: str = "") -> str:
         tok = secrets.token_urlsafe(32)
         with self.lock:
             self.db.execute("DELETE FROM web_sessions WHERE exp<?", (now,))
-            self.db.execute("INSERT INTO web_sessions VALUES(?,?,?)", (_h(tok), chat_id, now + SESSION_TTL))
+            self.db.execute("INSERT INTO web_sessions(h,chat_id,exp,created,ua) VALUES(?,?,?,?,?)", (_h(tok), chat_id, now + SESSION_TTL, now, ua[:200]))
             self.db.commit()
         return tok
+
+    def sessions(self, chat_id: int, now: float) -> list[dict]:
+        rows = self.db.execute("SELECT h, created, ua FROM web_sessions WHERE chat_id=? AND exp>? ORDER BY created DESC", (chat_id, now)).fetchall()
+        return [{"id": r[0][:16], "h": r[0], "created": r[1], "ua": r[2] or ""} for r in rows]
+
+    def revoke(self, chat_id: int, sid: str, keep_h: str | None = None) -> int:
+        """Drop one of this user's sessions by its short id; sid '*' drops all except keep_h. Never touches another user's sessions."""
+        with self.lock:
+            if sid == "*":
+                cur = self.db.execute("DELETE FROM web_sessions WHERE chat_id=? AND h<>?", (chat_id, keep_h or ""))
+            else:
+                cur = self.db.execute("DELETE FROM web_sessions WHERE chat_id=? AND substr(h,1,16)=? AND h<>?", (chat_id, sid[:16], keep_h or ""))
+            self.db.commit()
+            return cur.rowcount
 
     def session(self, tok: str | None, now: float) -> int | None:
         if not tok:
@@ -130,8 +149,41 @@ class Msg(BaseModel):
     text: str = Field(max_length=MAX_TEXT)
 
 
-def build_web_router(assistant, allowed, store: WebStore, send_code, profiles=None, is_secret=None, base_url: str = "", clock=time.time) -> APIRouter:
+FAVICON = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="16" fill="#4a2e2a"/>'
+           '<text x="32" y="45" font-family="Georgia,serif" font-size="38" text-anchor="middle" fill="#f6f3ee">K</text></svg>')
+
+
+class Settings(BaseModel):
+    bot: str | None = Field(default=None, max_length=40)
+    voice: str | None = None
+    length: str | None = None
+
+
+class Revoke(BaseModel):
+    id: str = Field(max_length=40)
+
+
+class UserId(BaseModel):
+    id: int = Field(gt=0, lt=10**15)
+
+
+VOICE_MODES = {"auto", "always", "only", "never"}
+LENGTHS = {"short", "normal", "detailed"}
+STARTED = time.time()
+
+
+def ua_label(ua: str) -> str:
+    u = ua.lower()
+    dev = "iPhone" if "iphone" in u else "iPad" if "ipad" in u else "Android" if "android" in u else "Mac" if "mac os" in u else "Windows" if "windows" in u else "Linux" if "linux" in u else "جهاز"
+    br = "Edge" if "edg/" in u else "Chrome" if "chrome" in u or "crios" in u else "Firefox" if "firefox" in u else "Safari" if "safari" in u else "متصفح"
+    return f"{br} على {dev}"
+
+
+def build_web_router(assistant, allowed, store: WebStore, send_code, profiles=None, is_secret=None, base_url: str = "", clock=time.time,
+                     prefs=None, allowlist=None, version: str = "", started: float | None = None) -> APIRouter:
+    """prefs: PrefStore (reply mode, length). allowlist: AllowList (owner's user management). Both optional: the page hides what is missing."""
     r = APIRouter()
+    t0 = started or STARTED
     secure = base_url.startswith("https")
     locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
     code_log: dict[int, deque] = defaultdict(deque)
@@ -153,13 +205,29 @@ def build_web_router(assistant, allowed, store: WebStore, send_code, profiles=No
             raise HTTPException(401, "not signed in")
         return cid
 
-    def start_session(resp: Response, chat_id: int) -> None:
-        resp.set_cookie(COOKIE, store.add_session(chat_id, clock()), max_age=SESSION_TTL, httponly=True, secure=secure, samesite="lax", path="/")
+    def owner(wsid: str | None) -> int:
+        cid = user(wsid)
+        if allowlist is None or not allowlist.is_admin(cid):
+            raise HTTPException(403, "owner only")
+        return cid
+
+    def ajax(request: Request) -> None:  # state-changing calls need the custom header: a cross-site form cannot set it
+        if request.headers.get("x-requested-with") != "web-chat":
+            raise HTTPException(403, "bad request")
+
+    def start_session(resp: Response, chat_id: int, request: Request | None = None) -> None:
+        ua = request.headers.get("user-agent", "") if request else ""
+        resp.set_cookie(COOKIE, store.add_session(chat_id, clock(), ua), max_age=SESSION_TTL, httponly=True, secure=secure, samesite="lax", path="/")
 
     def nostore(resp: Response) -> None:
         resp.headers["Cache-Control"] = "no-store"
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["Referrer-Policy"] = "no-referrer"
+
+    @r.get("/favicon.ico")
+    @r.get("/favicon.svg")
+    async def favicon():
+        return Response(FAVICON, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
 
     @r.get("/chat", response_class=HTMLResponse)
     @r.get("/web/login", response_class=HTMLResponse)
@@ -191,17 +259,17 @@ def build_web_router(assistant, allowed, store: WebStore, send_code, profiles=No
         if body.chat_id not in allowed or not store.check_code(body.chat_id, body.code.strip(), clock()):
             raise HTTPException(401, "wrong or expired code")
         resp = JSONResponse({"ok": True})
-        start_session(resp, body.chat_id)
+        start_session(resp, body.chat_id, request)
         nostore(resp)
         return resp
 
     @r.post("/web/api/link")
-    async def use_link(body: Link):
+    async def use_link(body: Link, request: Request):
         cid = store.use_link(body.t, clock())
         if cid is None or cid not in allowed:
             raise HTTPException(401, "link expired or used")
         resp = JSONResponse({"ok": True})
-        start_session(resp, cid)
+        start_session(resp, cid, request)
         nostore(resp)
         return resp
 
@@ -210,7 +278,7 @@ def build_web_router(assistant, allowed, store: WebStore, send_code, profiles=No
         cid = user(wsid)
         name = (profiles.name(cid) if profiles else None) or ""
         bot = (profiles.bot_name(cid) if profiles else None) or ""
-        resp = JSONResponse({"name": name, "bot": bot})
+        resp = JSONResponse({"name": name, "bot": bot, "owner": bool(allowlist and allowlist.is_admin(cid)), "has_settings": prefs is not None, "has_admin": allowlist is not None})
         nostore(resp)
         return resp
 
@@ -242,6 +310,86 @@ def build_web_router(assistant, allowed, store: WebStore, send_code, profiles=No
                 log.warning("web reply failed: %s", type(e).__name__)
                 answer = "صار عندي تأخير، جرب كمان مرة بعد شوي."
         resp = JSONResponse({"reply": tidy(answer or "")})
+        nostore(resp)
+        return resp
+
+    # ---- settings (per user) ----
+    @r.get("/web/api/settings")
+    async def get_settings(wsid: str | None = Cookie(default=None)):
+        cid = user(wsid)
+        p = prefs.get(cid) if prefs else {}
+        resp = JSONResponse({"bot": (profiles.bot_name(cid) if profiles else None) or "", "voice": p.get("voice", "auto"), "length": p.get("length", "normal")})
+        nostore(resp)
+        return resp
+
+    @r.post("/web/api/settings")
+    async def set_settings(body: Settings, request: Request, wsid: str | None = Cookie(default=None)):
+        cid = user(wsid)
+        ajax(request)
+        if body.voice is not None and body.voice not in VOICE_MODES or body.length is not None and body.length not in LENGTHS:
+            raise HTTPException(400, "bad value")
+        if prefs is not None:
+            kw = {k: v for k, v in (("voice", body.voice), ("length", body.length)) if v is not None}
+            if kw:
+                prefs.set(cid, **kw)
+        saved = None
+        if body.bot is not None and profiles is not None:
+            saved = profiles.set_bot_name(cid, body.bot) or ""
+        resp = JSONResponse({"ok": True, "bot": saved})
+        nostore(resp)
+        return resp
+
+    # ---- this user's signed-in browsers ----
+    @r.get("/web/api/sessions")
+    async def sessions(wsid: str | None = Cookie(default=None)):
+        cid = user(wsid)
+        cur = _h(wsid or "")
+        out = [{"id": x["id"], "since": int(x["created"]), "device": ua_label(x["ua"]), "current": x["h"] == cur} for x in store.sessions(cid, clock())]
+        resp = JSONResponse({"sessions": out})
+        nostore(resp)
+        return resp
+
+    @r.post("/web/api/sessions/revoke")
+    async def revoke(body: Revoke, request: Request, wsid: str | None = Cookie(default=None)):
+        cid = user(wsid)
+        ajax(request)
+        n = store.revoke(cid, body.id, _h(wsid or ""))  # the current browser stays signed in (use logout for that)
+        return {"ok": True, "revoked": n}
+
+    # ---- owner only: who may use the bot ----
+    def people() -> list[dict]:
+        ids = sorted(allowed)
+        return [{"id": i, "name": (profiles.name(i) if profiles else None) or "", "owner": bool(allowlist and allowlist.is_admin(i))} for i in ids]
+
+    @r.get("/web/api/admin/users")
+    async def admin_users(wsid: str | None = Cookie(default=None)):
+        owner(wsid)
+        resp = JSONResponse({"users": people()})
+        nostore(resp)
+        return resp
+
+    @r.post("/web/api/admin/users/add")
+    async def admin_add(body: UserId, request: Request, wsid: str | None = Cookie(default=None)):
+        owner(wsid)
+        ajax(request)
+        new = allowlist.add(body.id)
+        return {"ok": True, "new": new, "users": people()}
+
+    @r.post("/web/api/admin/users/remove")
+    async def admin_remove(body: UserId, request: Request, wsid: str | None = Cookie(default=None)):
+        owner(wsid)
+        ajax(request)
+        if allowlist.is_admin(body.id):
+            raise HTTPException(400, "the owner cannot be removed")
+        had = allowlist.remove(body.id)
+        store.drop_all(body.id)  # remove = lock out at once
+        return {"ok": True, "removed": had, "users": people()}
+
+    @r.get("/web/api/status")
+    async def status(wsid: str | None = Cookie(default=None)):
+        cid = user(wsid)
+        d = {"version": version, "uptime_s": int(clock() - t0), "users": len(allowed) if allowlist and allowlist.is_admin(cid) else None}
+        resp = JSONResponse(d)
         nostore(resp)
         return resp
 
