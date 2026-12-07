@@ -25,6 +25,8 @@ class Settings(BaseSettings):
 
     system_prompt: str = PERSONA
 
+    gmail_address: str = ""
+    gmail_app_password: str = ""
     stt_model: str = "gemini-3.5-flash"  # concrete id, works on v1 and v1beta
     mem0_llm_model: str = "gemini-3.5-flash-lite"  # concrete id: works on v1 and v1beta
     internal_api_secret: str = ""  # falls back to telegram_webhook_secret when empty

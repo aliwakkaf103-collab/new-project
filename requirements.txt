@@ -12,3 +12,4 @@ tzdata
 ddgs>=9
 trafilatura>=2
 edge-tts>=7
+imap-tools>=1.7
