@@ -1,0 +1,66 @@
+"""Protected admin API: lets the operator (the lead) talk to the bot directly, without Telegram.
+
+Auth: ADMIN_API_TOKEN (env). Header `Authorization: Bearer <token>` or `X-Admin-Token`. No token configured = disabled (503).
+The token is never logged and never echoed; unexpected errors return a generic message.
+Admin chats use their own chat id, so they never touch Ali's history or memory."""
+import logging
+import secrets
+import time
+
+from fastapi import APIRouter, Header, HTTPException
+from pydantic import BaseModel, Field
+
+from app.logging_setup import register_secret
+
+log = logging.getLogger("admin")
+ADMIN_CHAT_ID = 9_000_000_001
+STARTED = time.time()
+MAX_LEN = 2000
+
+
+class Ask(BaseModel):
+    message: str = Field(min_length=1, max_length=MAX_LEN)
+    session: str = "default"
+
+
+def extract_token(authorization: str | None, x_admin_token: str | None) -> str:
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization[7:].strip()
+    return (x_admin_token or "").strip()
+
+
+def build_admin_router(token: str, assistant, health, router, escalator, version: str = "") -> APIRouter:
+    r = APIRouter(prefix="/admin")
+    if token:
+        register_secret(token)
+
+    def auth(authorization: str | None, x_admin_token: str | None) -> None:
+        if not token:
+            raise HTTPException(503, "admin api disabled")
+        if not secrets.compare_digest(extract_token(authorization, x_admin_token).encode(), token.encode()):
+            raise HTTPException(401, "unauthorized")
+
+    @r.get("/status")
+    async def status(authorization: str | None = Header(default=None), x_admin_token: str | None = Header(default=None)):
+        auth(authorization, x_admin_token)
+        try:
+            checks = [{"name": n, "ok": ok, "detail": d} for n, ok, d in health.checks()]
+            opened = len(escalator.store.list("open")) if escalator else 0
+            return {"ok": all(c["ok"] for c in checks), "version": version, "uptime_s": int(time.time() - STARTED),
+                    "checks": checks, "usage": router.stats(), "open_capability_requests": opened,
+                    "providers": {k: router.available(k) for k in ("fast", "deep")}}
+        except Exception as e:
+            log.warning("admin status failed: %s", type(e).__name__)
+            raise HTTPException(500, "status failed") from None
+
+    @r.post("/ask")
+    async def ask(body: Ask, authorization: str | None = Header(default=None), x_admin_token: str | None = Header(default=None)):
+        auth(authorization, x_admin_token)
+        try:
+            reply = await assistant.reply(ADMIN_CHAT_ID, body.message)
+            return {"reply": reply}
+        except Exception as e:
+            log.warning("admin ask failed: %s", type(e).__name__)
+            raise HTTPException(500, "ask failed") from None
+
+    return r

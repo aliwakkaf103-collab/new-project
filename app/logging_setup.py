@@ -16,7 +16,18 @@ class JsonFormatter(logging.Formatter):
 _SECRET = re.compile(r"(gsk_|AIza|AQ\.|sk-or-|sk-ant-|sk-proj-|sk-|github_pat_|ghp_|hf_|cfut_)[A-Za-z0-9_\-\.]{12,}|\b\d{8,10}:[A-Za-z0-9_-]{30,}\b|Bearer\s+\S{12,}")
 
 
+_EXTRA: set[str] = set()
+
+
+def register_secret(value: str) -> None:
+    """Exact-match scrubbing for secrets whose format we do not know (admin token, internal secrets)."""
+    if value and len(value) >= 8:
+        _EXTRA.add(value)
+
+
 def redact(text: str) -> str:
+    for v in _EXTRA:
+        text = text.replace(v, "[مخفي]")
     return _SECRET.sub("[مخفي]", text)
 
 

@@ -1,0 +1,54 @@
+import logging
+
+from fastapi.testclient import TestClient
+
+from app.brain.router import Candidate, ModelRouter
+from app.config import Settings
+from app.logging_setup import RedactFilter
+from app.main import create_app
+from tests.test_telegram import FakeBot
+
+TOKEN = "T0k3n" + "x9Qz" * 15
+
+
+def build(token=TOKEN):
+    async def comp(model, messages, **kw):
+        class R:
+            choices = [type("C", (), {"message": type("M", (), {"content": "رد البوت"})()})()]
+            usage = None
+        return R()
+    s = Settings(telegram_webhook_secret="sec", admin_api_token=token, _env_file=None)
+    return TestClient(create_app(s, ModelRouter({"fast": [Candidate("p", "m")], "deep": [Candidate("p", "m")]}, completion=comp), FakeBot()))
+
+
+def test_rejects_without_or_with_wrong_token():
+    c = build()
+    for h in ({}, {"Authorization": "Bearer wrong"}, {"X-Admin-Token": "nope"}, {"X-Internal-Secret": "sec"}):
+        assert c.get("/admin/status", headers=h).status_code == 401
+        assert c.post("/admin/ask", json={"message": "hi"}, headers=h).status_code == 401
+
+
+def test_status_and_ask_with_both_header_styles():
+    c = build()
+    r = c.get("/admin/status", headers={"Authorization": f"Bearer {TOKEN}"})
+    j = r.json()
+    assert r.status_code == 200 and "checks" in j and "usage" in j and TOKEN not in r.text
+    r = c.post("/admin/ask", json={"message": "مرحبا"}, headers={"X-Admin-Token": TOKEN})
+    assert r.status_code == 200 and r.json()["reply"] == "رد البوت"
+
+
+def test_disabled_without_token_and_bad_input():
+    assert build("").get("/admin/status").status_code == 503
+    c = build()
+    h = {"X-Admin-Token": TOKEN}
+    assert c.post("/admin/ask", json={"message": ""}, headers=h).status_code == 422
+    assert c.post("/admin/ask", json={"message": "x" * 2001}, headers=h).status_code == 422
+
+
+def test_token_is_scrubbed_from_logs_and_errors():
+    c = build()
+    rec = logging.LogRecord("x", logging.WARNING, "f", 1, "oops %s", (TOKEN,), None)
+    RedactFilter().filter(rec)
+    assert TOKEN not in rec.getMessage()
+    r = c.post("/admin/ask", json={"message": "hi"}, headers={"X-Admin-Token": "wrong" + TOKEN})
+    assert r.status_code == 401 and TOKEN not in r.text

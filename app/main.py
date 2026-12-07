@@ -150,6 +150,9 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             await bot.send_message(info["chat_id"], READY_REPLY.format(request=info["message"]))
         return {"id": rid, "status": "done"}
 
+    from app.admin_api import build_admin_router
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.2"))
+
     return app
 
 
