@@ -9,7 +9,7 @@ Private repo. Independent from A30. Plan: `docs/PROJECT_TREE.md`.
 - `tests/` pytest. CI runs ruff + pytest before any deploy.
 
 ## Run
-    pip install -r requirements-dev.txt
+    uv pip install -r requirements-dev.txt
     cp .env.example .env   # fill locally, never commit
     pytest -q
     uvicorn --factory app.main:get_app

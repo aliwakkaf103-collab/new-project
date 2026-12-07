@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+import instructor
 import litellm
 
 from app.config import Settings
@@ -143,6 +144,30 @@ class ModelRouter:
                 self._cache[ck] = res
             self._check_quota(c.key)
             return res
+        raise AllProvidersFailed(errors)
+
+    async def complete_structured(self, messages: list[dict], response_model: type, kind: str = "fast",
+                                  **params: Any):
+        """Standard structured-output call: Instructor on top of the same fallback chain."""
+        chain = self.chains.get(kind, [])
+        if not chain:
+            raise AllProvidersFailed({"config": "no provider configured for " + kind})
+        now = self._clock()
+        order = [c for c in chain if self._cooldown_until.get(c.key, 0) <= now] or chain
+        client = instructor.from_litellm(self._completion, mode=instructor.Mode.JSON)
+        errors: dict[str, str] = {}
+        for c in order:
+            try:
+                out = await client.chat.completions.create(
+                    model=c.model, messages=messages, response_model=response_model, max_retries=2,
+                    timeout=self.timeout_s, **c.kwargs, **params)
+            except Exception as e:  # provider failure or invalid output after retries -> next
+                errors[c.key] = f"{type(e).__name__}: {str(e)[:200]}"
+                self.failures[c.key] += 1
+                self._cooldown_until[c.key] = self._clock() + self.cooldown_s
+                continue
+            self.usage_calls[c.key] += 1
+            return out
         raise AllProvidersFailed(errors)
 
     def _check_quota(self, key: str) -> None:
