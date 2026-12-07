@@ -11,6 +11,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from app.alerts import Alerts, AlertStore
 from app.brain.assistant import Assistant
 from app.brain.router import ModelRouter
+from app.brief import Brief, BriefStore
 from app.capabilities import READY_REPLY, CapabilityStore, Escalator, resend_notifier
 from app.config import Settings, get_settings
 from app.docs import DocReader
@@ -38,9 +39,12 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     gold = GoldSkill()
     alerts = Alerts(AlertStore(f"{s.data_dir}/app.db"), router, report_fn=lambda: gold.try_handle(0, "سعر الذهب"))
     skills = [gold, SearchSkill(router)]
+    mail = None
     if s.gmail_address and s.gmail_app_password:
-        skills.insert(0, MailSkill(router, EnvMailCredentials(s.gmail_address, s.gmail_app_password, s.telegram_allowed_user_ids)))
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, pre_skills=[alerts])
+        mail = MailSkill(router, EnvMailCredentials(s.gmail_address, s.gmail_app_password, s.telegram_allowed_user_ids))
+        skills.insert(0, mail)
+    brief = Brief(BriefStore(f"{s.data_dir}/app.db"), gold, mail, reminders.store, alerts.store)
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, pre_skills=[alerts, brief])
     dp = build_dispatcher(assistant, s.telegram_allowed_user_ids, router.stats,
                           Voice(s.data_dir, s.gemini_api_key, s.stt_model),
                           DocReader(router, s.gemini_api_key, s.stt_model))
@@ -49,12 +53,13 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        loop_task = alert_task = None
+        loop_task = alert_task = brief_task = None
         if bot is not None:
             async def send(chat_id: int, text: str):
                 await bot.send_message(chat_id, text)
             loop_task = asyncio.create_task(reminders.run_forever(send))
             alert_task = asyncio.create_task(alerts.run_forever(send))
+            brief_task = asyncio.create_task(brief.run_forever(send))
         if bot is not None and s.public_base_url:
             await bot.set_webhook(f"{s.public_base_url.rstrip('/')}/telegram/webhook",
                                   secret_token=s.telegram_webhook_secret or None,
@@ -65,6 +70,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             loop_task.cancel()
         if alert_task:
             alert_task.cancel()
+        if brief_task:
+            brief_task.cancel()
         if bot is not None:
             await bot.session.close()
 
