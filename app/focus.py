@@ -114,6 +114,7 @@ class Focus:
             if source in rules.get("sources", []) or any(t.lower() in low for t in rules.get("terms", [])):
                 return await send(chat_id, text)
             self.store.hold(chat_id, source, text, self.clock())
+            return False  # callers (voice alerts) must not follow up on a held message
         return gated
 
     async def try_handle(self, chat_id: int, text: str) -> str | None:

@@ -6,7 +6,7 @@ import logging
 import re
 import sqlite3
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Awaitable, Callable
 from zoneinfo import ZoneInfo
@@ -16,19 +16,25 @@ from pydantic import BaseModel, Field
 log = logging.getLogger("reminders")
 TZ = ZoneInfo("Asia/Damascus")
 
-TRIGGER = re.compile(r"(ذكّ?رني|ذكرني|فكّ?رني|نبّ?هني|نبهني|remind\s+me|wake\s+me)", re.I)
+TRIGGER = re.compile(r"(ذكّ?رني|ذكرني|فكّ?رني|نبّ?هني|نبهني|اسألني|إسألني|ask\s+me|remind\s+me|wake\s+me)", re.I)
+
+CANCEL_REC = re.compile(r"(الغي|ألغي|الغ|وقف|شيل|امسح|cancel|stop)\s*.*(المتكرر|التكرار|الدورية|الأسبوعية|الاسبوعية|recurring)", re.I)
+LIST_REC = re.compile(r"(شو|وين|اعرض|عرض|show|list)\s*.*(المتكررة|الدورية|recurring)", re.I)
 
 
 class ParsedReminder(BaseModel):
     is_reminder: bool = Field(description="true only if the user asks to be reminded of something at a time")
     task: str = Field(default="", description="what to remind, in the user's language, short")
-    due_iso: str = Field(default="", description="local datetime ISO 8601 with offset, e.g. 2026-12-08T09:00:00+03:00")
+    due_iso: str = Field(default="", description="local datetime ISO 8601 with offset, e.g. 2026-12-08T09:00:00+03:00; for a recurring one, its NEXT occurrence")
+    repeat: str = Field(default="", description="'' for once, 'daily' for every day, 'weekly' for every week on the same weekday")
+    ask: bool = Field(default=False, description="true if the user wants the bot to ASK them something at that time (e.g. 'ask me my weekend plan') rather than remind them of a task")
 
 
 def parse_prompt(now: datetime) -> str:
     return (f"الوقت الحالي بدمشق: {now.strftime('%Y-%m-%dT%H:%M:%S%z')} ({now.strftime('%A')}). "
             "استخرج التذكير من رسالة علي. حوّل الأوقات النسبية (بكرا، بعد ساعة، الجمعة) إلى وقت مطلق بتوقيت دمشق "
-            "(+03:00). إذا ما في وقت واضح خلّي is_reminder=false.")
+            "(+03:00). إذا ما في وقت واضح خلّي is_reminder=false. إذا طلب تكرارا («كل خميس»، «كل يوم»، «كل أسبوع») حط repeat=weekly أو daily "
+            "وحط due_iso أول موعد قادم. إذا طلب أن تسأله أنت عن شي («اسألني عن خطة الويكند») حط ask=true والـ task هو السؤال نفسه.")
 
 
 class ReminderStore:
@@ -38,16 +44,36 @@ class ReminderStore:
         self.db = sqlite3.connect(str(path), check_same_thread=False)
         self.db.execute("""CREATE TABLE IF NOT EXISTS reminders(
             id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, task TEXT, due REAL, sent INTEGER DEFAULT 0)""")
+        for col in ("repeat TEXT DEFAULT ''", "ask INTEGER DEFAULT 0"):
+            try:
+                self.db.execute(f"ALTER TABLE reminders ADD COLUMN {col}")
+            except sqlite3.OperationalError:
+                pass  # already migrated
         self.db.commit()
 
-    def add(self, chat_id: int, task: str, due_ts: float) -> int:
-        cur = self.db.execute("INSERT INTO reminders(chat_id,task,due) VALUES(?,?,?)", (chat_id, task, due_ts))
+    def add(self, chat_id: int, task: str, due_ts: float, repeat: str = "", ask: bool = False) -> int:
+        cur = self.db.execute("INSERT INTO reminders(chat_id,task,due,repeat,ask) VALUES(?,?,?,?,?)", (chat_id, task, due_ts, repeat, int(ask)))
         self.db.commit()
         return int(cur.lastrowid)
 
     def due(self, now_ts: float) -> list[tuple[int, int, str]]:
         return self.db.execute("SELECT id,chat_id,task FROM reminders WHERE sent=0 AND due<=? ORDER BY due",
                                (now_ts,)).fetchall()
+
+    def info(self, rid: int) -> tuple[str, int, float]:
+        return self.db.execute("SELECT repeat, ask, due FROM reminders WHERE id=?", (rid,)).fetchone()
+
+    def reschedule(self, rid: int, due_ts: float) -> None:
+        self.db.execute("UPDATE reminders SET due=? WHERE id=?", (due_ts, rid))
+        self.db.commit()
+
+    def recurring(self, chat_id: int) -> list[tuple]:
+        return self.db.execute("SELECT id,task,due,repeat FROM reminders WHERE chat_id=? AND sent=0 AND repeat!='' ORDER BY due", (chat_id,)).fetchall()
+
+    def cancel_recurring(self, chat_id: int) -> int:
+        c = self.db.execute("UPDATE reminders SET sent=1 WHERE chat_id=? AND sent=0 AND repeat!=''", (chat_id,))
+        self.db.commit()
+        return c.rowcount
 
     def mark_sent(self, rid: int) -> None:
         self.db.execute("UPDATE reminders SET sent=1 WHERE id=?", (rid,))
@@ -70,6 +96,14 @@ class Reminders:
 
     async def try_handle(self, chat_id: int, text: str) -> str | None:
         """Returns the confirmation text if this message was a reminder, else None."""
+        if CANCEL_REC.search(text):
+            n = self.store.cancel_recurring(chat_id)
+            return f"ألغيت {n} تذكير متكرر." if n else "ما في تذكيرات متكررة شغالة."
+        if LIST_REC.search(text):
+            rows = self.store.recurring(chat_id)
+            if not rows:
+                return "ما في تذكيرات متكررة شغالة."
+            return "تذكيراتك المتكررة:\n" + "\n".join(f"- {t} ({'كل أسبوع' if rp == 'weekly' else 'كل يوم'}، الجاي {fmt_local(d)})" for _, t, d, rp in rows)
         if not self.looks_like_reminder(text):
             return None
         now = datetime.fromtimestamp(self.clock(), TZ)
@@ -87,15 +121,30 @@ class Reminders:
             return None
         if due.timestamp() <= self.clock():
             return "هالوقت فات يا علي، قلي وقت جديد وبحطه فورا."
-        self.store.add(chat_id, p.task or text, due.timestamp())
+        rep = p.repeat if p.repeat in ("daily", "weekly") else ""
+        self.store.add(chat_id, p.task or text, due.timestamp(), rep, p.ask)
+        if rep:
+            every = "كل أسبوع" if rep == "weekly" else "كل يوم"
+            what = f"بسألك: {p.task}" if p.ask else f"رح ذكّرك: {p.task}"
+            return f"تمام يا علي، {what} {every}، أول مرة {fmt_local(due.timestamp())} بتوقيت دمشق. لإلغائها قلي «الغي التذكيرات المتكررة»."
+        if p.ask:
+            return f"تمام يا علي، رح أسألك: {p.task} ({fmt_local(due.timestamp())} بتوقيت دمشق)."
         return f"تمام يا علي، رح ذكّرك: {p.task} ({fmt_local(due.timestamp())} بتوقيت دمشق)."
 
     async def deliver_due(self, send: Callable[[int, str], Awaitable[None]]) -> int:
         n = 0
         for rid, chat_id, task in self.store.due(self.clock()):
             try:
-                await send(chat_id, f"⏰ تذكير: {task}")
-                self.store.mark_sent(rid)
+                repeat, ask, due = self.store.info(rid)
+                await send(chat_id, f"❓ {task}" if ask else f"⏰ تذكير: {task}")
+                if repeat:  # recurring: next slot in the future, same weekday/clock time (Damascus has no DST now)
+                    step = 7 if repeat == "weekly" else 1
+                    nxt = datetime.fromtimestamp(due, TZ)
+                    while nxt.timestamp() <= self.clock():
+                        nxt = nxt + timedelta(days=step)
+                    self.store.reschedule(rid, nxt.timestamp())
+                else:
+                    self.store.mark_sent(rid)
                 n += 1
             except Exception as e:  # stays unsent, retried next tick
                 log.error("reminder %s send failed: %s", rid, type(e).__name__)

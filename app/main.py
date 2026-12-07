@@ -5,7 +5,7 @@ import logging
 import secrets
 from contextlib import asynccontextmanager
 
-from aiogram.types import Update
+from aiogram.types import BufferedInputFile, Update
 from fastapi import FastAPI, Header, HTTPException, Request
 
 from app.access import AllowList, ConversationLog, WhitelistSkill
@@ -76,8 +76,9 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     actionable = Actionable(router, reminders.store)
     assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, pre_skills=[WhitelistSkill(allow), BotNameSkill(profiles, router), focus, actionable, NotesSkill(NotesStore(f"{s.data_dir}/app.db")), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry])
     assistant.convlog = convlog
+    voice_engine = Voice(s.data_dir, s.gemini_api_key, s.stt_model, groq_api_key=s.groq_api_key)
     dp = build_dispatcher(assistant, allow, router.stats,
-                          Voice(s.data_dir, s.gemini_api_key, s.stt_model, groq_api_key=s.groq_api_key),
+                          voice_engine,
                           DocReader(router, s.gemini_api_key, s.stt_model), expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles))
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
@@ -88,8 +89,12 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         if bot is not None:
             async def send(chat_id: int, text: str):
                 await bot.send_message(chat_id, text)
+            async def voice_send(chat_id: int, text: str):
+                ogg = await voice_engine.synthesize(text)
+                if ogg:
+                    await bot.send_voice(chat_id, BufferedInputFile(ogg, filename="alert.ogg"))
             loop_task = asyncio.create_task(reminders.run_forever(focus.gate(send, "reminders")))
-            alert_task = asyncio.create_task(alerts.run_forever(focus.gate(send, "alerts")))
+            alert_task = asyncio.create_task(alerts.run_forever(focus.gate(send, "alerts"), voice_send=voice_send))
             brief_task = asyncio.create_task(brief.run_forever(focus.gate(send, "brief")))
             expiry_task = asyncio.create_task(expiry.run_forever(focus.gate(send, "expiry")))
             focus_task = asyncio.create_task(focus.run_forever(send))
@@ -171,7 +176,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         return {"id": rid, "status": "done"}
 
     from app.admin_api import build_admin_router
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.9", convlog=convlog))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.10", convlog=convlog))
 
     return app
 

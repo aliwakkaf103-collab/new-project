@@ -38,6 +38,7 @@ class ParsedAlert(BaseModel):
     threshold: float = Field(default=0, description="price level for above/below, or percent for change_pct")
     window_hours: float = Field(default=24, description="window for change_pct")
     time_hhmm: str = Field(default="", description="HH:MM Damascus time for daily_report")
+    voice: bool = Field(default=False, description="true if the user wants the alert as a voice message (voice note), not only text")
 
 
 class AlertStore:
@@ -48,6 +49,7 @@ class AlertStore:
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, kind TEXT, unit TEXT,
             threshold REAL, window_h REAL, hhmm TEXT, active INTEGER DEFAULT 1, armed INTEGER DEFAULT 1, last_fired REAL DEFAULT 0, last_day TEXT DEFAULT '');
+        CREATE TABLE IF NOT EXISTS alert_voice(alert_id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS samples(ts REAL, unit TEXT, price REAL);
         CREATE INDEX IF NOT EXISTS ix_samples ON samples(unit, ts);""")
         self.db.commit()
@@ -57,6 +59,13 @@ class AlertStore:
                             (chat_id, kind, unit, threshold, window_h, hhmm))
         self.db.commit()
         return int(c.lastrowid)
+
+    def set_voice(self, aid: int) -> None:
+        self.db.execute("INSERT OR IGNORE INTO alert_voice VALUES(?)", (aid,))
+        self.db.commit()
+
+    def voice_ids(self) -> set[int]:
+        return {r[0] for r in self.db.execute("SELECT alert_id FROM alert_voice")}
 
     def active(self, chat_id: int | None = None):
         q = "SELECT id,chat_id,kind,unit,threshold,window_h,hhmm,armed,last_fired,last_day FROM alerts WHERE active=1"
@@ -162,11 +171,15 @@ class Alerts:
         if p.kind != "daily_report" and p.threshold <= 0:
             return None
         hhmm = p.time_hhmm if re.fullmatch(r"\d{2}:\d{2}", p.time_hhmm or "") else "09:00"
-        self.store.add(chat_id, p.kind, p.unit, p.threshold, max(p.window_hours, 0.25), hhmm)
-        return f"تمام يا علي، حطيت تنبيه: {describe(p.kind, p.unit, p.threshold, p.window_hours, hhmm)}. بنبهك فورا."
+        aid = self.store.add(chat_id, p.kind, p.unit, p.threshold, max(p.window_hours, 0.25), hhmm)
+        if p.voice and p.kind != "daily_report":
+            self.store.set_voice(aid)
+        extra = " وبرسالة صوتية كمان" if p.voice and p.kind != "daily_report" else ""
+        return f"تمام يا علي، حطيت تنبيه: {describe(p.kind, p.unit, p.threshold, p.window_hours, hhmm)}. بنبهك فورا{extra}."
 
-    async def check_once(self, send: Callable[[int, str], Awaitable[None]]) -> int:
+    async def check_once(self, send: Callable[[int, str], Awaitable[None]], voice_send=None) -> int:
         now = self.clock()
+        voice_ids = self.store.voice_ids() if voice_send else set()
         rows = self.store.active()
         units = {r[3] for r in rows if r[2] != "daily_report"}
         prices: dict[str, tuple[float, str]] = {}
@@ -213,17 +226,22 @@ class Alerts:
                         self.store.update(aid, last_fired=now)
             if msg:
                 try:
-                    await send(chat_id, f"{msg}\nالمصدر: {src} | {stamp.strftime('%Y-%m-%d %H:%M')} بتوقيت دمشق")
+                    sent = await send(chat_id, f"{msg}\nالمصدر: {src} | {stamp.strftime('%Y-%m-%d %H:%M')} بتوقيت دمشق")
                     fired += 1
+                    if aid in voice_ids and sent is not False:  # held by focus mode = no voice either
+                        try:
+                            await voice_send(chat_id, msg.replace("🔔 ", ""))
+                        except Exception as e:
+                            log.warning("alert voice failed: %s", type(e).__name__)
                 except Exception as e:
                     log.error("alert send failed: %s", type(e).__name__)
                     self.store.update(aid, armed=armed, last_fired=last_fired)
         return fired
 
-    async def run_forever(self, send, interval: float = 300.0) -> None:
+    async def run_forever(self, send, interval: float = 300.0, voice_send=None) -> None:
         while True:
             try:
-                await self.check_once(send)
+                await self.check_once(send, voice_send)
             except Exception as e:
                 log.error("alert loop error: %s", type(e).__name__)
             await asyncio.sleep(interval)
