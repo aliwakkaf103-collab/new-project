@@ -25,6 +25,63 @@ def should_speak(answer: str, user_sent_voice: bool) -> bool:
     return user_sent_voice and 0 < len(answer) <= VOICE_MAX_CHARS and not _LINK.search(answer)
 
 
+_ASK = re.compile(r"(جاوب\w*|ردّ?\w*|قل\w*|قول\w*|احك\w*|اقر\w*|ابعت\w*|خبّ?ر\w*|احكي\w*)[^\n]{0,15}?(بصوتك|بالصوت|بصوت|صوتيا|صوتي|voice)", re.I)
+_READ = re.compile(r"^\s*(اقرا|اقرأ|إقرأ|اسمعني|سمّعني|قولها|قوليها|ابعتها|عيدها)\w*(\s+(ها|لي|الجواب|الرد|هالجواب|هالرد|إياها))*\s*(بصوتك|بالصوت|بصوت|صوتي|صوتيا)?\s*$")
+
+
+def voice_ask(text: str) -> tuple[bool, str, bool]:
+    """(asked_for_voice, text_without_the_voice_phrase, read_last_answer). A one-off request: 'جاوبني بصوتك ...', 'قلي بالصوت ...',
+    or just 'اقرأها بصوتك' (read the previous answer aloud)."""
+    t = text.strip()
+    if len(t) > 400:
+        return False, text, False
+    if _READ.match(t):
+        return True, "", True
+    m = _ASK.search(t)
+    if not m:
+        return False, text, False
+    rest = (t[:m.start(2)] + " " + t[m.end(2):]).strip(" ،,.؟")
+    rest = re.sub(r"\s+", " ", rest).strip()
+    if re.fullmatch(r"(ابعت\w*|ردّ?\w*|جاوب\w*|قول\w*|اعطي\w*)\s*(ها|لي|ني|ردك|جوابك|الرد|الجواب)*", rest):
+        return True, "", True  # "send me your answer by voice" with no new question: read the previous answer
+    return True, rest, False
+
+
+_SOURCES = re.compile(r"\n+\s*(المصادر|Sources)\s*:.*$", re.S)
+
+
+def spoken_clean(text: str) -> str:
+    """What is worth reading aloud: no source list, links, [n] markers or markdown symbols."""
+    t = _SOURCES.sub("", text)
+    t = re.sub(r"https?://\S+|\[\d+(?:\s*,\s*\d+)*\]", "", t)
+    t = re.sub(r"\n\s*\(.*?\)\s*$", "", t.strip()) if t.strip().endswith(")") and "\n(" in t else t
+    return re.sub(r"\s+", " ", speakable(t)).strip()
+
+
+SPOKEN_SUMMARY = ("حوّل هالجواب لنسخة للإلقاء الصوتي بالعربية (لهجة سورية بسيطة): من 3 إلى 5 جمل قصيرة تحمل أهم ما فيه، "
+                  "بدون جداول ولا قوائم ولا روابط ولا أرقام مصادر، وأكّد بجملة أخيرة أن التفاصيل الكاملة مكتوبة فوق.")
+
+
+async def spoken_form(router, answer: str) -> str:
+    """Text to synthesize: the answer itself when short, otherwise a short spoken summary (full text stays in the chat)."""
+    t = spoken_clean(answer)
+    if not t:
+        return ""
+    if len(t) <= VOICE_MAX_CHARS:
+        return t
+    try:
+        if router is None:
+            raise RuntimeError("no router")
+        res = await router.complete([{"role": "system", "content": SPOKEN_SUMMARY}, {"role": "user", "content": t[:6000]}], kind="fast")
+        out = spoken_clean(res.text)
+        if out:
+            return out[:VOICE_MAX_CHARS + 100]
+    except Exception as e:
+        log.warning("spoken summary failed: %s", type(e).__name__)
+    cut = t[:VOICE_MAX_CHARS]
+    return cut[:max(cut.rfind(". "), cut.rfind("؟"), cut.rfind("،"))] .strip() or cut
+
+
 def speakable(text: str) -> str:
     return re.sub(r"[*_`#>|-]{1,}", " ", text)
 

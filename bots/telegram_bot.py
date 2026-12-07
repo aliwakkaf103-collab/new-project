@@ -13,7 +13,7 @@ from aiogram.types import BufferedInputFile, Message
 from app.brain.assistant import Assistant
 from app.conversation import Batcher
 from app.digest import FWD_PREFIX, Collector, origin_label
-from app.voice import should_speak
+from app.voice import spoken_form, voice_ask
 
 log = logging.getLogger("telegram")
 MAX_LEN = 4096
@@ -86,6 +86,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
         return assistant.prefs.get(chat_id)["tts"] if getattr(assistant, "prefs", None) else None
 
     async def speak(m: Message, text: str) -> None:
+        text = await spoken_form(getattr(assistant, "router", None), text)  # no links or [n]; a long answer is read as a short spoken summary
+        if not text:
+            return
         ogg = await voice.synthesize(text, voice=tts_voice(m.chat.id))
         if ogg:
             await m.answer_voice(BufferedInputFile(ogg, filename="reply.ogg"))
@@ -181,6 +184,11 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
         merged = await batcher.submit(m.chat.id, m.text)
         if merged is None:
             return  # folded into the first message of this burst
+        ask_voice, merged, read_last = voice_ask(merged) if voice is not None else (False, merged, False)
+        if read_last:  # "اقرأها بصوتك": read the previous answer aloud, no new model call
+            prev = next((x["content"] for x in reversed(getattr(assistant, "_hist", {}).get(m.chat.id, [])) if x.get("role") == "assistant"), "")
+            await (speak(m, prev) if prev else m.answer(loc(m, "ما عندي جواب سابق أقرأه، اسألني شي وبجاوبك بالصوت.")))
+            return
         stop = asyncio.Event()
         task = asyncio.create_task(keep_typing(m.bot, m.chat.id, stop))
         try:
@@ -200,7 +208,7 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
             xf = ledger.take_file(m.chat.id)
             if xf is not None:
                 await m.answer_document(BufferedInputFile(xf.read_bytes(), filename=xf.name))
-        if voice is not None and voice_pref(m.chat.id) == "always" and should_speak(answer, True):
+        if voice is not None and (ask_voice or voice_pref(m.chat.id) == "always") and answer:
             await speak(m, answer)
         await maybe_sample(m)
 
@@ -230,7 +238,7 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
             stop.set()
             await task
         await send_chunks(m, answer)
-        if voice_pref(m.chat.id) != "never" and should_speak(answer, True):
+        if voice_pref(m.chat.id) != "never" and answer:
             await speak(m, answer)
         await maybe_sample(m)
 
