@@ -1,0 +1,92 @@
+import pytest
+
+from app.voice import Voice, should_speak, speakable
+
+
+def test_decision_rule():
+    assert should_speak("تمام يا علي", True)
+    assert not should_speak("تمام يا علي", False)
+    assert not should_speak("x" * 500, True)
+    assert not should_speak("شوف https://a.example", True)
+    assert not should_speak("", True)
+
+
+def test_speakable_strips_markdown():
+    assert "*" not in speakable("**مهم** جدا") and "مهم" in speakable("**مهم** جدا")
+
+
+async def test_synthesize_caches(tmp_path):
+    calls = []
+
+    async def tts(text, voice, path):
+        calls.append(1)
+        path.write_bytes(b"mp3")
+
+    async def conv(src, dst):
+        dst.write_bytes(b"ogg:" + src.read_bytes())
+    v = Voice(str(tmp_path), tts_fn=tts, convert_fn=conv)
+    a = await v.synthesize("مرحبا")
+    b = await v.synthesize("مرحبا")
+    assert a == b == b"ogg:mp3" and len(calls) == 1
+    assert not list((tmp_path / "tts_cache").glob("*.mp3"))
+
+
+async def test_tts_down_returns_none_so_text_still_goes(tmp_path):
+    async def bad(text, voice, path):
+        raise RuntimeError("down")
+    assert await Voice(str(tmp_path), tts_fn=bad).synthesize("مرحبا") is None
+
+
+async def test_transcribe_delegates(tmp_path):
+    async def stt(data, mime, key, model):
+        return f"{len(data)}:{mime}:{model}"
+    assert await Voice(str(tmp_path), "k", "m", stt_fn=stt).transcribe(b"abc") == "3:audio/ogg:m"
+
+
+async def test_bot_voice_flow(tmp_path):
+    from types import SimpleNamespace
+
+    from aiogram import Dispatcher
+    from aiogram.types import Update
+
+    from bots.telegram_bot import build_router
+
+    sent = []
+
+    class Bot:
+        async def download(self, f):
+            import io
+            return io.BytesIO(b"audio")
+
+    class Msg(SimpleNamespace):
+        async def answer(self, t, **k): sent.append(("text", t))
+        async def answer_voice(self, v, **k): sent.append(("voice", len(v.data)))
+
+    class A:
+        async def reply(self, cid, text): return "جاوبتك: " + text
+
+    async def stt(*a): return "كيفك"
+    async def tts(t, v, p): p.write_bytes(b"x")
+    async def conv(s, d): d.write_bytes(b"ogg")
+    voice = Voice(str(tmp_path), stt_fn=stt, tts_fn=tts, convert_fn=conv)
+    r = build_router(A(), [1], None, voice)
+    h = next(x for x in r.message.handlers if x.callback.__name__ == "on_voice").callback
+    m = Msg(bot=Bot(), chat=SimpleNamespace(id=1), voice=SimpleNamespace(mime_type="audio/ogg"))
+    await h(m)
+    kinds = [k for k, _ in sent]
+    assert kinds == ["text", "text", "voice"] and "سمعتك: كيفك" in sent[0][1]
+    del Dispatcher, Update
+
+
+@pytest.mark.live
+async def test_live_roundtrip_tts_then_stt(tmp_path):
+    import os
+    key = os.environ.get("GEMINI_API_KEY")
+    if not key:
+        pytest.skip("no key")
+    v = Voice(str(tmp_path), key)
+    ogg = await v.synthesize("أهلين علي، كيفك اليوم؟ بدي ذكرني بالاجتماع بكرا الساعة عشرة")
+    assert ogg and len(ogg) > 2000
+    heard = await v.transcribe(ogg)
+    print(heard)
+    assert "اجتماع" in heard or "الاجتماع" in heard

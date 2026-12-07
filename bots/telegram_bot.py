@@ -8,9 +8,10 @@ from typing import Any
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatAction
 from aiogram.filters import Command
-from aiogram.types import Message
+from aiogram.types import BufferedInputFile, Message
 
 from app.brain.assistant import Assistant
+from app.voice import should_speak
 
 log = logging.getLogger("telegram")
 MAX_LEN = 4096
@@ -63,7 +64,7 @@ async def keep_typing(bot: Any, chat_id: int, stop: asyncio.Event, interval: flo
             pass
 
 
-def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None) -> Router:
+def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None) -> Router:
     r = Router()
     allowed = set(allowed_ids)
 
@@ -95,6 +96,33 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
             await task
         await send_chunks(m, answer)
 
+    @r.message(F.voice)
+    async def on_voice(m: Message):
+        if voice is None:
+            await m.answer("وصلتني رسالتك الصوتية، بس الصوت لسا ما اشتغل عندي، اكتبلي هلق.")
+            return
+        stop = asyncio.Event()
+        task = asyncio.create_task(keep_typing(m.bot, m.chat.id, stop))
+        try:
+            buf = await m.bot.download(m.voice)
+            try:
+                heard = await voice.transcribe(buf.read(), m.voice.mime_type or "audio/ogg")
+            except Exception:
+                heard = ""
+            if not heard or heard.startswith("[غير مفهوم"):
+                await m.answer("ما قدرت أسمع التسجيل منيح، فيك تعيده أو تكتبلي؟")
+                return
+            await m.answer(f"سمعتك: {heard}")
+            answer = await assistant.reply(m.chat.id, heard)
+        finally:
+            stop.set()
+            await task
+        await send_chunks(m, answer)
+        if should_speak(answer, True):
+            ogg = await voice.synthesize(answer)
+            if ogg:
+                await m.answer_voice(BufferedInputFile(ogg, filename="reply.ogg"))
+
     @r.message()
     async def other(m: Message):
         await m.answer("هالنوع (صوت/صور/ملفات) لسا ما انضاف، قريبا.")
@@ -102,9 +130,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     return r
 
 
-def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None) -> Dispatcher:
+def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None) -> Dispatcher:
     dp = Dispatcher()
-    dp.include_router(build_router(assistant, allowed_ids, router_stats))
+    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice))
     return dp
 
 
