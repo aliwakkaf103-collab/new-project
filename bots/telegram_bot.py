@@ -65,7 +65,7 @@ async def keep_typing(bot: Any, chat_id: int, stop: asyncio.Event, interval: flo
             pass
 
 
-def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None) -> Router:
+def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None) -> Router:
     r = Router()
     allowed = allowed_ids.ids if hasattr(allowed_ids, "ids") else set(allowed_ids)  # live set: whitelist edits apply at once
     batcher = Batcher()
@@ -218,6 +218,8 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
                     answer = await expiry.from_document(m.chat.id, buf.read(), detect_mime(name, mime))
                 else:
                     answer = await docs.read(buf.read(), name, mime, m.caption or "")
+                    if actionable is not None:
+                        answer += await actionable.offer(m.chat.id, answer)
         except Exception:
             answer = "ما قدرت أحمّل الملف هلق، ابعته مرة تانية."
         finally:
@@ -232,9 +234,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     return r
 
 
-def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None) -> Dispatcher:
+def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None) -> Dispatcher:
     dp = Dispatcher()
-    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow))
+    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable))
     return dp
 
 

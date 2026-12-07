@@ -224,3 +224,42 @@ class ModelRouter:
     def stats(self) -> dict[str, Any]:
         return {"calls": dict(self.usage_calls), "tokens": dict(self.usage_tokens),
                 "failures": dict(self.failures)}
+
+
+async def _panel_call(router: "ModelRouter", c: Candidate, messages: list[dict], **params: Any) -> Result:
+    resp = await router._completion(model=c.model, messages=messages, timeout=router.timeout_s, **c.kwargs, **params)
+    text = (resp.choices[0].message.content or "").strip()
+    if not text:
+        raise RuntimeError("empty response")
+    u = getattr(resp, "usage", None)
+    tokens = int(getattr(u, "total_tokens", 0) or 0) if u else 0
+    router.usage_calls[c.key] += 1
+    router.usage_tokens[c.key] += tokens
+    return Result(text, c.model, c.provider, usage={"total_tokens": tokens})
+
+
+async def complete_panel(self: "ModelRouter", messages: list[dict], n: int = 3, kind: str = "deep", **params: Any) -> list[Result]:
+    """Ask up to n DIFFERENT providers the same thing in parallel (no fallback to a repeat). Failed ones are dropped."""
+    import asyncio
+    chain = self.chains.get(kind) or self.chains.get("fast", [])
+    now = self._clock()
+    picked, seen = [], set()
+    for c in [x for x in chain if self._cooldown_until.get(x.key, 0) <= now] + list(chain):
+        if c.provider not in seen and c.key not in {p.key for p in picked}:
+            seen.add(c.provider)
+            picked.append(c)
+        if len(picked) >= n:
+            break
+    outs = await asyncio.gather(*[_panel_call(self, c, messages, **params) for c in picked], return_exceptions=True)
+    good = []
+    for c, o in zip(picked, outs, strict=True):
+        if isinstance(o, Exception):
+            self.failures[c.key] += 1
+            self._cooldown_until[c.key] = self._clock() + self.cooldown_s
+            log.warning("panel provider failed: %s %s", c.key, _hide_key(type(o).__name__, c))
+        else:
+            good.append(o)
+    return good
+
+
+ModelRouter.complete_panel = complete_panel

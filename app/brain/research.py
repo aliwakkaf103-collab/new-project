@@ -19,7 +19,9 @@ PLAN_PROMPT = """أنت مخطّط بحث لمساعد علي الشخصي. تا
 needs_search=true إذا الجواب يعتمد على شي ممكن يكون تغيّر أو ما بتعرفه بثقة: أخبار وأحداث، "الأفضل/الأحدث/الأقوى/الجديد"، إصدارات ومنتجات ونماذج ذكاء اصطناعي، أسعار وعملات وأسهم، مناصب وأشخاص حاليين، رياضة ونتائج، طقس، مواعيد وأماكن وساعات عمل، قوانين وشروط، أي رقم أو معلومة محددة بعد 2023، أو لما علي يطلب التأكد أو الدليل.
 needs_search=false للدردشة والمشاعر، أسئلة عن علي نفسه (الذاكرة تجاوب)، حساب وترجمة وكتابة وبرمجة ومفاهيم ثابتة، نصائح عامة، متابعة لجواب سابق ما بده معلومة جديدة.
 إذا true: اكتب 1 إلى 2 استعلام بحث قصير مكتفي بنفسه (استخدم سياق المحادثة لحل الضمائر)، بالإنكليزية غالبا، وأضف الشهر والسنة إذا الزمن مهم.
-إذا شك: needs_search=true أفضل من التخمين من الذاكرة."""
+إذا شك: needs_search=true أفضل من التخمين من الذاكرة.
+compare=true إذا علي بده يقرر أو يقارن أو يشتري أو يختار بين منتجات أو خدمات أو خيارات ("أحسن لابتوب"، "X ولا Y"، "شو أنسب"). وقتها needs_search=true مع استعلامين على الأقل.
+deep_check=true للأسئلة الصعبة اللي الغلط فيها مكلف: تحليل معمّق، حسابات، قرارات مهمة، برمجة معقدة، مسائل قانونية أو صحية أو مالية، أو إذا طلب علي «فكر بعمق». للدردشة والأسئلة البسيطة false."""
 
 ANSWER_NOTE = """نتائج بحث حديثة (تاريخ اليوم {today}). اعتمد عليها للجواب كأنك أنت اللي عرفتها، بأسلوبك الطبيعي وباللهجة السورية، 
 بدون ما تقول "حسب المقتطفات". إذا اختلفت المصادر قول هيك، وإذا ما كفت قل بصراحة شو مو مؤكد. ما تعتمد على حفظك القديم لأي رقم أو ترتيب هون. 
@@ -31,6 +33,8 @@ ANSWER_NOTE = """نتائج بحث حديثة (تاريخ اليوم {today}). �
 class Plan(BaseModel):
     needs_search: bool = False
     queries: list[str] = Field(default_factory=list)
+    compare: bool = False
+    deep_check: bool = False
 
 
 class Researcher:
@@ -51,6 +55,8 @@ class Researcher:
             log.warning("plan failed: %s", type(e).__name__)
             return Plan()
         p.queries = [q.strip() for q in p.queries if q and q.strip()][: self.max_queries]
+        if p.compare:
+            p.needs_search = True
         if p.needs_search and not p.queries:
             p.queries = [text[:120]]
         return p
@@ -70,3 +76,24 @@ class Researcher:
     def context(self, srcs) -> str:
         ctx = "\n\n".join(f"[{i}] {t}\n{b[:1800]}" for i, (t, _, b) in enumerate(srcs, 1))
         return ANSWER_NOTE.format(today=self.today(), ctx=ctx)
+
+
+COMPARE_NOTE = ("علي بده يقرر أو يقارن: قدّم جدول مقارنة مرتب (الخيار | إيجابيات | سلبيات | السعر إن توفر من المصادر) ثم توصية نهائية "
+                "واضحة وسبب واحد أو اثنين، وقل لمين يناسب كل خيار. لا تخترع سعرا ما ورد بالمصادر.")
+
+CRITIQUE_SYS = ("راجع الجواب التالي بصرامة: أخطاء منطقية أو حسابية، معلومة بلا مصدر، تناقض مع المصادر، أو شي مهم ناقص. "
+                "أعد كتابة الجواب النهائي كاملا بعد التصحيح، بنفس اللغة واللهجة والتنسيق (الجدول والأرقام [1] إن وجدت). "
+                "إذا الجواب سليم أعده كما هو. لا تذكر أنك راجعته ولا تضف مقدمة.")
+
+
+async def critique(router, question: str, answer: str, ctx: str = "") -> str:
+    """Second pass on hard answers. Falls back to the original on any trouble or a suspiciously short rewrite."""
+    try:
+        res = await router.complete([{"role": "system", "content": CRITIQUE_SYS + (("\n\n" + ctx) if ctx else "")},
+                                     {"role": "user", "content": f"السؤال:\n{question}\n\nالجواب:\n{answer}"}], kind="deep")
+        new = res.text.strip()
+        if len(new) >= 0.5 * len(answer) and "NEED_CAPABILITY" not in new:
+            return new
+    except Exception as e:
+        log.warning("critique failed: %s", type(e).__name__)
+    return answer

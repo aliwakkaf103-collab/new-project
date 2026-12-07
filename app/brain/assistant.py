@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from app.brain.picker import describe_last
 from app.brain.picker import parse as parse_pick
+from app.brain.research import COMPARE_NOTE, critique
 from app.brain.router import AllProvidersFailed, ModelRouter
 from app.capabilities import (
     CLARIFY,
@@ -140,15 +141,18 @@ class Assistant:
             facts = await self.memory.recall(text, chat_id=chat_id)
             if facts:
                 system += "\nمعلومات محفوظة عن علي (استخدمها إذا لها علاقة، ولا تذكرها إذا ما لزمت):\n- " + "\n- ".join(facts)
-        srcs = []
+        srcs, plan, ctx = [], None, ""
         if self.researcher and len(text) >= 8:
             plan = await self.researcher.plan(with_reply_context(text, quoted), list(h[:-1]))
             if plan.needs_search:
                 srcs = await self.researcher.gather(plan.queries)
                 if srcs:
-                    system += "\n\n" + self.researcher.context(srcs)
+                    ctx = self.researcher.context(srcs)
+                    system += "\n\n" + ctx
                 else:
                     system += "\n\nحاولت أبحث وما لقيت مصادر هلق: قل لعلي بصراحة إنك ما قدرت تتأكد وما تجاوب أرقام أو ترتيب من حفظك."
+            if plan.compare:
+                system += "\n" + COMPARE_NOTE
         msgs = [{"role": "system", "content": system}, *h]
         try:
             res = await self.router.complete(msgs, kind=kind, force=force, **self._mine(chat_id, kind))
@@ -172,6 +176,8 @@ class Assistant:
             if self.escalator:
                 await self.escalator.file(chat_id, text, need)
             out = WARM_REPLY
+        if plan is not None and plan.deep_check and not wants_tool and out not in (CLARIFY, FAIL_TEXT):
+            out = await critique(self.router, text, out, ctx)
         h.append({"role": "assistant", "content": out})
         if srcs and out != WARM_REPLY:
             out += "\n\nالمصادر:\n" + links_text(srcs)

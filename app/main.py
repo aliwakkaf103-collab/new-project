@@ -19,6 +19,7 @@ from app.config import Settings, get_settings
 from app.conversation import PrefSkill, PrefStore
 from app.docs import DocReader, gemini_native
 from app.expiry import Expiry, ExpiryStore
+from app.extras import Actionable, CouncilSkill, NotesSkill, NotesStore, SkillsSkill, SkillStore
 from app.images import Images
 from app.logging_setup import setup_logging
 from app.memory import LongMemory, build_mem0
@@ -65,11 +66,13 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     allow = AllowList(f"{s.data_dir}/app.db", s.telegram_allowed_user_ids, admins)
     convlog = ConversationLog(f"{s.data_dir}/app.db")
     prefs = PrefStore(f"{s.data_dir}/prefs.json")
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=Researcher(router, searcher), pre_skills=[WhitelistSkill(allow), MemoryCommands(memory, summarize=make_summarizer(router)), PrefSkill(prefs), health, alerts, brief, expiry])
+    researcher = Researcher(router, searcher)
+    actionable = Actionable(router, reminders.store)
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, pre_skills=[WhitelistSkill(allow), actionable, NotesSkill(NotesStore(f"{s.data_dir}/app.db")), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), MemoryCommands(memory, summarize=make_summarizer(router)), PrefSkill(prefs), health, alerts, brief, expiry])
     assistant.convlog = convlog
     dp = build_dispatcher(assistant, allow, router.stats,
                           Voice(s.data_dir, s.gemini_api_key, s.stt_model, groq_api_key=s.groq_api_key),
-                          DocReader(router, s.gemini_api_key, s.stt_model), expiry, Images(router), keyflow)
+                          DocReader(router, s.gemini_api_key, s.stt_model), expiry, Images(router), keyflow, actionable)
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
 
