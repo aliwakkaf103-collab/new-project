@@ -79,7 +79,7 @@ def test_build_chains_only_with_keys():
     c = build_chains(Settings(gemini_api_key="k", _env_file=None))
     assert {x.provider for x in c["fast"]} == {"gemini"} and len(c["fast"]) == 2
     c = build_chains(Settings(gemini_api_key="k", groq_api_key="g", ollama_base_url="http://x", _env_file=None))
-    assert [x.provider for x in c["deep"]] == ["gemini"] * 3 + ["groq", "ollama"]
+    assert [x.provider for x in c["deep"]] == ["gemini"] * 3 + ["groq"] * 2 + ["ollama"]
     assert {x.provider for x in c["vision"]} == {"gemini"}
 
 
