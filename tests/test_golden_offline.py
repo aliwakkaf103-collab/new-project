@@ -103,3 +103,26 @@ def test_pair(t, exp):
 
 def test_every_minutes_roundtrip():
     assert every_minutes("every:120") == 120 and every_minutes("daily") is None
+
+
+EXTRA = [
+    (lambda: bare_reminder("ذكّرني الخميس"), True),
+    (lambda: bare_reminder("فكرني بكرا"), True),
+    (lambda: bare_reminder("ذكرني اشتري حليب"), False),
+    (lambda: every_phrase("كل 5 ساعات")[0], 300),
+    (lambda: every_phrase("كل ٤٥ دقيقة")[0], 45),
+    (lambda: mentioned_weekday("الاثنين الجاي"), 0),
+    (lambda: mentioned_weekday("يوم الجمعة"), 4),
+    (lambda: mentioned_weekday("كيفك"), None),
+    (lambda: bool(_ADD.match("اضف مستخدم 777777")), True),
+    (lambda: bool(_DEL.match("شيل مستخدم 777777")), True),
+    (lambda: bool(_DEL.match("احذف 12345")), True),
+    (lambda: bool(_LIST.match("عرض القايمة")), True),
+    (lambda: bool(KILL_ON.search("اوقف البوت.")), True),
+    (lambda: bool(KILL_OFF.search("رجّع البوت!")), True),
+]
+
+
+@pytest.mark.parametrize("fn,exp", EXTRA)
+def test_extra_cases(fn, exp):
+    assert fn() == exp

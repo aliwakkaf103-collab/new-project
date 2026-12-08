@@ -57,8 +57,8 @@ async def test_all_fail_raises_with_errors():
 async def test_cache_and_usage():
     r, calls = make({"a": "hi"})
     m = [{"role": "user", "content": "same"}]
-    await r.complete(m, use_cache=True)
-    res = await r.complete(m, use_cache=True)
+    await r.complete(m, use_cache=True, data_class="public")
+    res = await r.complete(m, use_cache=True, data_class="public")
     assert res.cached and calls == ["a"]
     assert r.stats()["calls"]["p:a"] == 1 and r.stats()["tokens"]["p:a"] == 10
 
