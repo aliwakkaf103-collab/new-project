@@ -118,6 +118,13 @@ class ConversationLog:
         except Exception:
             pass
 
+    def count_since(self, ts: float) -> int:
+        try:
+            with self._lock:
+                return self._db.execute("SELECT COUNT(*) FROM conversations WHERE ts>=?", (ts,)).fetchone()[0]
+        except Exception:
+            return 0
+
     def recent(self, limit: int = 50, chat_id: int | None = None, exclude_chat: int | None = None) -> list[dict]:
         q, args = "SELECT id,ts,chat_id,user_text,bot_text FROM conversations", []
         conds = []

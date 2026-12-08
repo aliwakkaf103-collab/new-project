@@ -175,6 +175,16 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             operator = Operator(router, err_store, Path(__file__).parent.parent, next(iter(owners)), repairer=repairer, pr=forge.autopr, health=self_health,
                             libadd=LibAdder(forge.autopr, s.e2b_api_key) if (forge.autopr and s.e2b_api_key) else None)
             companion.operator = operator
+            def _version():
+                import json as _json
+                return _json.loads((Path(__file__).parent / "assets" / "project" / "progress.json").read_text(encoding="utf-8")).get("version", "?")
+            def _mem_mode():
+                return "Cloudflare D1 + Vectorize (دائمة)" if isinstance(convlog, D1Log) else "محلية مؤقتة (تصفَر بإعادة النشر)"
+            def _turns_today():
+                import time as _time
+                return str(convlog.count_since(_time.time() - 86400)) + " محادثة بآخر ٢٤ ساعة"
+            operator.set_live({"الإصدار": _version, "الذاكرة": _mem_mode, "النشاط": _turns_today,
+                               "المستخدمون المسموحون": lambda: str(len(allow.ids))})
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -313,10 +323,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     if bot is not None and webauth is not None:
         async def send_code(chat_id: int, code: str):
             await bot.send_message(chat_id, f"رمز دخول المتصفح: {code}\nصالح 5 دقائق. إذا مو أنت اللي طلبته تجاهله.")
-        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.46"))
+        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.47"))
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.46", convlog=convlog, allowlist=allow, profiles=profiles))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.47", convlog=convlog, allowlist=allow, profiles=profiles))
 
     return app
 

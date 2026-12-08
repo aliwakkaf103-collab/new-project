@@ -401,8 +401,24 @@ class Operator:
             out.append(f"- {e['fp']} {e['exc_type']} ×{e['count']} ({e['status']})")
         return "\n".join(out) if rows else out[0] + " ما في أخطاء مسجلة."
 
+    def set_live(self, providers: dict) -> None:
+        """Wider live-state (main injects name -> zero-arg callable returning one short line, or raising)."""
+        self._live = dict(providers)
+
+    def live_text(self) -> str:
+        lines = []
+        for name, fn in getattr(self, "_live", {}).items():
+            try:
+                lines.append(f"{name}: {fn()}")
+            except Exception as e:
+                lines.append(f"{name}: ما توفر ({type(e).__name__})")
+        return "\n".join(lines)
+
     def command(self, text: str) -> str | None:
         t = text.strip()
+        if t in ("حالة النظام", "حالة المشروع", "شو وضع المشروع"):
+            live = self.live_text()
+            return self.status_text() + ("\n\n" + live if live else "")
         if t in ("أوقف المشغّل", "أوقف المشغل"):
             self.store.set_state("paused", "1")
             return "أوقفت المشغّل. ما رح يشخّص ولا يرسل شي لحتى تقول «شغّل المشغّل»."
