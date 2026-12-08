@@ -95,6 +95,8 @@ class ProjectCompanion:
         if reply_to and self.operator is not None:
             if (ans := self.operator.alert_answer(reply_to, text)) is not None:
                 return ans
+        if self.operator is not None and (ans := self.operator.latest_alert_answer(text)) is not None:
+            return ans
         if self.operator is not None and (cmd := self.operator.command(text)) is not None:
             return cmd
         if self.operator is not None and (acmd := await self.operator.acommand(text)) is not None:

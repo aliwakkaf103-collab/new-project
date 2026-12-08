@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from pathlib import Path
 
 from app.operator import Diagnosis, ErrorHandler, ErrorStore, Operator, fingerprint, source_excerpts
@@ -235,3 +236,57 @@ def test_alert_answer_non_question_falls_through(tmp_path):
     fp = op.store.record("TypeError", "bad sig", "trace")
     assert op.alert_answer(f"رقم المشكلة: {fp}", "اليوم الجو حلو") is None
     assert op.alert_answer(f"رقم المشكلة: {fp}", "شو المشكلة؟") is not None
+
+
+def test_latest_alert_answer_without_reply_to(tmp_path):
+    op = _mk_op(tmp_path)
+    fp = op.store.record("ServiceUnavailableError", "llm 503", "trace")
+    op.store.bump_notified(fp)  # the owner actually saw this alert
+    ans = op.latest_alert_answer("شو الحل")
+    assert ans and fp in ans  # about THAT alert, not the changelog
+    assert op.latest_alert_answer("كيفك اليوم") is None  # not a fix question
+
+
+def test_latest_alert_answer_requires_seen_and_recent(tmp_path):
+    op = _mk_op(tmp_path)
+    fp = op.store.record("TypeError", "bad", "trace")
+    assert op.latest_alert_answer("شو الحل") is None  # never alerted: nothing to answer about
+    op.store.bump_notified(fp)
+    op.store.db.execute("UPDATE op_errors SET last=? WHERE fp=?", (time.time() - 7200, fp))
+    op.store.db.commit()
+    assert op.latest_alert_answer("شو الحل") is None  # stale alert, ordinary conversation
+
+
+def test_alert_never_mixes_english_prose(tmp_path):
+    op = _mk_op(tmp_path)
+    e = op.store.get(op.store.record("ServiceUnavailableError", "llm 503", "trace"))
+    d = Diagnosis(kind="environment", cause="upstream provider ServiceUnavailableError, retry later", files=[], fix="", risk="low")
+    out = op.summary(e, d)
+    assert "upstream provider" not in out and "retry later" not in out
+    assert "السبب:" in out  # replaced by an Arabic explanation
+
+
+def test_transient_alert_says_fallback_healed(tmp_path):
+    async def healthy():
+        return True
+    op = Operator(R(Diagnosis(kind="environment", cause="المزود معطل")), ErrorStore(tmp_path / "e.db"), Path("."), 7, health=healthy)
+    fp = op.store.record("ServiceUnavailableError", "llm 503 unavailable", "trace")
+    for _ in range(2):
+        op.store.record("ServiceUnavailableError", "llm 503 unavailable", "trace")
+    send, sent = _capture()
+    asyncio.run(op.tick(send))
+    msg = next(s for s in sent if fp in s)
+    assert "البديل" in msg and "ماشية" in msg
+
+
+def test_transient_alert_says_all_down_when_unhealthy(tmp_path):
+    async def down():
+        return False
+    op = Operator(R(Diagnosis(kind="environment", cause="المزود معطل")), ErrorStore(tmp_path / "e.db"), Path("."), 7, health=down)
+    fp = op.store.record("ServiceUnavailableError", "llm 503", "trace")
+    for _ in range(2):
+        op.store.record("ServiceUnavailableError", "llm 503", "trace")
+    send, sent = _capture()
+    asyncio.run(op.tick(send))
+    msg = next(s for s in sent if fp in s)
+    assert "كل المزودين فشلوا" in msg

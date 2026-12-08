@@ -67,3 +67,17 @@ def test_reply_to_operator_alert_gets_alert_context(tmp_path):
     c.operator = FakeOp()
     out = asyncio.run(c.reply(1, "فيك تصلحو", reply_to="رقم المشكلة: abc123def456"))
     assert out == "شرح التنبيه" and not r.calls
+
+
+def test_fix_question_after_alert_uses_latest_alert_not_llm(tmp_path):
+    c, r = mk(tmp_path)
+
+    class FakeOp:
+        def command(self, t): return None
+        async def acommand(self, t): return None
+        def alert_answer(self, quoted, question): return None
+        def latest_alert_answer(self, question):
+            return "جواب عن آخر تنبيه" if "شو الحل" in question else None
+    c.operator = FakeOp()
+    out = asyncio.run(c.reply(1, "شو الحل"))
+    assert out == "جواب عن آخر تنبيه" and not r.calls  # never the changelog/LLM path
