@@ -49,6 +49,9 @@ class Settings(BaseSettings):
     cf_api_token: str = ""
     cf_d1_database_id: str = ""
     cf_vectorize_index: str = ""
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    token_enc_key: str = ""  # Fernet key encrypting OAuth tokens at rest; never logged
 
     # Model names move weekly on free tiers: override by env (comma list = fallback order).
     # Verified live 2026-12-07 with the key: flash-lite-latest and 3.5-flash answer; 2.5-* are retired for new users;

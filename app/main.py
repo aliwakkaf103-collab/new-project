@@ -8,6 +8,7 @@ from pathlib import Path
 
 from aiogram.types import BufferedInputFile, Update
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import PlainTextResponse
 
 from app.access import AllowList, ConversationLog, WhitelistSkill
 from app.agentloop import AgentLoop
@@ -36,6 +37,7 @@ from app.extras import Actionable, CouncilSkill, NotesSkill, NotesStore, SkillsS
 from app.feeds import FeedLoop, FeedsSkill, FeedStore
 from app.focus import Focus, FocusStore
 from app.forge import E2BSandbox, Forge, ForgeStore
+from app.gcal import CalendarSkill, GoogleCalendar, TokenStore
 from app.hooks import Hooks, HookStore, build_hooks_router
 from app.imagelab import ImageLab
 from app.images import Images
@@ -120,6 +122,14 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     webagent = WebAgentSkill(router, s.e2b_api_key, profiles.is_owner)
     secscan = SecurityScanSkill(profiles.is_owner, root=Path(__file__).parent.parent)
     libwatch = LibWatchSkill(profiles.is_owner, LibWatch(Path(__file__).parent.parent / "requirements.txt"))
+    gcal_skill = None
+    gcal = None
+    if s.google_client_id and s.google_client_secret and s.token_enc_key:
+        from cryptography.fernet import Fernet
+        gcal_store = TokenStore(f"{s.data_dir}/app.db", Fernet(s.token_enc_key.encode()))
+        gcal = GoogleCalendar(gcal_store, s.google_client_id, s.google_client_secret,
+                              f"{s.public_base_url.rstrip('/')}/oauth/google/callback" if s.public_base_url else "")
+    gcal_skill = CalendarSkill(gcal)
     convlog = ConversationLog(f"{s.data_dir}/app.db")
     convlog, vecmem = cf_from_env({"CF_ACCOUNT_ID": s.cf_account_id, "CF_API_TOKEN": s.cf_api_token,
                                    "CF_D1_DATABASE_ID": s.cf_d1_database_id, "CF_VECTORIZE_INDEX": s.cf_vectorize_index},
@@ -140,7 +150,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         forge.autopr = AutoPR(s.github_token, s.github_repo)
     team = Team(router, searcher)
     teamnote = TeamNote(escalator)
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, forge, teamnote, team, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry, textlab, mathlab, webagent, secscan, libwatch, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, forge, teamnote, team, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry, textlab, mathlab, webagent, secscan, libwatch, gcal_skill, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
     assistant.convlog = convlog
     longwriter.history = lambda cid: [m for m in assistant._hist[cid] if not m["content"].startswith(FWD_PREFIX)]
     assistant.suggester = textlab
@@ -268,6 +278,12 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     register_desktop_routes(app, desktop_store)
     register_tasker_routes(app, tasker_store)
 
+    @app.get("/oauth/google/callback")
+    async def google_oauth_callback(code: str = "", state: str = ""):
+        if gcal is None:
+            return PlainTextResponse("ربط الحسابات لسا ما انفعّل.", status_code=503)
+        return PlainTextResponse(await gcal.handle_callback(code, state))
+
     @app.get("/health")
     async def health_endpoint():
         return {"status": "ok", "env": s.app_env,
@@ -338,10 +354,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     if bot is not None and webauth is not None:
         async def send_code(chat_id: int, code: str):
             await bot.send_message(chat_id, f"رمز دخول المتصفح: {code}\nصالح 5 دقائق. إذا مو أنت اللي طلبته تجاهله.")
-        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.49"))
+        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.50"))
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.49", convlog=convlog, allowlist=allow, profiles=profiles))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.50", convlog=convlog, allowlist=allow, profiles=profiles))
 
     return app
 

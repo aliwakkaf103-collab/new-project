@@ -1,0 +1,107 @@
+import time
+
+import app.gcal as gcal
+from app.gcal import CalendarSkill, GoogleCalendar, TokenStore
+
+
+class F:
+    def encrypt(self, b): return b"enc:" + b
+    def decrypt(self, b): return b.removeprefix(b"enc:")
+
+
+def mk():
+    return TokenStore(":memory:", F())
+
+
+def test_token_store_roundtrip_and_isolation():
+    s = mk()
+    s.put(7, "calendar", "acc", "ref", 123.0)
+    assert s.get(7, "calendar") == {"access": "acc", "refresh": "ref", "expiry": 123.0}
+    assert s.get(8, "calendar") is None
+    assert s.drop(7, "calendar") and s.get(7, "calendar") is None and not s.drop(7, "calendar")
+
+
+def test_state_one_time_and_expiry():
+    s = mk()
+    st = s.new_state(7)
+    assert s.pop_state(st) == 7 and s.pop_state(st) is None  # one-time
+    st2 = s.new_state(7)
+    s.db.execute("UPDATE oauth_states SET ts=?", (time.time() - 9999,))
+    s.db.commit()
+    assert s.pop_state(st2) is None
+
+
+def test_auth_url_scoped_readonly():
+    cal = GoogleCalendar(mk(), "cid", "sec", "https://x/cb")
+    url = cal.auth_url(7)
+    assert "calendar.readonly" in url and "state=" in url and "access_type=offline" in url
+
+
+async def test_callback_exchanges_and_stores(monkeypatch):
+    async def fake_post(url, data):
+        assert data["grant_type"] == "authorization_code"
+        return 200, {"access_token": "a1", "refresh_token": "r1", "expires_in": 3600}
+    monkeypatch.setattr(gcal, "_post", fake_post)
+    store = mk()
+    cal = GoogleCalendar(store, "cid", "sec", "https://x/cb")
+    st = store.new_state(7)
+    msg = await cal.handle_callback("code123", st)
+    assert "تم ربط" in msg and store.get(7, "calendar")["access"] == "a1"
+    assert "منتهي" in await cal.handle_callback("code123", st)  # state reused
+
+
+async def test_events_listing_and_untrusted_quoting(monkeypatch):
+    async def fake_get(url, token, params):
+        return 200, {"items": [
+            {"summary": "اجتماع $ malicious `code`", "start": {"dateTime": "2026-12-08T14:30:00Z"}},
+            {"summary": "تطعيم", "start": {"date": "2026-12-08"}}]}
+    monkeypatch.setattr(gcal, "_get", fake_get)
+    store = mk()
+    store.put(7, "calendar", "a", "r", time.time() + 600)
+    cal = GoogleCalendar(store, "cid", "sec", "https://x/cb")
+    out = await cal.events(7)
+    assert "14:30" in out and "«اجتماع $ malicious `code`»" in out and "طوال اليوم" in out
+
+
+async def test_refresh_then_list(monkeypatch):
+    calls = []
+
+    async def fake_post(url, data):
+        calls.append(data["grant_type"])
+        return 200, {"access_token": "a2", "expires_in": 3600}
+
+    async def fake_get(url, token, params):
+        assert token == "a2"
+        return 200, {"items": []}
+    monkeypatch.setattr(gcal, "_post", fake_post)
+    monkeypatch.setattr(gcal, "_get", fake_get)
+    store = mk()
+    store.put(7, "calendar", "old", "r1", time.time() - 10)  # expired
+    cal = GoogleCalendar(store, "cid", "sec", "https://x/cb")
+    out = await cal.events(7)
+    assert "ما في مواعيد" in out and calls == ["refresh_token"]
+    assert store.get(7, "calendar")["refresh"] == "r1"  # refresh token kept
+
+
+async def test_401_drops_tokens(monkeypatch):
+    async def fake_get(url, token, params): return 401, {}
+    monkeypatch.setattr(gcal, "_get", fake_get)
+    store = mk()
+    store.put(7, "calendar", "a", "r", time.time() + 600)
+    cal = GoogleCalendar(store, "cid", "sec", "https://x/cb")
+    out = await cal.events(7)
+    assert "اربط التقويم" in out and store.get(7, "calendar") is None
+
+
+async def test_skill_off_on_and_disconnect():
+    off = CalendarSkill(None)
+    assert "لسا ما اشتغل" in await off.try_handle(7, "اربط التقويم")
+    assert await off.try_handle(7, "كيفك") is None
+    cal = GoogleCalendar(mk(), "", "", "https://x/cb")  # no client id: disabled
+    s = CalendarSkill(cal)
+    assert "لسا ما اشتغل" in await s.try_handle(7, "اربط التقويم")
+    cal2 = GoogleCalendar(mk(), "cid", "sec", "https://x/cb")
+    s2 = CalendarSkill(cal2)
+    assert "للقراءة بس" in await s2.try_handle(7, "اربط التقويم")
+    assert "غير مُتحقق" in await s2.try_handle(7, "اربط التقويم")
+    assert "أصلا مو مربوط" in await s2.try_handle(7, "افصل التقويم")
