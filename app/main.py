@@ -80,7 +80,7 @@ from bots.telegram_bot import build_dispatcher, build_project_dispatcher, make_b
 
 log = logging.getLogger("app")
 
-APP_VERSION = "3.83"  # single source of truth: web router, admin router, and the architecture diagram
+APP_VERSION = "3.84"  # single source of truth: web router, admin router, and the architecture diagram
 
 
 def create_app(settings: Settings | None = None, router: ModelRouter | None = None, bot=None,
@@ -125,7 +125,11 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     longwriter = LongWriter(router)
     ledger = Ledger(LedgerStore(f"{s.data_dir}/app.db"), router, f"{s.data_dir}/exports")
     notes_store = NotesStore(f"{s.data_dir}/app.db")
-    allow = AllowList(f"{s.data_dir}/app.db", s.telegram_allowed_user_ids, admins)
+    from app.activity import ActivityLog
+    activity = ActivityLog(f"{s.data_dir}/app.db")
+    allow = AllowList(f"{s.data_dir}/app.db", s.telegram_allowed_user_ids, admins, activity=activity)
+    from app.killswitch import KillSwitch
+    killswitch = KillSwitch(f"{s.data_dir}/app.db", activity=activity)
     profiles = Profiles(f"{s.data_dir}/app.db", allow.admins)
     webagent = WebAgentSkill(router, s.e2b_api_key, profiles.is_owner)
     secscan = SecurityScanSkill(profiles.is_owner, root=Path(__file__).parent.parent)
@@ -171,7 +175,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     from app.approvals import Approvals, whitelist_executor
     from app.migrate import durable_connect as _dc
     approvals_db = _dc(f"{s.data_dir}/app.db")
-    approvals = Approvals(approvals_db, {"whitelist": whitelist_executor(allow)})
+    approvals = Approvals(approvals_db, {"whitelist": whitelist_executor(allow)}, activity=activity)
     whitelist = WhitelistSkill(allow, approvals)
     tools = build_tools(profiles, reminders, alerts, focus, notes_store, gold, researcher, router, whitelist)
     sandbox = E2BSandbox(s.e2b_api_key) if s.e2b_api_key else None
@@ -182,7 +186,9 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         forge.autopr = AutoPR(s.github_token, s.github_repo)
     team = Team(router, searcher)
     teamnote = TeamNote(escalator)
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, CalmSkill(), ProjectQuestionRedirect(), forge, teamnote, team, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, regen, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry, textlab, mathlab, webagent, secscan, libwatch, connect, gcal_skill, gmail_skill, drive_skill, connections, vault_skill, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
+    from app.activity import ActivitySkill
+    activity_skill = ActivitySkill(activity, convlog, profiles.is_owner)
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[activity_skill, whitelist, CalmSkill(), ProjectQuestionRedirect(), forge, teamnote, team, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, regen, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry, textlab, mathlab, webagent, secscan, libwatch, connect, gcal_skill, gmail_skill, drive_skill, connections, vault_skill, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
     assistant.convlog = convlog
     longwriter.history = lambda cid: [m for m in assistant._hist[cid] if not m["content"].startswith(FWD_PREFIX)]
     assistant.suggester = textlab
@@ -202,7 +208,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     reaction_store = ReactionStore(f"{s.data_dir}/app.db")
     dp = build_dispatcher(assistant, allow, router.stats,
                           voice_engine,
-                          DocReader(router, s.gemini_api_key, s.stt_model, analyst=DataAnalyst(router, E2BRunner(s.e2b_api_key)) if s.e2b_api_key else None), expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks, webauth, docmaker=docmaker, devagent=devagent, lab=ImageLab(), medialab=MediaLab(), webagent=webagent, vault=vault_store, reactions=reaction_store, approvals=approvals)
+                          DocReader(router, s.gemini_api_key, s.stt_model, analyst=DataAnalyst(router, E2BRunner(s.e2b_api_key)) if s.e2b_api_key else None), expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks, webauth, docmaker=docmaker, devagent=devagent, lab=ImageLab(), medialab=MediaLab(), webagent=webagent, vault=vault_store, reactions=reaction_store, approvals=approvals, killswitch=killswitch)
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
     pbot = pdp = operator = companion = None

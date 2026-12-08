@@ -18,7 +18,8 @@ def _connect(path: str | Path) -> sqlite3.Connection:
 
 
 class AllowList:
-    def __init__(self, path: str | Path, seed: list[int], admins: list[int]):
+    def __init__(self, path: str | Path, seed: list[int], admins: list[int], activity=None):
+        self._activity = activity
         self._db, self._lock = _connect(path), threading.Lock()
         migrate(self._db, "allowlist", [(1, sql_step("""CREATE TABLE IF NOT EXISTS allowed(user_id INTEGER PRIMARY KEY, added_ts REAL);
         CREATE TABLE IF NOT EXISTS allowed_meta(k TEXT PRIMARY KEY, v TEXT);"""))])
@@ -46,6 +47,8 @@ class AllowList:
             self._db.execute("INSERT OR IGNORE INTO allowed VALUES(?,?)", (uid, time.time()))
             self._db.commit()
             self._reload()
+            if new and self._activity is not None:
+                self._activity.record("whitelist", f"ضمّان {uid}")
             return new
 
     def remove(self, uid: int) -> bool:
@@ -56,6 +59,8 @@ class AllowList:
             self._db.execute("DELETE FROM allowed WHERE user_id=?", (uid,))
             self._db.commit()
             self._reload()
+            if had and self._activity is not None:
+                self._activity.record("whitelist", f"شيل {uid}")
             return had
 
     def list(self) -> list[int]:

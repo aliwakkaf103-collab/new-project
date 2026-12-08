@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from typing import Any
 
 from aiogram import Bot, Dispatcher, F, Router
@@ -24,6 +25,7 @@ from app.brain.assistant import Assistant
 from app.conversation import Batcher
 from app.digest import FWD_PREFIX, Collector, origin_label
 from app.format import tidy
+from app.killswitch import KILL_OFF, KILL_ON, MAINTENANCE_LINE
 from app.voice import VOICE_MAX_CHARS, exact_items, spoken_clean, spoken_form, voice_ask
 
 log = logging.getLogger("telegram")
@@ -91,9 +93,36 @@ async def keep_typing(bot: Any, chat_id: int, stop: asyncio.Event, interval: flo
             pass
 
 
-def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None, reactions=None, approvals=None) -> Router:
+def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None, reactions=None, approvals=None, killswitch=None) -> Router:
     r = Router()
     allowed = allowed_ids.ids if hasattr(allowed_ids, "ids") else set(allowed_ids)  # live set: whitelist edits apply at once
+    admins = getattr(allowed_ids, "admins", set())
+    _maint_last: dict[int, float] = {}
+
+    def _is_admin(m: Message) -> bool:
+        return bool(m.from_user and m.from_user.id in admins)
+
+    def kill_toggle(m: Message) -> str | None:
+        """Owner-only «أوقف البوت» / «شغّل البوت» (review item 11). Answers before the gate so it can never lock the owner out."""
+        if killswitch is None or not _is_admin(m):
+            return None
+        if KILL_ON.search(m.text or ""):
+            killswitch.set(True)
+            return "تم، وقّفت البوت عن الكل إلا عنك. لترجّعه قلّي: «شغّل البوت»."
+        if KILL_OFF.search(m.text or ""):
+            killswitch.set(False)
+            return "رجع البوت شغال للكل."
+        return None
+
+    async def killed(m: Message) -> bool:
+        """True when the switch is on and the sender is not the owner: a short honest line, once an hour per chat."""
+        if killswitch is None or _is_admin(m) or not killswitch.enabled():
+            return False
+        now = time.time()
+        if now - _maint_last.get(m.chat.id, 0) >= 3600:
+            _maint_last[m.chat.id] = now
+            await m.answer(loc(m, MAINTENANCE_LINE))
+        return True
     batcher = Batcher()
     collector = Collector()
 
@@ -114,13 +143,13 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
             reactions.set(update.chat.id, update.message_id, emojis)
 
     if approvals is not None:  # item 6: inline موافق/إلغاء buttons; one-shot, TTL'd, same-chat only
-        @r.callback_query(F.data.regexp(r"^(appr|deny):[A-Za-z0-9]{8}$"))
+        @r.callback_query(F.data.regexp(r"^(appr|deny):[A-Za-z0-9]{8}:[A-Za-z0-9]{16}$"))
         async def on_approval(cb: CallbackQuery):
             if not cb.from_user or cb.from_user.id not in allowed or cb.message is None:
                 await cb.answer("هالطلب مو إلك.", show_alert=True)
                 return
-            decision, aid = cb.data.split(":", 1)
-            result = approvals.resolve(aid, cb.message.chat.id, approved=(decision == "appr"))
+            decision, aid, nonce = cb.data.split(":", 2)
+            result = approvals.resolve(aid, nonce, cb.message.chat.id, approved=(decision == "appr"))
             try:
                 await cb.message.edit_text(f"{cb.message.text.splitlines()[0] if cb.message.text else ''}\n\n{result}")
             except Exception:
@@ -251,6 +280,8 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
         seen(m)
         if await guard_secret(m, m.text):
             return
+        if await killed(m):
+            return
         lines = await collector.submit(m.chat.id, f"[{origin_label(m)}]: {m.text}")
         if lines is None:
             return
@@ -273,6 +304,12 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     async def text(m: Message):
         seen(m)
         if await guard_secret(m, m.text):
+            return
+        toggle = kill_toggle(m)
+        if toggle is not None:
+            await m.answer(toggle)
+            return
+        if await killed(m):
             return
         if hooks is not None:  # token issuing answers directly: it never enters assistant history or the conversation log
             reply = hooks.handle_command(m.chat.id, m.text)
@@ -305,11 +342,11 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
             stop.set()
             await task
         if approvals is not None and answer:
-            visible, aid = Approvals.split(answer)
+            visible, aid, nonce = Approvals.split(answer)
             if aid is not None:  # pending approval: the decision happens from the buttons, never from text
                 kb = InlineKeyboardMarkup(inline_keyboard=[[
-                    InlineKeyboardButton(text="موافق", callback_data=f"appr:{aid}"),
-                    InlineKeyboardButton(text="إلغاء", callback_data=f"deny:{aid}")]])
+                    InlineKeyboardButton(text="موافق", callback_data=f"appr:{aid}:{nonce}"),
+                    InlineKeyboardButton(text="إلغاء", callback_data=f"deny:{aid}:{nonce}")]])
                 await m.answer(visible, reply_markup=kb)
                 return
         voiced = await deliver_text(m, answer)
@@ -337,6 +374,8 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     @r.message(F.voice)
     async def on_voice(m: Message):
         seen(m)
+        if await killed(m):
+            return
         if voice is None:
             await m.answer("وصلتني رسالتك الصوتية، بس الصوت لسا ما اشتغل عندي، اكتبلي هلق.")
             return
@@ -368,6 +407,8 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     @r.message(F.document | F.photo)
     async def on_file(m: Message):
         seen(m)
+        if await killed(m):
+            return
         if docs is None:
             await m.answer("وصلني الملف بس قراءة الملفات لسا ما اشتغلت عندي.")
             return
@@ -441,14 +482,16 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
 
     @r.message()
     async def other(m: Message):
+        if killswitch is not None and not _is_admin(m) and killswitch.enabled():
+            return  # silent for unknown content types during maintenance
         await m.answer("هالنوع (صوت/صور/ملفات) لسا ما انضاف، قريبا.")
 
     return r
 
 
-def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None, reactions=None, approvals=None) -> Dispatcher:
+def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None, reactions=None, approvals=None, killswitch=None) -> Dispatcher:
     dp = Dispatcher()
-    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest, ledger, hooks, webauth, docmaker, devagent, lab, medialab, webagent, vault, reactions, approvals))
+    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest, ledger, hooks, webauth, docmaker, devagent, lab, medialab, webagent, vault, reactions, approvals, killswitch))
     return dp
 
 
