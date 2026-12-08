@@ -80,7 +80,7 @@ from bots.telegram_bot import build_dispatcher, build_project_dispatcher, make_b
 
 log = logging.getLogger("app")
 
-APP_VERSION = "3.73"  # single source of truth: web router, admin router, and the architecture diagram
+APP_VERSION = "3.74"  # single source of truth: web router, admin router, and the architecture diagram
 
 
 def create_app(settings: Settings | None = None, router: ModelRouter | None = None, bot=None,
@@ -147,6 +147,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     gmail_skill = GmailSkill(gmail_service, is_owner=profiles.is_owner)
     drive_skill = DriveSkill(drive_service)
     vault_skill = VaultSkill(vault_store, profiles.is_owner, s.public_base_url)
+    from app.connect import ConnectSkill
+    connect = ConnectSkill(gcal_skill, gmail_skill, drive_skill)  # N2/N3: deterministic «اربط X» routing
     connections = ConnectionsSkill(gcal_store if gcal is not None else None, [
         ServiceEntry("calendar", ("التقويم", "كالندر"), "تقويم Google", gcal),
         ServiceEntry("gmail", ("الإيميل", "الايميل", "جيميل", "بريدي"), "Gmail", gmail_service),
@@ -173,7 +175,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         forge.autopr = AutoPR(s.github_token, s.github_repo)
     team = Team(router, searcher)
     teamnote = TeamNote(escalator)
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, ProjectQuestionRedirect(), forge, teamnote, team, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry, textlab, mathlab, webagent, secscan, libwatch, gcal_skill, gmail_skill, drive_skill, connections, vault_skill, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, ProjectQuestionRedirect(), forge, teamnote, team, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry, textlab, mathlab, webagent, secscan, libwatch, connect, gcal_skill, gmail_skill, drive_skill, connections, vault_skill, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
     assistant.convlog = convlog
     longwriter.history = lambda cid: [m for m in assistant._hist[cid] if not m["content"].startswith(FWD_PREFIX)]
     assistant.suggester = textlab

@@ -13,6 +13,7 @@ log = logging.getLogger("gdrive")
 FILES_URL = "https://www.googleapis.com/drive/v3/files"
 LIST_RE = re.compile(r"^(ملفاتي بدرايف|ملفات درايف|شو عندي بدرايف|درايف)\s*[؟?]*$")
 SEARCH_RE = re.compile(r"^(?:ابحث ب?درايف عن|فتش ب?درايف عن|دور ب?درايف على)\s+(.+)$")
+LINK_RE = re.compile(r"^اربط درايف\s*[.!؟?]*$")  # canonical phrase from ConnectSkill (N2/N3)
 
 
 def _clean(s: str) -> str:
@@ -56,6 +57,12 @@ class DriveSkill:
 
     async def try_handle(self, chat_id: int, text: str) -> str | None:
         t = text.strip()
+        if LINK_RE.match(t):
+            if not self.drive or not self.drive.enabled:
+                return "ربط درايف لسا ما اشتغل عندي (ناقص إعداد عند المطوّر). سجّلتها وبشتغل عليها — بدك شي تاني؟"
+            return ("تمام، هاد رابط ربط خاص فيك لدرايف، للقراءة بس (بشوف الأسماء والأنواع والتواريخ، ما بنزّل محتوى):\n\n"
+                    + self.drive.auth_url(chat_id)
+                    + "\n\nملاحظة: جوجل رح يحذّر أن التطبيق «غير مُتحقق منه» لأنه لسا جديد — طبيعي، كبس متابعة على حسابك.")
         if LIST_RE.match(t):
             if not self.drive or not self.drive.enabled:
                 return "قراءة درايف لسا ما اشتغلت عندي. سجّلتها وبخبرك أول ما تجهز — بدك شي تاني؟"

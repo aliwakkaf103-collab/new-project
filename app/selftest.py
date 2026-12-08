@@ -73,6 +73,9 @@ async def _purge(cid: int, assistant, *, memory=None, reminders_store=None, pref
     out: dict[str, object] = {}
     assistant._hist.pop(cid, None)
     assistant._summary.pop(cid, None)
+    convlog = getattr(assistant, "convlog", None)
+    if convlog is not None and hasattr(convlog, "drop_chat"):
+        out["convlog_rows_dropped"] = convlog.drop_chat(cid)  # N10: rows left by pre-guard versions (v3.60)
     if reminders_store is not None:
         out["reminders_dropped"] = reminders_store.drop_chat(cid)
     if memory is not None:

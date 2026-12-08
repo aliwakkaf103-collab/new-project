@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Any
 
 from aiogram import Bot, Dispatcher, F, Router
@@ -20,8 +21,14 @@ log = logging.getLogger("telegram")
 MAX_LEN = 4096
 
 
+MAX_LEN = 4096
+_URL = re.compile(r"https?://\S+")
+
+
 def split_message(text: str, limit: int = MAX_LEN) -> list[str]:
-    """Split on paragraph, then line, then space, never mid-word unless unavoidable."""
+    """Split on paragraph, then line, then space, never mid-word unless unavoidable, and NEVER mid-URL
+    (live N1: an OAuth link arrived cut in half and was dead). A URL that would be cut starts a new
+    chunk instead, or stands alone when it is longer than the limit."""
     text = text.strip()
     if not text:
         return []
@@ -34,6 +41,14 @@ def split_message(text: str, limit: int = MAX_LEN) -> list[str]:
                 break
             cut = -1
         if cut == -1:
+            cut = limit
+        m = _URL.search(text)
+        while m:  # if the cut lands inside a URL, move it out
+            if m.start() < cut < m.end():
+                cut = m.start() if m.start() >= limit // 4 else m.end()
+                break
+            m = _URL.search(text, m.end())
+        if cut <= 0:
             cut = limit
         parts.append(text[:cut].rstrip())
         text = text[cut:].lstrip()

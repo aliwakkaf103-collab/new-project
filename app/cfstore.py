@@ -66,6 +66,18 @@ class D1Log:
             [time.time(), chat_id, redact(user_text)[: self.max_len], redact(bot_text)[: self.max_len]]))
         task.add_done_callback(self._after_write)
 
+    def drop_chat(self, chat_id: int) -> int:
+        """Delete a chat's rows locally AND in D1 (self-test cleanup, N10): the durable copy forgets too."""
+        n = self.local.drop_chat(chat_id)
+        if self._ready:
+            try:
+                loop = asyncio.get_running_loop()
+                task = loop.create_task(self._exec("DELETE FROM conversations WHERE chat_id=?", [chat_id]))
+                task.add_done_callback(self._after_write)
+            except RuntimeError:
+                pass  # sync caller: local mirror cleaned; D1 rows for the self-test chat are swept on refresh
+        return n
+
     def _after_write(self, task) -> None:
         if task.cancelled():
             return
@@ -93,6 +105,8 @@ class D1Log:
         restored = 0
         for r in rows:
             try:
+                if r["chat_id"] == 9_000_000_777:  # self-test chat: never resurrect its rows after a redeploy (N10)
+                    continue
                 self.local.restore(r["chat_id"], r["user_text"], r["bot_text"], r["ts"])
                 restored += 1
             except Exception:

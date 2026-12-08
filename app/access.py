@@ -119,6 +119,16 @@ class ConversationLog:
         except Exception:
             pass
 
+    def drop_chat(self, chat_id: int) -> int:
+        """Delete every conversation row for a chat (self-test cleanup, N10)."""
+        try:
+            with self._lock:
+                cur = self._db.execute("DELETE FROM conversations WHERE chat_id=?", (chat_id,))
+                self._db.commit()
+                return cur.rowcount
+        except Exception:
+            return 0
+
     def count_since(self, ts: float) -> int:
         try:
             with self._lock:

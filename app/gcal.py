@@ -124,8 +124,11 @@ class GoogleService:
 
     def auth_url(self, chat_id: int) -> str:
         st = self.store.new_state(chat_id, self.SERVICE)
-        return (f"{AUTH_URL}?client_id={self.cid}&redirect_uri={self.redirect}&response_type=code"
-                f"&scope={self.SCOPE}&access_type=offline&prompt=consent&state={st}")
+        url = (f"{AUTH_URL}?client_id={self.cid}&redirect_uri={self.redirect}&response_type=code"
+               f"&scope={self.SCOPE}&access_type=offline&prompt=consent&state={st}")
+        # Live N1: a link that reached Ali without its full state is a dead link - never send one.
+        assert f"state={st}" in url and len(st) >= 20, "OAuth link missing its state"
+        return url
 
     async def handle_callback(self, code: str, state: str) -> str:
         popped = self.store.pop_state(state)
@@ -203,7 +206,7 @@ class CalendarSkill:
         if LINK_RE.match(t):
             if not self.cal or not self.cal.enabled:
                 return "ربط التقويم لسا ما اشتغل عندي (ناقص إعداد عند المطوّر). سجّلتها وبشتغل عليها — بدك شي تاني؟"
-            return ("تمام، هاد رابط ربط خاص فيك، للقراءة بس (ما بقدر أنشئ أو أعدّل أو أحذف أي موعد):\n"
+            return ("تمام، هاد رابط ربط خاص فيك، للقراءة بس (ما بقدر أنشئ أو أعدّل أو أحذف أي موعد):\n\n"
                     + self.cal.auth_url(chat_id)
                     + "\n\nملاحظة: جوجل رح يحذّر أن التطبيق «غير مُتحقق منه» لأنه لسا جديد — طبيعي، كبس متابعة على حسابك.")
         if DROP_RE.match(t):
