@@ -118,3 +118,15 @@ async def test_connect_variants_return_link_when_enabled():
     for phrase in ("اربط التقويم", "اربط تقويمي", "اربط لي التقويم"):
         out = await sk.try_handle(7, phrase)
         assert out and "رابط" in out and "accounts.google.com" in out, phrase
+
+
+async def test_real_skill_order_desktop_then_calendar(tmp_path):
+    """Mirror main.py pre_skills order for these two: desktop runs first and must pass «اربط التقويم» through."""
+    from app.desktop import DesktopSkill, DeviceStore
+    desktop = DesktopSkill(DeviceStore(str(tmp_path / "d.db")))
+    cal = CalendarSkill(GoogleCalendar(mk(), "cid", "sec", "https://x/cb"))
+    for sk in (desktop, cal):
+        out = await sk.try_handle(7, "اربط التقويم")
+        if out is not None:
+            break
+    assert "accounts.google.com" in out and "desktop_agent" not in out

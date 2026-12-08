@@ -105,7 +105,7 @@ class DeviceStore:
 
 
 LIST_RE = re.compile(r"^(ال)?أجهز[ةه]|شو\s+(ال)?أجهز[ةه]|my devices", re.I)
-PAIR_RE = re.compile(r"اربط|اقرن|ربط\s*(ال)?(كمبيوتر|جهاز|لابتوب)|pair", re.I)
+PAIR_RE = re.compile(r"(?:اربط|اقرن|اربطي|ربط)\s+(?:لي\s+)?(?:ال)?(كمبيوتر|حاسوب|جهاز|لابتوب|ديسكتوب)\w*|\bpair\s+(?:my\s+)?(?:pc|computer|desktop|laptop)\b", re.I)  # explicit device words only — never «اربط التقويم» (live bug 2:37)
 RUN_RE = re.compile(r"(?:شغل|شغّل|نفذ|نفّذ)\w*\s+(.+?)\s+(?:على|ع)\s+(.+)$")
 YES_RE = re.compile(r"^(اي|ايه|نعم|اكيد|أكيد|اوكي|تمام|yes|go)$", re.I)
 NO_RE = re.compile(r"^(لا|لأ|كلا|بلاش|no)$", re.I)

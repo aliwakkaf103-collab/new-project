@@ -62,3 +62,13 @@ def test_client_args_stay_inside_allowed_folders():
     assert not da.args_safe(["/etc/passwd"], folders)
     assert not da.args_safe(["/home/ali/projects/../secret"], folders)
     assert da.args_safe([], folders)
+
+
+def test_pairing_never_grabs_account_connect_phrases(tmp_path):
+    """Live bug 2:37: «اربط التقويم» returned the desktop pairing text. Device words only."""
+    _st, sk, _did = mk(tmp_path)
+    for phrase in ("اربط التقويم", "اربط تقويمي", "اربط لي التقويم", "اربط الايميل", "اربط درايف", "اربط جوجل كالندر"):
+        assert asyncio.run(sk.try_handle(1, phrase)) is None, phrase
+    for phrase in ("اربط الكمبيوتر", "اربط جهازي", "اربط اللابتوب", "اربط الديسكتوب"):
+        out = asyncio.run(sk.try_handle(1, phrase))
+        assert out and "كود الربط" in out, phrase
