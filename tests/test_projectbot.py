@@ -61,6 +61,20 @@ async def test_out_of_scope_requests_redirect_without_calling_the_model(tmp_path
         assert "البوت الأساسي" in out, phrase
 
 
+async def test_send_or_delete_email_states_it_is_not_possible_anywhere(tmp_path):
+    """Live wording (4:41): the old answer implied the main bot can send mail. It cannot — anywhere."""
+    c, _ = mk(tmp_path)
+
+    class Boom:
+        async def complete(self, *a, **k):
+            raise AssertionError("the model must not be called for email send/delete requests")
+
+    c.router = Boom()
+    for phrase in ("ابعت ايميل لسامر عني", "احذف آخر ايميل وصلني", "ارسل بريد للدكتور"):
+        out = await c.reply(1, phrase)
+        assert out == "ما في إرسال أو حذف إيميل عند أي بوت، الربط للقراءة بس.", phrase
+
+
 async def test_password_request_is_a_plain_refusal(tmp_path):
     """The old model answer quoted the tree's odd «استثناء» rule; now a plain line, no model."""
     c, _ = mk(tmp_path)

@@ -61,6 +61,16 @@ async def test_search_empty_and_401(monkeypatch):
     assert m.store.get(7, "gmail") is None
 
 
+async def test_send_or_delete_email_gets_the_honest_read_only_line():
+    """Live wording (4:41): sending or deleting mail is not a capability anywhere; say so plainly."""
+    s = GmailSkill(None)
+    out = await s.try_handle(7, "ابعت ايميل لسامر")
+    assert "للقراءة بس" in out and "أرسل أو أحذف" in out
+    assert "للقراءة بس" in await s.try_handle(7, "احذف آخر ايميل")
+    # unlinking is NOT a send/delete request: DROP_RE must still win
+    assert "أصلا مو مربوط" in await GmailSkill(mk_mail()).try_handle(7, "احذف ربط الإيميل")
+
+
 async def test_not_linked_and_skill_flow():
     m = mk_mail()
     assert "اربط الإيميل" in await m.search(7)

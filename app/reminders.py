@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field
 
 from app.conversation import normalize_ar
+from app.migrate import add_column_step, migrate, sql_step
 
 log = logging.getLogger("reminders")
 TZ = ZoneInfo("Asia/Damascus")
@@ -64,14 +65,12 @@ class ReminderStore:
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path), check_same_thread=False)
-        self.db.execute("""CREATE TABLE IF NOT EXISTS reminders(
-            id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, task TEXT, due REAL, sent INTEGER DEFAULT 0)""")
-        for col in ("repeat TEXT DEFAULT ''", "ask INTEGER DEFAULT 0"):
-            try:
-                self.db.execute(f"ALTER TABLE reminders ADD COLUMN {col}")
-            except sqlite3.OperationalError:
-                pass  # already migrated
-        self.db.commit()
+        migrate(self.db, [
+            (1, sql_step("""CREATE TABLE IF NOT EXISTS reminders(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, task TEXT, due REAL, sent INTEGER DEFAULT 0)""")),
+            (2, add_column_step("reminders", "repeat TEXT DEFAULT ''")),
+            (3, add_column_step("reminders", "ask INTEGER DEFAULT 0")),
+        ])
 
     def add(self, chat_id: int, task: str, due_ts: float, repeat: str = "", ask: bool = False) -> int:
         cur = self.db.execute("INSERT INTO reminders(chat_id,task,due,repeat,ask) VALUES(?,?,?,?,?)", (chat_id, task, due_ts, repeat, int(ask)))

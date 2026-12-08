@@ -11,6 +11,8 @@ import sqlite3
 import time
 from pathlib import Path
 
+from app.migrate import migrate, sql_step
+
 ASSETS = Path(__file__).parent / "assets" / "project"
 NOTE_RE = re.compile(r"^\s*(سجّ?ل\s+(?:قرار|ملاحظة|فكرة)|قرار|ملاحظة|فكرة)\s*[:：]\s*(.+)$", re.S)
 NOTE_KINDS = {"قرار": "decision", "ملاحظة": "note", "فكرة": "idea"}
@@ -32,6 +34,8 @@ PERSONA = (
 REDIRECTS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"(كلمة\s+(?:سر|مرور)|باسو?رد|password)", re.I),
      "كلمات السر ما بتنقال بالشات أبدا ولا أي بوت بيطلبها. إذا بدك تخزّن سرا، البوت الأساسي عنده خزنة آمنة: قله «خزنتي»."),
+    (re.compile(r"(ابعت|بعت|أرسل|ارسل|راسل|احذف|امسح).*(ايميل|إيميل|بريد|mail)|(ايميل|إيميل|بريد).*(ابعت|أرسل|ارسل|احذف|امسح)", re.I),
+     "ما في إرسال أو حذف إيميل عند أي بوت، الربط للقراءة بس."),
     (re.compile(r"(ذكّ?رني|ذكرني|فكّ?رني|نبّ?هني|نبهني|remind\s+me)", re.I),
      "التذكيرات شغل البوت الأساسي مو هون: ابعتله نفس الطلب وهو بذكّرك بوقته."),
     (re.compile(r"(خزنتي|الخزنة|خزنة|احفظ\s+(?:سر|كلمة)|vault)", re.I),
@@ -72,8 +76,8 @@ def _tokens(text: str) -> set[str]:
 class ProjectStore:
     def __init__(self, path: str | Path = ":memory:"):
         self.db = sqlite3.connect(str(path), check_same_thread=False)
-        self.db.execute("CREATE TABLE IF NOT EXISTS project_notes(id INTEGER PRIMARY KEY, chat_id INTEGER, ts REAL, kind TEXT, text TEXT)")
-        self.db.commit()
+        migrate(self.db, [(1, sql_step(
+            "CREATE TABLE IF NOT EXISTS project_notes(id INTEGER PRIMARY KEY, chat_id INTEGER, ts REAL, kind TEXT, text TEXT)"))])
 
     def add(self, chat_id: int, kind: str, text: str) -> int:
         cur = self.db.execute("INSERT INTO project_notes(chat_id,ts,kind,text) VALUES(?,?,?,?)", (chat_id, time.time(), kind, text.strip()[:2000]))

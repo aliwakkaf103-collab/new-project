@@ -20,6 +20,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from app.logging_setup import redact
+from app.migrate import migrate, sql_step
 
 log = logging.getLogger("operator")
 ENV_HINTS = ("ratelimit", "rate limit", "quota", "timeout", "timed out", "connection", "unavailable", "429", "503", "502",
@@ -53,12 +54,11 @@ def fingerprint(exc_type: str, trace: str, message: str) -> str:
 class ErrorStore:
     def __init__(self, path: str | Path = ":memory:"):
         self.db = sqlite3.connect(str(path), check_same_thread=False)
-        self.db.execute("""CREATE TABLE IF NOT EXISTS op_errors(fp TEXT PRIMARY KEY, first REAL, last REAL, count INTEGER,
-            exc_type TEXT, message TEXT, trace TEXT, status TEXT, diagnosis TEXT, notified INTEGER DEFAULT 0)""")
-        self.db.execute("CREATE TABLE IF NOT EXISTS op_state(k TEXT PRIMARY KEY, v TEXT)")
-        self.db.execute("""CREATE TABLE IF NOT EXISTS op_prs(fp TEXT PRIMARY KEY, number INTEGER, url TEXT, state TEXT,
-            merge_sha TEXT, merged_at REAL, watch_start REAL)""")
-        self.db.commit()
+        migrate(self.db, [(1, sql_step("""CREATE TABLE IF NOT EXISTS op_errors(fp TEXT PRIMARY KEY, first REAL, last REAL, count INTEGER,
+            exc_type TEXT, message TEXT, trace TEXT, status TEXT, diagnosis TEXT, notified INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS op_state(k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE IF NOT EXISTS op_prs(fp TEXT PRIMARY KEY, number INTEGER, url TEXT, state TEXT,
+            merge_sha TEXT, merged_at REAL, watch_start REAL);"""))])
 
     def record(self, exc_type: str, message: str, trace: str) -> str:
         fp, now = fingerprint(exc_type, trace, message), time.time()

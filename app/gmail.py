@@ -16,6 +16,10 @@ LINK_RE = re.compile(r"^(اربط الإيميل|اربط الايميل|ارب�
 LIST_RE = re.compile(r"^(آخر الإيميلات|آخر الايميلات|آخر البريد|شو عندي إيميلات|إيميلاتي|ايميلاتي)\s*[؟?]*$")
 SEARCH_RE = re.compile(r"^(?:ابحث ب?إيميلاتي عن|ابحث ب?البريد عن|فتش ب?إيميلاتي عن)\s+(.+)$")
 DROP_RE = re.compile(r"^(افصل الإيميل|افصل الايميل|ألغِ ربط الإيميل|الغي ربط الايميل|احذف ربط الإيميل)\s*[.!؟?]*$")
+# Send/delete requests get one honest line: the link is read-only on purpose (live wording, 4:41).
+SEND_RE = re.compile(r"(ابعت|بعت|أرسل|ارسل|راسل|احذف|امسح).*(ايميل|إيميل|بريد|ميل\b|mail)|(ايميل|إيميل|بريد).*(ابعت|أرسل|ارسل|احذف|امسح)", re.I)
+SEND_MSG = ("ما بقدر أرسل أو أحذف إيميل — ربط البريد عندي للقراءة بس. "
+            "بقدر أعرضلك «آخر الإيميلات»، أبحث فيها، أو أقرألك رسالة برقمها.")
 LIST_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
 
 
@@ -122,6 +126,8 @@ class GmailSkill:
                 return None
             return "فصلت البريد وحذفت الرموز نهائيا." if self.mail.store.drop(chat_id, GoogleMail.SERVICE) \
                 else "بريدك أصلا مو مربوط."
+        if SEND_RE.search(t):  # after DROP_RE: «احذف ربط الإيميل» is unlinking, not a delete request
+            return SEND_MSG
         if LIST_RE.match(t):
             if not self.mail or not self.mail.enabled:
                 return "قراءة البريد لسا ما اشتغلت عندي. سجّلتها وبخبرك أول ما تجهز — بدك شي تاني؟"
