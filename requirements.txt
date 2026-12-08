@@ -20,3 +20,5 @@ pillow>=10
 cryptography>=43
 fastmcp>=3.0
 e2b-code-interpreter>=1.0
+bandit>=1.9
+tree-sitter-language-pack>=2

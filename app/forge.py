@@ -18,6 +18,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from app import codecheck
 from app.digest import FWD_PREFIX
 from app.toolreg import Tool
 
@@ -295,6 +296,9 @@ class Forge:
             name = f"tool_{int(self.clock()) % 100000}"
         ok, why, imports = static_check(d.code)
         tests = list(zip(d.test_inputs[:5], d.expected[:5], strict=False))
+        sec = await codecheck.security_issues(d.code) if ok else None  # bandit: a second, independent opinion (None = could not run)
+        if ok and sec:
+            return f"المسودة ما عدّت الفحص الأمني ({sec[0]['id']}: {sec[0]['text'][:80]}). ما شغلتها. اطلب بصيغة تانية."
         if not ok:
             return f"المسودة ما عدّت الفحص الأولي ({why}). ما شغلتها. اطلب بصيغة تانية."
         if len(tests) < 2:
@@ -308,7 +312,8 @@ class Forge:
         sid = self.store.add(name, d.description, d.code, tests, [{"in": i, "out": o, "pass": p} for i, o, p in rows],
                              "tested" if passed else "drafted", self.clock())
         table = "\n".join(f"{'✓' if p else '✗'} «{i[:60]}» ← «{o[:80]}»" for i, o, p in rows)
-        facts = ("بتستعمل: " + (", ".join(imports) if imports else "بايثون الأساسي فقط") + ". ما بتوصل للنت ولا للملفات ولا لبياناتك، وبتشتغل بصندوق معزول وتاخد النص تبع الطلب بس.")
+        facts = ("فحص bandit الأمني: " + ("نظيف" if sec == [] else "ما اشتغل، فاعتمد على قراءتك للكود") + ". "
+                 "بتستعمل: " + (", ".join(imports) if imports else "بايثون الأساسي فقط") + ". ما بتوصل للنت ولا للملفات ولا لبياناتك، وبتشتغل بصندوق معزول وتاخد النص تبع الطلب بس.")
         head = f"جهزت مسودة رقم {sid}: {name}\n{d.description}\n\n{d.explanation.strip()}\n\n{facts}\n\nنتائج الاختبار بالصندوق:\n{table}\n\nالكود:\n{d.code}\n\n"
         if not passed:
             return head + "فيه اختبار ما نجح، فما بتنعتمد. اطلب تعديلا أو مسودة جديدة."

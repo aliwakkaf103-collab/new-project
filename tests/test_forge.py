@@ -207,3 +207,25 @@ async def test_ordinary_chat_is_not_mistaken_for_a_build_request(text):
 def test_personas_tell_the_model_not_to_dump_code_on_non_dev_requests():
     from app.persona import GENERIC_PERSONA, PERSONA
     assert "لا ترمي كود" in PERSONA and "لا ترمي كود" in GENERIC_PERSONA
+
+
+async def test_bandit_finding_stops_a_draft_before_the_sandbox_and_a_clean_scan_is_reported(monkeypatch):
+    from app import codecheck
+    f, reg, sb = mk()
+
+    async def bad(code, min_severity="MEDIUM"):
+        return [{"id": "B602", "severity": "HIGH", "text": "subprocess call with shell=True", "line": 3}]
+    monkeypatch.setattr(codecheck, "security_issues", bad)
+    out = await f.try_handle(OWNER, "ابني لي أداة بايثون تعد الأرقام")
+    assert "الفحص الأمني" in out and "B602" in out and sb.calls == []  # the sandbox never saw it
+
+    async def clean(code, min_severity="MEDIUM"):
+        return []
+    monkeypatch.setattr(codecheck, "security_issues", clean)
+    assert "فحص bandit الأمني: نظيف" in await f.try_handle(OWNER, "ابني لي أداة بايثون تعد الأرقام")
+
+    async def cannot(code, min_severity="MEDIUM"):
+        return None
+    monkeypatch.setattr(codecheck, "security_issues", cannot)
+    out = await f.try_handle(OWNER, "ابني لي أداة بايثون تعد الأرقام")
+    assert "ما اشتغل" in out and "مسودة" in out  # a scanner that cannot run never blocks, and says so
