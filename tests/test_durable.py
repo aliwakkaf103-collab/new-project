@@ -26,3 +26,18 @@ def test_concurrent_writers_no_locked_error(tmp_path):
     b.execute("INSERT INTO t VALUES(2)")  # WAL: a second connection writes on the same file
     b.commit()
     assert a.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 2
+
+
+def test_restore_deletes_stale_wal_sidecars(tmp_path):
+    from app.ops import restore_backup
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "app.db").write_bytes(b"new-restored")
+    (data / "app.db-wal").write_bytes(b"stale-wal")
+    (data / "app.db-shm").write_bytes(b"stale-shm")
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    (backup / "app.db").write_bytes(b"from-backup")
+    restore_backup(backup, data)
+    assert (data / "app.db").read_bytes() == b"from-backup"
+    assert not (data / "app.db-wal").exists() and not (data / "app.db-shm").exists()

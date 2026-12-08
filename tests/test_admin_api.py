@@ -91,3 +91,11 @@ def test_selftest_endpoint_requires_token_and_runs():
     assert all(x["route"] for x in j["results"])
     assert j["cleanup"]["owner_flags_removed"]["allowlist"] is True
     assert "topsecret" not in r.text and "?t=" not in r.text  # one-time tokens never leak
+
+
+def test_admin_rate_limit_closes_after_failures():
+    c = build()
+    for _ in range(10):
+        assert c.get("/admin/status", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    # 11th attempt — even with the RIGHT token — is refused during the cooldown (fail-closed)
+    assert c.get("/admin/status", headers={"Authorization": f"Bearer {TOKEN}"}).status_code == 429
