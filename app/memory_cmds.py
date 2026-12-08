@@ -16,6 +16,7 @@ FORGET = re.compile(r"^(?:انس[يى]?|امسح\s*من\s*ذاكرتك|احذف\
 RAW = re.compile(r"^(/memory\s*raw|اعرض\s*ذاكرتك\s*(كامله|الخام)|الذاكره\s*الخام|القايمه\s*الكامله)\s*[؟?]*$", re.I)
 CLEAN = re.compile(r"^(/memory\s*clean|شيل\s*المكرر\w*|نظف\s*(ذاكرتك|ذاكرتي|الذاكره)|رتب\s*(ذاكرتك|الذاكره))\s*[؟?.!]*$", re.I)
 SHOW = re.compile(r"^(/memory|شو\s*بتعرف\s*عني|اعرض\s*ذاكرتك|صدر\s*ذاكرتك|صدر\s*ذاكرتي|اعرض\s*ذاكرتي|شو\s*في\s*بذاكرتك|export\s+memory)\s*[؟?]*$", re.I)
+SOURCE = re.compile(r"^(?:من\s*وين\s*(?:عرفت|جبت|عرفتي|جبتي)|شو\s*مصدر\s*(?:معلومه|معلومتك|معلوماتك)(?:\s*عن)?|وين\s*سمعت)\s+(.+?)\s*[؟?]*$", re.I | re.S)
 CONFIRM = re.compile(r"^اكد\s*المسح\s*[.!]*$")
 CONFIRM_TTL = 120
 
@@ -54,6 +55,18 @@ class MemoryCommands:
                     pass  # fall through to the plain list
             lines = [f"{i}. {f}" for i, f in enumerate(facts, 1)]
             return f"هاد كل اللي بعرفه عنك ({len(items)}):\n" + "\n".join(lines) + "\n\nلحذف شي قلي «انسى ...» وبوصفه."
+        ms = SOURCE.match(t)
+        if ms:
+            q = (orig[ms.start(1):ms.end(1)] if len(orig) == len(t) else ms.group(1)).strip()
+            found = await self.memory.sources(q, chat_id=chat_id) if hasattr(self.memory, "sources") else []
+            if not found:
+                return ("ما لقيت شي محفوظ عنك بهالموضوع. يعني إذا جاوبتك عنه قبل فمو من ذاكرتي عنك: يا من معلومات عامة عندي يا من بحث وقتها. "
+                        "اسألني عن جواب محدد وبقلك من وين.")
+            lines = []
+            for x in found:
+                when = f"انحفظت بتاريخ {x['created_at']}" if x.get("created_at") else "بلا تاريخ مسجّل"
+                lines.append(f"• {strip_dates(x['memory'])} — من كلامك أنت، {when}")
+            return "هاي أقرب المعلومات المحفوظة عن هالموضوع ومصدرها:\n" + "\n".join(lines) + "\nأنا بحفظ من كلامك أنت بس، مو من كلامي ولا من المحتوى المحوَّل."
         m = FORGET.match(t)
         if m:
             q = orig[m.start(1):m.end(1)] if len(orig) == len(t) else m.group(1)

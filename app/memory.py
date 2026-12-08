@@ -213,6 +213,18 @@ class LongMemory:
         """Every stored memory for a chat. Empty on failure."""
         return await self._list_uid(self.uid(chat_id))
 
+    async def sources(self, query: str, limit: int = 3, chat_id: int | None = None) -> list[dict]:
+        """5.2.4: the stored facts closest to a query with their save date: [{memory, created_at}]. Read-only; empty on failure."""
+        if not self.backend:
+            return []
+        try:
+            res = await asyncio.to_thread(self.backend.search, query, filters={"user_id": self.uid(chat_id)}, top_k=limit)
+            items = res["results"] if isinstance(res, dict) else res
+            return [{"memory": x.get("memory", ""), "created_at": (x.get("created_at") or "")[:10]} for x in items[:limit] if x.get("memory")]
+        except Exception as e:
+            log.error("sources failed: %s", type(e).__name__)
+            return []
+
     async def forget(self, query: str, limit: int = 3, chat_id: int | None = None) -> list[str]:
         """Really delete the memories that best match the query. Returns the deleted texts."""
         if not self.backend:
