@@ -4,18 +4,20 @@ Drawn with reportlab (already a dependency) + arabic-reshaper/bidi and the bundl
 Run: python scripts/build_architecture.py"""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import arabic_reshaper
 from bidi.algorithm import get_display
 from reportlab.lib.pagesizes import A4, landscape
-from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
 
 ROOT = Path(__file__).parent.parent
 FONTS = ROOT / "app" / "assets" / "fonts"
+# version comes from the app, never typed here (main 5:23: title showed 3.65 in a 3.66 file)
+VERSION = re.search(r'APP_VERSION = "([^"]+)"', (ROOT / "app" / "main.py").read_text()).group(1)
 pdfmetrics.registerFont(TTFont("dv", str(FONTS / "DejaVuSans.ttf")))
 pdfmetrics.registerFont(TTFont("dvb", str(FONTS / "DejaVuSans-Bold.ttf")))
 
@@ -71,7 +73,7 @@ def arrow(c, x1, y1, x2, y2, dashed=False):
 def main() -> None:
     c = canvas.Canvas(str(OUT), pagesize=landscape(A4))
     c.setTitle(ar("بنية المساعد الشخصي — النموذج المرئي"))
-    ctext(c, PAGE_W / 2, PAGE_H - 22, "بنية المساعد الشخصي — النموذج المرئي (الإصدار 3.65)", size=13)
+    ctext(c, PAGE_W / 2, PAGE_H - 22, f"بنية المساعد الشخصي — النموذج المرئي (الإصدار {VERSION})", size=13)
     rtext(c, PAGE_W - 15, PAGE_H - 22, "المصدر: الكود الفعلي، لا رسم تخيلي", size=7, color=ACCENT)
 
     # المستخدم والمداخل

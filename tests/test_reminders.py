@@ -156,3 +156,65 @@ def test_bare_aHad_is_not_a_weekday():
     from app.reminders import mentioned_weekday
     assert mentioned_weekday("ذكرني اسأل احد الشباب بكرا") is None
     assert mentioned_weekday("ذكرني يوم الاحد") == 6
+
+
+async def test_date_without_time_defaults_to_9am_never_midnight():
+    """Live 5:28: «ذكّرني بكرا اتصل بالدكتور» was saved for 00:00. No clock time in the text means
+    09:00 Damascus, and the confirmation says so."""
+    r, _ = make(ParsedReminder(is_reminder=True, task="اتصل بالدكتور", due_iso="2026-12-08T00:00:00+03:00"))
+    out = await r.try_handle(7, "ذكّرني بكرا اتصل بالدكتور")
+    assert "2026-12-08 09:00" in out and "الساعة ٩ الصبح" in out and "00:00" not in out
+    _, _, due = r.store.info(1)
+    assert datetime.fromtimestamp(due, TZ).hour == 9
+
+
+async def test_explicit_midnight_is_kept():
+    """«الساعة ١٢ بالليل» is a real midnight request: the explicit time wins, no defaulting."""
+    r, _ = make(ParsedReminder(is_reminder=True, task="سحب المي", due_iso="2026-12-08T00:00:00+03:00"))
+    out = await r.try_handle(7, "ذكّرني بكرا الساعة ١٢ بالليل أسحب المي")
+    assert "2026-12-08 00:00" in out and "الساعة ٩ الصبح" not in out
+
+
+async def test_daypart_not_confused_with_default():
+    """«بكرا الصبح» carries a daypart; a 09:00 parse passes through without the default note."""
+    r, _ = make(ParsedReminder(is_reminder=True, task="اتصل بالدكتور", due_iso="2026-12-08T09:00:00+03:00"))
+    out = await r.try_handle(7, "ذكّرني بكرا الصبح اتصل بالدكتور")
+    assert "الساعة ٩ الصبح" not in out
+
+
+async def test_every_two_hours_reschedules_by_interval():
+    """6.1.1: «كل ساعتين ذكّرني اشرب مي» — an interval repeat, next slot is +120 minutes."""
+    r, clock = make(ParsedReminder(is_reminder=True, task="اشرب مي", due_iso="2026-12-08T10:00:00+03:00", repeat="every:120"))
+    out = await r.try_handle(7, "ذكّرني كل ساعتين اشرب مي")
+    assert "كل ساعتين" in out and "2026-12-08 10:00" in out
+    sent = []
+
+    async def send(chat, text):
+        sent.append((chat, text))
+
+    clock[0] = datetime(2026, 12, 8, 10, 0, 5, tzinfo=TZ).timestamp()
+    assert await r.deliver_due(send) == 1
+    _, _, due = r.store.info(1)
+    assert datetime.fromtimestamp(due, TZ) == datetime(2026, 12, 8, 12, 0, tzinfo=TZ)  # +2h, not next day
+
+
+async def test_every_repeat_survives_a_missed_window():
+    """If the bot was down past several slots, the next one is still in the future, same interval."""
+    r, clock = make(ParsedReminder(is_reminder=True, task="اشرب مي", due_iso="2026-12-08T10:00:00+03:00", repeat="every:30"))
+    await r.try_handle(7, "ذكّرني كل نص ساعة اشرب مي")
+    sent = []
+
+    async def send(chat, text):
+        sent.append((chat, text))
+
+    clock[0] = datetime(2026, 12, 8, 11, 20, tzinfo=TZ).timestamp()  # 80 min later: 10:00,10:30,11:00 missed
+    assert await r.deliver_due(send) == 1
+    _, _, due = r.store.info(1)
+    assert datetime.fromtimestamp(due, TZ) == datetime(2026, 12, 8, 11, 30, tzinfo=TZ)
+
+
+async def test_bogus_interval_drops_the_repeat():
+    """every:2 would spam (loop ticks are seconds); anything under 5 minutes becomes a one-shot."""
+    r, _ = make(ParsedReminder(is_reminder=True, task="x", due_iso="2026-12-08T10:00:00+03:00", repeat="every:2"))
+    out = await r.try_handle(7, "ذكّرني كل دقيقتين اشرب مي")
+    assert "كل يوم" not in out and "كل ساعتين" not in out and "دقيقة" not in out.split("ذكّرك:")[-1]
