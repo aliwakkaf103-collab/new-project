@@ -82,3 +82,24 @@ async def test_chat_intake_deletes_and_saves_and_warns():
     assert deleted and s.get_for_site(7, "فيسبوك", "https://facebook.com") == "p@ss123"
     assert "حذفت رسالتك" in sent[0] and "p@ss123" not in sent[0]
     assert s.get_for_site(9, "فيسبوك", "https://facebook.com") is None  # another user's vault untouched
+
+
+
+def _skill():
+    return VaultSkill(mk(), lambda cid: cid == 7, "https://bot.example")
+
+
+async def test_khuzanti_routes_to_vault_not_llm():
+    out = await _skill().try_handle(7, "خزنتي")
+    assert out and "خزنتك" in out  # vault listing, never an LLM promise to save secrets
+
+
+async def test_save_password_phrases_get_safe_link_not_llm():
+    for phrase in ("احفظ كلمة سر", "احفظ كلمة السر تبعت فيسبوك", "بدي احفظ باسورد الانستا", "خزنلي كلمة مرور"):
+        out = await _skill().try_handle(7, phrase)
+        assert out, phrase
+        assert "ما بقبلها بالشات" in out and "/vault/add?t=" in out, phrase
+
+
+async def test_save_password_not_owner_falls_through():
+    assert await _skill().try_handle(999, "احفظ كلمة سر") is None

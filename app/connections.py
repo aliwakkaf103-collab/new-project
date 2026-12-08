@@ -23,9 +23,21 @@ class ServiceEntry:
     label: str                  # display name
     obj: GoogleService | None   # None = not configured server-side
 
+    @staticmethod
+    def _norm(s: str) -> str:
+        s = s.strip()
+        for junk in ("جوجل ", "جوجل", "لي "):
+            s = s.replace(junk, " ")
+        s = " ".join(s.split())
+        if s.startswith("ال"):
+            s = s[2:]
+        if s.endswith("ي") and len(s) > 2:
+            s = s[:-1]
+        return s
+
     def matches(self, name: str) -> bool:
-        n = name.strip()
-        return any(n == x or n.replace("جوجل ", "") == x for x in self.names)
+        n = self._norm(name)
+        return any(n == self._norm(x) for x in self.names)
 
 
 class ConnectionsSkill:

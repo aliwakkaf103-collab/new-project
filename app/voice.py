@@ -24,6 +24,19 @@ STT_PROMPT = ("أنت مفرّغ صوتي خبير باللهجة السورية
 WHISPER_HINT = "كلام بالعامية السورية الشامية: هلق، شو، كيف، ليش، بدي، رح، منيح، يا زلمة، بوت، تيليغرام، تذكير."
 _LINK = re.compile(r"https?://|\[\d+\]")
 
+# Exact-use items (Ali, 2:28): links, IDs/fingerprints and long numbers must be copyable TEXT,
+# never only spoken. Voice stays for the conversational part; these ride next to it as text.
+_EXACT = re.compile(r"https?://\S+|[0-9a-f]{10,}|\d{5,}|\d{1,3}(?:[,.]\d{3})+")
+
+
+def exact_items(text: str) -> str | None:
+    """The copyable exact-use items in an answer (links, IDs, long numbers), or None. Never read aloud."""
+    if not text:
+        return None
+    items = [m.strip().strip(".,;،") for m in _EXACT.findall(text)]
+    items = [x for x in items if x]
+    return "\n".join(dict.fromkeys(items)) if items else None
+
 
 def should_speak(answer: str, user_sent_voice: bool) -> bool:
     return user_sent_voice and 0 < len(answer) <= VOICE_MAX_CHARS and not _LINK.search(answer)

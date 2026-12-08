@@ -156,6 +156,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     memory.attach_log(convlog)
     memory.attach_vector(vecmem)
     prefs = PrefStore(f"{s.data_dir}/prefs.json")
+    for _adm in admins:  # Ali's standing order: the owner gets text by default, voice only if he asks (live test 2:25)
+        prefs.ensure_default(_adm, voice="never")
     researcher = Researcher(router, searcher)
     actionable = Actionable(router, reminders.store)
     hooks = Hooks(HookStore(f"{s.data_dir}/app.db"), router, reminders, notes_store, lambda cid: cid in allow.ids, s.public_base_url)
@@ -375,10 +377,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     if bot is not None and webauth is not None:
         async def send_code(chat_id: int, code: str):
             await bot.send_message(chat_id, f"رمز دخول المتصفح: {code}\nصالح 5 دقائق. إذا مو أنت اللي طلبته تجاهله.")
-        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.56"))
+        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.57"))
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.56", convlog=convlog, allowlist=allow, profiles=profiles))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.57", convlog=convlog, allowlist=allow, profiles=profiles))
 
     return app
 

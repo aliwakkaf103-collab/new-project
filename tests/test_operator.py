@@ -190,3 +190,48 @@ def test_alert_answer_open_pr_points_to_approve(tmp_path):
 def test_alert_answer_no_match_returns_none(tmp_path):
     op = _mk_op(tmp_path)
     assert op.alert_answer("مرحبا كيفك", "شو الأخبار") is None
+
+
+def _capture():
+    sent = []
+
+    async def send(_cid, text):
+        sent.append(text)
+    return send, sent
+
+
+def test_single_transient_attempt_never_alerts(tmp_path):
+    op = _mk_op(tmp_path)
+    fp = op.store.record("APITimeoutError", "request timed out", "trace")
+    send, sent = _capture()
+    asyncio.run(op.tick(send))
+    assert sent == []  # one transient attempt is noise
+    op.store.record("APITimeoutError", "request timed out", "trace")
+    op.store.record("APITimeoutError", "request timed out", "trace")  # 3rd occurrence
+    asyncio.run(op.tick(send))
+    assert any(fp in s for s in sent)
+
+
+def test_all_providers_failed_alerts_on_first_occurrence(tmp_path):
+    op = _mk_op(tmp_path)
+    fp = op.store.record("AllProvidersFailed", "every provider down", "trace")
+    send, sent = _capture()
+    asyncio.run(op.tick(send))
+    assert any(fp in s for s in sent)  # retries+fallback already exhausted: this is real
+
+
+def test_alert_answer_ack_once_then_silent(tmp_path):
+    op = _mk_op(tmp_path)
+    fp = op.store.record("TypeError", "bad sig", "trace")
+    quoted = f"رقم المشكلة: {fp}"
+    first = op.alert_answer(quoted, "اوك")
+    assert first and "تسلم" in first
+    assert op.alert_answer(quoted, "يسلمو") is None  # repeated acks: no template repeat
+    assert op.alert_answer(quoted, "فيك تصلحو؟") is not None  # fix question still answers
+
+
+def test_alert_answer_non_question_falls_through(tmp_path):
+    op = _mk_op(tmp_path)
+    fp = op.store.record("TypeError", "bad sig", "trace")
+    assert op.alert_answer(f"رقم المشكلة: {fp}", "اليوم الجو حلو") is None
+    assert op.alert_answer(f"رقم المشكلة: {fp}", "شو المشكلة؟") is not None

@@ -105,3 +105,16 @@ async def test_skill_off_on_and_disconnect():
     assert "للقراءة بس" in await s2.try_handle(7, "اربط التقويم")
     assert "غير مُتحقق" in await s2.try_handle(7, "اربط التقويم")
     assert "أصلا مو مربوط" in await s2.try_handle(7, "افصل التقويم")
+
+
+async def test_connect_phrase_variants_route_to_oauth_link():
+    from app.gcal import LINK_RE
+    for phrase in ("اربط التقويم", "اربط تقويمي", "اربط لي التقويم", "ربط التقويم", "اربط الكالندر", "اربط جوجل كالندر"):
+        assert LINK_RE.match(phrase), phrase
+
+
+async def test_connect_variants_return_link_when_enabled():
+    sk = CalendarSkill(GoogleCalendar(mk(), "cid", "sec", "https://x/cb"))
+    for phrase in ("اربط التقويم", "اربط تقويمي", "اربط لي التقويم"):
+        out = await sk.try_handle(7, phrase)
+        assert out and "رابط" in out and "accounts.google.com" in out, phrase

@@ -73,7 +73,8 @@ def make(tmp_path, pref="auto", hist=None):
 async def test_text_message_asking_for_voice_gets_text_plus_voice_and_the_question_is_cleaned(tmp_path):
     h, m, sent, asked = make(tmp_path)
     await h(m("جاوبني بصوتك شو الطقس"))
-    assert asked == ["جاوبني شو الطقس"] and [k for k, _ in sent] == ["text", "voice"]
+    assert asked == ["جاوبني شو الطقس"] and [k for k, _ in sent] == ["text", "voice", "text"]
+    assert sent[2][1] == "https://x.y"  # exact items ride next to the voice as copyable text (Ali, 2:28)
     sent.clear()
     await h(m("شو الطقس"))
     assert [k for k, _ in sent] == ["text"]  # text stays the default
@@ -91,13 +92,14 @@ async def test_read_last_answer_aloud_needs_no_new_answer(tmp_path):
 async def test_always_pref_voices_answers_with_links_and_voice_input_gets_voice_unless_never(tmp_path):
     h, m, sent, _ = make(tmp_path, pref="always")
     await h(m("شو الطقس"))
-    assert [k for k, _ in sent] == ["text", "voice"]  # sources/links no longer block the voice note
+    assert [k for k, _ in sent] == ["text", "voice", "text"]  # voice + the link as a separate copyable text
+    assert sent[2][1] == "https://x.y"
 
 
 async def test_voice_only_mode_sends_short_answers_as_voice_alone_and_heavy_ones_with_text(tmp_path):
     h, m, sent, _ = make(tmp_path, pref="only")
     await h(m("شو الطقس"))
-    assert [k for k, _ in sent] == ["voice"]  # the stub answer is short and plain: voice only, no text
+    assert [k for k, _ in sent] == ["voice", "text"]  # the stub answer carries a link: exact items are never voice-only
     sent.clear()
     h2, m2, sent2, _ = make(tmp_path, pref="never")
     await h2(m2("شو الطقس"))

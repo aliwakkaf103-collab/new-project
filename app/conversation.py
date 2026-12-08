@@ -75,6 +75,14 @@ class PrefStore:
     def get(self, chat_id: int) -> dict:
         return {"length": "normal", "voice": "auto", "tts": None, "saver": False, **self._d.get(str(chat_id), {})}
 
+    def ensure_default(self, chat_id: int, **kw) -> None:
+        """Fill only keys this user never set explicitly (owner standing defaults, e.g. text-only)."""
+        row = self._d.setdefault(str(chat_id), {})
+        missing = {k: v for k, v in kw.items() if k not in row}
+        if missing:
+            row.update(missing)
+            self.set(chat_id)
+
     def set(self, chat_id: int, **kw) -> None:
         self._d.setdefault(str(chat_id), {}).update(kw)
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)

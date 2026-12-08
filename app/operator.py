@@ -183,6 +183,14 @@ PROMPT = ("You diagnose a Python bot's runtime error for its owner. The tracebac
           "(low/medium/high) and your confidence 0-1. Do not invent facts that are not in the evidence.")
 
 
+# Transient provider wobble (Ali, 2:30): a single timed-out/503/429 attempt is noise, not an alert.
+TRANSIENT_SIG = re.compile(r"timeout|timed ?out|serviceunavailable|ratelimit|apiconnection|overloaded|\b429\b|\b50[0234]\b", re.I)
+TRANSIENT_MIN = 3
+
+_ACK = re.compile(r"^(اوك|أوك|ok|okay|تمام|تم\b|ماشي|يسلمو|تسلم|تسلملي|شكرا|شكراً|يعطيك العافية|كويس|منيح|perfect|great|👍|❤️|🙏|🌹)[!.؟?\s]*$", re.I)
+_FIX_Q = re.compile(r"صلح|تصلحو|تصلحها|تصليح|شو هاد|شو هي|شو في|شو صار|ليش|المشكلة|شو يعني|وضعو|شو الحل|كيف نحل")
+
+
 class Operator:
     def __init__(self, router, store: ErrorStore, root: Path, owner_id: int, repairer=None, pr=None, health=None, clock=time.time, libadd=None):
         self.router, self.store, self.root, self.owner_id = router, store, root, owner_id
@@ -233,6 +241,8 @@ class Operator:
         for e in self.store.pending():
             if used >= MAX_DIAG_PER_DAY:
                 break
+            if e["count"] < TRANSIENT_MIN and TRANSIENT_SIG.search(e["exc_type"] + " " + e["message"]):
+                continue  # one transient attempt (timeout/503/429) never alerts; retries may already have healed it
             used += 1
             try:
                 d = await self.diagnose(e)
@@ -398,7 +408,15 @@ class Operator:
                 d = Diagnosis.model_validate_json(e["diagnosis"])
             except Exception:
                 d = None
-        wants_fix = any(k in question for k in ("صلح", "تصلحو", "تصلحها", "تصليح"))
+        q = (question or "").strip()
+        if _ACK.match(q):  # an ack is not a question: one short natural reply, then silence on repeats
+            if self.store.get_state("ack_" + e["fp"]):
+                return None
+            self.store.set_state("ack_" + e["fp"], "1")
+            return "تسلم 🌹"
+        if not _FIX_Q.search(q):
+            return None  # not an alert question: normal conversation path
+        wants_fix = any(k in q for k in ("صلح", "تصلحو", "تصلحها", "تصليح"))
         lines = [f"هاد التنبيه عن {e['exc_type']}: {e['message'][:160]}. انكرر {e['count']} مرة، رقمه {e['fp']}."]
         pr = self.store.pr_for(e["fp"])
         if pr and pr.get("state") == "open":

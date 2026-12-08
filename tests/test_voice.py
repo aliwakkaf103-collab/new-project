@@ -117,3 +117,29 @@ async def test_groq_whisper_request_shape():
     import pytest
     with pytest.raises(RuntimeError):
         await groq_whisper(b"a", "audio/ogg", "gk", transport=bad)
+
+
+def test_exact_items_links_ids_numbers():
+    from app.voice import exact_items
+    out = exact_items("هاي رابط الربط:\nhttps://accounts.google.com/o/oauth2/v2/auth?state=abc\nورقم المشكلة: e9ec846a371d والرقم 78335185")
+    assert "https://accounts.google.com/o/oauth2/v2/auth?state=abc" in out
+    assert "e9ec846a371d" in out and "78335185" in out
+
+
+def test_exact_items_ignores_conversational_text():
+    from app.voice import exact_items
+    assert exact_items("كيفك اليوم؟ عساك بخير") is None
+    assert exact_items("اليوم 8 كانون الأول 2026 الجو برد") is None  # a year is not an exact-use item
+    assert exact_items("عندك 3 مواعيد بكرا") is None
+
+
+def test_spoken_never_reads_link_aloud():
+    from app.voice import spoken_clean
+    spoken = spoken_clean("الرابط جاهز: https://example.com/secret-state-123 افتحو")
+    assert "https://" not in spoken and "example.com" not in spoken
+
+
+def test_exact_items_dedup_and_clean():
+    from app.voice import exact_items
+    out = exact_items("كرر https://x.io/a مرتين https://x.io/a،")
+    assert out == "https://x.io/a"

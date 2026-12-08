@@ -14,7 +14,7 @@ from app.brain.assistant import Assistant
 from app.conversation import Batcher
 from app.digest import FWD_PREFIX, Collector, origin_label
 from app.format import tidy
-from app.voice import VOICE_MAX_CHARS, spoken_clean, spoken_form, voice_ask
+from app.voice import VOICE_MAX_CHARS, exact_items, spoken_clean, spoken_form, voice_ask
 
 log = logging.getLogger("telegram")
 MAX_LEN = 4096
@@ -102,7 +102,8 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
         Returns True when the answer was already voiced."""
         if voice is not None and voice_pref(m.chat.id) == "only" and answer:
             plain = spoken_clean(answer)
-            heavy = len(plain) > VOICE_MAX_CHARS or "```" in answer or answer.count("\n•") + answer.count("\n1.") >= 4
+            heavy = (len(plain) > VOICE_MAX_CHARS or "```" in answer or answer.count("\n•") + answer.count("\n1.") >= 4
+                     or exact_items(answer) is not None)  # links/IDs/numbers are copyable text, never voice-only
             voiced = await speak(m, answer)
             if voiced and not heavy:
                 return True
@@ -121,6 +122,12 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
 
     def loc(m: Message, s: str) -> str:
         return profiles.localize(m.chat.id, s) if profiles is not None else s
+
+    async def send_exact_copy(m: Message, answer: str) -> None:
+        """Voice carried the conversation; the exact items (links, codes, IDs, numbers) go as copyable text."""
+        items = exact_items(answer or "")
+        if items:
+            await m.answer(items)
 
     async def maybe_sample(m: Message) -> None:
         prefs = getattr(assistant, "prefs", None)
@@ -271,7 +278,8 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
             if shot is not None:
                 await m.answer_photo(BufferedInputFile(shot[1], filename=shot[0]))
         if voice is not None and not voiced and (ask_voice or voice_pref(m.chat.id) == "always") and answer:
-            await speak(m, answer)
+            if await speak(m, answer):
+                await send_exact_copy(m, answer)
         await maybe_sample(m)
 
     @r.message(F.voice)
@@ -301,7 +309,8 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
             await task
         voiced = await deliver_text(m, answer)
         if voice_pref(m.chat.id) != "never" and answer and not voiced:
-            await speak(m, answer)
+            if await speak(m, answer):
+                await send_exact_copy(m, answer)
         await maybe_sample(m)
 
     @r.message(F.document | F.photo)
