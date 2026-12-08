@@ -146,7 +146,13 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
         await send_chunks(m, fill_deleted(kr.text, deleted))
         return True
 
+    from app.snapshot import SnapStore, snap_answer
+    snap = SnapStore()
+
     async def reply_to(m: Message, text: str) -> str:
+        shot = await snap_answer(docs, snap, m.chat.id, text)
+        if shot is not None:
+            return shot
         q = quoted_of(m)
         return await (assistant.reply(m.chat.id, text, quoted=q) if q else assistant.reply(m.chat.id, text))
 
@@ -303,6 +309,8 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
                 answer = "الملف أكبر من 19 ميغا، ما قدرت أحمّله. ابعته مضغوط أكتر وبقرأه."
             else:
                 buf = await m.bot.download(f)
+                if (mime or "").startswith("image/"):
+                    snap.set(m.chat.id, buf.getvalue())
                 if lab is not None and (mime or "").startswith("image/") and lab.wants(m.caption):
                     files, note = await lab.run(buf.read(), m.caption)
                     for i, (blob, fname) in enumerate(files):
@@ -322,7 +330,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
                 else:
                     on = ledger is not None and ledger.active(m.chat.id)
                     from app.ledger import EXTRACT_NOTE
-                    answer = await docs.read(buf.read(), name, mime, (m.caption or "") + (EXTRACT_NOTE if on else ""))
+                    from app.snapshot import DEFAULT_SNAP_PROMPT
+                    base = m.caption or (DEFAULT_SNAP_PROMPT if (mime or "").startswith("image/") else "")
+                    answer = await docs.read(buf.read(), name, mime, base + (EXTRACT_NOTE if on else ""))
                     if on:
                         answer += await ledger.offer(m.chat.id, answer)
                     if actionable is not None:

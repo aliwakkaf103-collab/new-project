@@ -114,7 +114,7 @@ async def test_bot_file_flow():
                 document=SimpleNamespace(file_name="a.pdf", mime_type="application/pdf", file_size=10), photo=None))
     await h(Msg(bot=Bot(), chat=SimpleNamespace(id=1), caption=None, document=None,
                 photo=[SimpleNamespace(file_size=5), SimpleNamespace(file_size=9)]))
-    assert sent == ["a.pdf|application/pdf|لخص|4", "photo.jpg|image/jpeg||4"]
+    assert sent[0] == "a.pdf|application/pdf|لخص|4" and sent[1].startswith("photo.jpg|image/jpeg|اوصف هالصورة") and sent[1].endswith("|4")
 
 
 @pytest.mark.live

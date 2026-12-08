@@ -125,3 +125,32 @@ def test_source_excerpt_reads_app_files():
     tb = 'File "/x/app/projectbot.py", line 10, in f\n'
     assert "projectbot.py" in source_excerpts(tb, root)
     assert fingerprint("E", tb, "m 1") == fingerprint("E", tb, "m 2")
+
+
+def test_missing_module_goes_to_libadd_and_records_merged_pr():
+    s = ErrorStore()
+
+    def rl(_):
+        raise ModuleNotFoundError("No module named 'qrcode'")
+    raise_logged(s, 1, rl)
+    r = R(Diagnosis(kind="code", cause="مكتبة ناقصة", files=["app/x.py"], fix="أضف المكتبة", risk="low"))
+
+    class FakeLA:
+        def __init__(self):
+            self.calls = []
+
+        async def propose(self, fp, mod):
+            self.calls.append((fp, mod))
+            return "أضفتها بنفسي", {"url": "https://github.com/x/y/pull/3", "number": 3, "merged": True, "merge_sha": "sha9"}
+
+    la = FakeLA()
+    op = Operator(r, s, Path("."), 7, libadd=la)
+    sent = []
+
+    async def send(cid, text):
+        sent.append(text)
+    assert asyncio.run(op.tick(send)) == 2  # diagnosis note + libadd note
+    assert la.calls and la.calls[0][1] == "qrcode"
+    assert any("أضفتها بنفسي" in x for x in sent)
+    row = s.pr(la.calls[0][0])
+    assert row["state"] == "merged" and row["merge_sha"] == "sha9" and row["merged_at"]

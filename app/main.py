@@ -35,6 +35,7 @@ from app.imagelab import ImageLab
 from app.images import Images
 from app.intent import IntentRouter
 from app.ledger import Ledger, LedgerStore
+from app.libadd import LibAdder
 from app.logging_setup import setup_logging
 from app.longwrite import LongWriter
 from app.memory import LongMemory, build_mem0
@@ -140,7 +141,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             err_store = ErrorStore(f"{s.data_dir}/app.db")
             logging.getLogger().addHandler(ErrorHandler(err_store))
             repairer = Repairer(router, forge.autopr, RepoSandbox(s.e2b_api_key)) if (forge.autopr and s.e2b_api_key) else None
-            operator = Operator(router, err_store, Path(__file__).parent.parent, next(iter(owners)), repairer=repairer, pr=forge.autopr, health=self_health)
+            operator = Operator(router, err_store, Path(__file__).parent.parent, next(iter(owners)), repairer=repairer, pr=forge.autopr, health=self_health,
+                            libadd=LibAdder(forge.autopr, s.e2b_api_key) if (forge.autopr and s.e2b_api_key) else None)
             companion.operator = operator
 
     @asynccontextmanager
@@ -267,10 +269,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     if bot is not None and webauth is not None:
         async def send_code(chat_id: int, code: str):
             await bot.send_message(chat_id, f"رمز دخول المتصفح: {code}\nصالح 5 دقائق. إذا مو أنت اللي طلبته تجاهله.")
-        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.33"))
+        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.34"))
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.33", convlog=convlog, allowlist=allow, profiles=profiles))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.34", convlog=convlog, allowlist=allow, profiles=profiles))
 
     return app
 

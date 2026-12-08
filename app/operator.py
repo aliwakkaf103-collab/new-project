@@ -180,11 +180,12 @@ PROMPT = ("You diagnose a Python bot's runtime error for its owner. The tracebac
 
 
 class Operator:
-    def __init__(self, router, store: ErrorStore, root: Path, owner_id: int, repairer=None, pr=None, health=None, clock=time.time):
+    def __init__(self, router, store: ErrorStore, root: Path, owner_id: int, repairer=None, pr=None, health=None, clock=time.time, libadd=None):
         self.router, self.store, self.root, self.owner_id = router, store, root, owner_id
         self.pr, self.health, self.clock = pr, health, clock  # pr: AutoPR (merge/close/revert); health: async () -> bool
         self.boot_ts = clock()
         self.repairer = repairer  # stages 3-4: sandbox-tested fix PR; None = diagnosis only
+        self.libadd = libadd  # missing-module errors: library PR, auto-merged when every sanity check is green (Ali, 11:49)
 
     @property
     def paused(self) -> bool:
@@ -253,7 +254,25 @@ class Operator:
 
     async def try_repair(self, e: dict, d: Diagnosis, send) -> int:
         """Stages 3-4 for a code problem of low or medium risk: at most 2 attempts per problem per day, 5 PRs per day."""
-        if self.repairer is None or d.kind != "code" or d.risk == "high" or not d.fix:
+        if d.kind != "code" or d.risk == "high":
+            return 0
+        if self.libadd is not None:
+            from app.libadd import missing_module
+            mod = missing_module(e["trace"])
+            if mod:
+                try:
+                    note, row = await self.libadd.propose(e["fp"], mod)
+                except Exception as ex:
+                    log.warning("libadd crashed: %s", type(ex).__name__)
+                    await send(self.owner_id, f"المشكلة {e['fp']} سببها مكتبة ناقصة ({mod})، بس مسار إضافة المكتبات تعطل ({type(ex).__name__}). ما غيّرت شي.")
+                    return 1
+                if row:
+                    self.store.add_pr(e["fp"], row["url"])
+                    if row.get("merged"):
+                        self.store.set_pr(e["fp"], state="merged", merge_sha=row.get("merge_sha", ""), merged_at=self.clock())
+                await send(self.owner_id, note)
+                return 1
+        if self.repairer is None or not d.fix:
             return 0
         day = time.strftime("%Y-%m-%d")
         tries, prs = int(self.store.get_state(f"rep_{e['fp']}_{day}", "0")), int(self.store.get_state("prs_" + day, "0"))
@@ -291,7 +310,7 @@ class Operator:
         if self.pr is None or row is None or row["state"] != "open":
             return "ما لقيت إصلاح مفتوح بهالرقم عندي."
         info = await self.pr.get_pr(row["number"])
-        if not info or not info["head_ref"].startswith("fix/"):
+        if not info or not info["head_ref"].startswith(("fix/", "lib/")):
             return "ما قدرت أتحقق من الـ PR على GitHub، فما رح ألمسه."
         if info["state"] != "open":
             self.store.set_pr(fp, state="merged" if info["merged"] else "closed")

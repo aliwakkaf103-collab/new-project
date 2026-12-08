@@ -20,6 +20,7 @@ NAME_OK = re.compile(r"^[a-z0-9_]{3,30}$")
 class PRResult:
     url: str = ""
     error: str = ""
+    number: int = 0
 
 
 def sha256(code: str) -> str:
@@ -60,7 +61,7 @@ class AutoPR:
                     f"Tests passed in the E2B sandbox ({len(tests)}). Opened automatically after the owner typed the approval in Telegram. "
                     "Review the code, then merge; the bot loads it on the next deploy and re-checks the sha256. Close the PR to reject.")
             pr = (await r.pulls.async_create(self.owner, self.name, data={"title": f"Forge: {name}", "head": branch, "base": base, "body": body})).parsed_data
-            return PRResult(url=pr.html_url)
+            return PRResult(url=pr.html_url, number=int(getattr(pr, "number", 0) or 0))
         except Exception as e:
             log.warning("autopr failed: %s", type(e).__name__)
             return PRResult(error=type(e).__name__)
@@ -76,15 +77,15 @@ class AutoPR:
         except Exception:
             return None
 
-    async def propose_change(self, slug: str, title: str, body: str, files: dict[str, str]) -> PRResult:
-        """Open a PR with the given full-file contents on a new branch fix/<slug>. Never pushes to the base branch."""
+    async def propose_change(self, slug: str, title: str, body: str, files: dict[str, str], prefix: str = "fix") -> PRResult:
+        """Open a PR with the given full-file contents on a new branch <prefix>/<slug>. Never pushes to the base branch."""
         if not re.match(r"^[a-z0-9_\-]{3,50}$", slug) or not files:
             return PRResult(error="bad slug or no files")
         try:
             r = self.gh.rest
             base = self.base or (await r.repos.async_get(self.owner, self.name)).parsed_data.default_branch
             sha = (await r.git.async_get_ref(self.owner, self.name, f"heads/{base}")).parsed_data.object_.sha
-            branch = f"fix/{slug}"
+            branch = f"{prefix}/{slug}"
             try:
                 await r.git.async_create_ref(self.owner, self.name, data={"ref": f"refs/heads/{branch}", "sha": sha})
             except Exception as e:
@@ -102,7 +103,7 @@ class AutoPR:
                     data["sha"] = cur
                 await r.repos.async_create_or_update_file_contents(self.owner, self.name, path, data=data)
             pr = (await r.pulls.async_create(self.owner, self.name, data={"title": title[:200], "head": branch, "base": base, "body": body})).parsed_data
-            return PRResult(url=pr.html_url)
+            return PRResult(url=pr.html_url, number=int(getattr(pr, "number", 0) or 0))
         except Exception as e:
             log.warning("autopr change failed: %s", type(e).__name__)
             return PRResult(error=type(e).__name__)
