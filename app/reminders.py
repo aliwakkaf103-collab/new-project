@@ -144,6 +144,35 @@ def fmt_local(ts: float) -> str:
     return f"{AR_DAYS[d.weekday()]} {d:%Y-%m-%d %H:%M}"
 
 
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+_EVERY_RE = re.compile(
+    r"كل\s+(?:(نص|نصف)\s*ساعة|(ربع)\s*ساعة|(ساعتين)|(ساعة)|([0-9٠-٩]+)\s*(?:دقيقة|دقايق|دقيقه)|([0-9٠-٩]+)\s*(?:ساعات|ساعة))")
+
+
+def every_phrase(text: str) -> tuple[int | None, tuple[int, int] | None]:
+    """Deterministic interval parse («كل ساعتين» -> 120 minutes + the matched span), BEFORE any model call.
+    Live 5:55: the model sometimes picked a PAST even hour as the first occurrence and the one-shot
+    guard answered «هالوقت فات» - an interval phrase must never touch the one-shot parser."""
+    m = _EVERY_RE.search(text)
+    if not m:
+        return None, None
+    if m.group(1):
+        mins = 30
+    elif m.group(2):
+        mins = 15
+    elif m.group(3):
+        mins = 120
+    elif m.group(4):
+        mins = 60
+    elif m.group(5):
+        mins = int(m.group(5).translate(_AR_DIGITS))
+    else:
+        mins = int(m.group(6).translate(_AR_DIGITS)) * 60
+    if not 5 <= mins <= 1440:
+        return None, None  # out of range: fall through to the model path (one-shot, honest)
+    return mins, m.span()
+
+
 def every_minutes(repeat: str) -> int | None:
     """«كل ساعتين» is stored as every:120 (minutes). Valid range 5..1440; anything else is dropped."""
     m = re.fullmatch(r"every:(\d+)", repeat or "")
@@ -181,11 +210,25 @@ class Reminders:
             rows = self.store.recurring(chat_id)
             if not rows:
                 return "ما في تذكيرات متكررة شغالة."
-            return "تذكيراتك المتكررة:\n" + "\n".join(f"- {t} ({'كل أسبوع' if rp == 'weekly' else 'كل يوم'}، الجاي {fmt_local(d)})" for _, t, d, rp in rows)
+            return "تذكيراتك المتكررة:\n" + "\n".join(
+                f"- {t} ({every_ar(m) if (m := every_minutes(rp)) else ('كل أسبوع' if rp == 'weekly' else 'كل يوم')}، الجاي {fmt_local(d)})"
+                for _, t, d, rp in rows)
         if not self.looks_like_reminder(text):
             return None
         if bare_reminder(text):  # no model call, no invented task: ask what to remind
             return CLARIFY_TASK
+        mins, span = every_phrase(text)  # deterministic: intervals never touch the model or the one-shot parser
+        if mins is not None:
+            rest = (text[:span[0]] + " " + text[span[1]:]) if span else text
+            task = re.sub(r"\s+", " ", re.sub(r"[^\w\s]+", " ", TRIGGER.sub(" ", rest))).strip()
+            if len(task) < 3:
+                return CLARIFY_TASK
+            due = datetime.fromtimestamp(self.clock(), TZ) + timedelta(minutes=mins)
+            ask = bool(re.search(r"اسألني|إسألني", text))
+            self.store.add(chat_id, task, due.timestamp(), f"every:{mins}", ask)
+            what = f"بسألك: {task}" if ask else f"رح ذكّرك: {task}"
+            return (f"تمام يا علي، {what} {every_ar(mins)}، أول مرة {fmt_local(due.timestamp())} بتوقيت دمشق. "
+                    "لإلغائها قلي «الغي التذكيرات المتكررة».")
         now = datetime.fromtimestamp(self.clock(), TZ)
         try:
             p = await self.router.complete_structured(

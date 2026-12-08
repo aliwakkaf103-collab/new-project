@@ -80,7 +80,7 @@ from bots.telegram_bot import build_dispatcher, build_project_dispatcher, make_b
 
 log = logging.getLogger("app")
 
-APP_VERSION = "3.71"  # single source of truth: web router, admin router, and the architecture diagram
+APP_VERSION = "3.72"  # single source of truth: web router, admin router, and the architecture diagram
 
 
 def create_app(settings: Settings | None = None, router: ModelRouter | None = None, bot=None,
@@ -185,6 +185,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     voice_engine = Voice(s.data_dir, s.gemini_api_key, s.stt_model, groq_api_key=s.groq_api_key)
     web_store = WebStore(f"{s.data_dir}/app.db")
     webauth = WebAuth(web_store, s.public_base_url)
+    from app.updateguard import UpdateGuard
+    update_guard = UpdateGuard(f"{s.data_dir}/app.db")
     from app.reactions import ReactionStore
     reaction_store = ReactionStore(f"{s.data_dir}/app.db")
     dp = build_dispatcher(assistant, allow, router.stats,
@@ -263,12 +265,12 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         if bot is not None and s.public_base_url:
             await bot.set_webhook(f"{s.public_base_url.rstrip('/')}/telegram/webhook",
                                   secret_token=s.telegram_webhook_secret or None,
-                                  drop_pending_updates=False, allowed_updates=["message"])
+                                  drop_pending_updates=False, allowed_updates=["message", "message_reaction"])
             log.info("webhook set")
         if pbot is not None and s.public_base_url:
             await pbot.set_webhook(f"{s.public_base_url.rstrip('/')}/telegram/project-webhook",
                                    secret_token=s.project_webhook_secret or None,
-                                   drop_pending_updates=False, allowed_updates=["message"])
+                                   drop_pending_updates=False, allowed_updates=["message", "message_reaction"])
             log.info("project webhook set")
         if pbot is not None and operator is not None:
             async def psend(chat_id: int, text: str):
@@ -321,10 +323,15 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     async def webhook(request: Request, x_telegram_bot_api_secret_token: str | None = Header(default=None)):
         if bot is None:
             raise HTTPException(503, "bot not configured")
-        if s.telegram_webhook_secret and not secrets.compare_digest(
-                x_telegram_bot_api_secret_token or "", s.telegram_webhook_secret):
+        # Fail closed in production: no secret configured means the endpoint stays dark rather than open.
+        if not s.telegram_webhook_secret:
+            if s.app_env == "production":
+                raise HTTPException(503, "webhook secret not configured")
+        elif not secrets.compare_digest(x_telegram_bot_api_secret_token or "", s.telegram_webhook_secret):
             raise HTTPException(403, "bad secret")
         update = Update.model_validate(await request.json(), context={"bot": bot})
+        if update_guard.is_dup("main", update.update_id):
+            return {"ok": True}  # Telegram retry: processed already, ack without re-running
         await dp.feed_update(bot, update)
         return {"ok": True}
 
@@ -332,10 +339,14 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     async def project_webhook(request: Request, x_telegram_bot_api_secret_token: str | None = Header(default=None)):
         if pbot is None:
             raise HTTPException(503, "project bot not configured")
-        if s.project_webhook_secret and not secrets.compare_digest(
-                x_telegram_bot_api_secret_token or "", s.project_webhook_secret):
+        if not s.project_webhook_secret:
+            if s.app_env == "production":
+                raise HTTPException(503, "webhook secret not configured")
+        elif not secrets.compare_digest(x_telegram_bot_api_secret_token or "", s.project_webhook_secret):
             raise HTTPException(403, "bad secret")
         update = Update.model_validate(await request.json(), context={"bot": pbot})
+        if update_guard.is_dup("project", update.update_id):
+            return {"ok": True}
         await pdp.feed_update(pbot, update)
         return {"ok": True}
 
