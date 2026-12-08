@@ -27,3 +27,4 @@ arabic-reshaper>=3
 python-bidi>=0.6
 githubkit>=0.17
 opencv-python-headless>=4.10
+smolagents>=1.26
