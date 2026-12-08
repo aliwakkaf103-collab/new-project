@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     admin_api_token: str = ""  # enables /admin/status and /admin/ask; 64 random chars, never in code
     resend_api_key: str = ""
     e2b_api_key: str = ""
+    github_token: str = ""  # fine-grained, ONE repo, Contents+Pull requests write: enables Auto-PR for approved forged skills
+    github_repo: str = ""  # owner/name, e.g. aliwakkaf103-collab/new-project
     escalation_email: str = "aliwakkaf103@gmail.com"
     email_from: str = "onboarding@resend.dev"
     data_dir: str = "data"

@@ -197,6 +197,10 @@ class ForgeStore:
         r = self.db.execute("SELECT id FROM forge_skills WHERE name=? AND status='approved'", (name,)).fetchone()
         return self.get(r[0]) if r else None
 
+    def any_name(self, name: str):
+        r = self.db.execute("SELECT id FROM forge_skills WHERE name=? ORDER BY id DESC", (name,)).fetchone()
+        return self.get(r[0]) if r else None
+
     def listing(self):
         return self.db.execute("SELECT id,name,status,scope FROM forge_skills WHERE status IN ('approved','tested','drafted') ORDER BY id DESC LIMIT 15").fetchall()
 
@@ -222,6 +226,7 @@ class Forge:
         self.store, self.router, self.registry, self.sandbox = store, router, registry, sandbox
         self.is_owner, self.clock = is_owner, clock
         self._calls: dict[int, deque] = defaultdict(deque)
+        self.autopr = None  # AutoPR when GITHUB_TOKEN + GITHUB_REPO are set
 
     def killed(self) -> bool:
         return self.store.meta("killed") == "1"
@@ -240,6 +245,32 @@ class Forge:
                 continue
             self._register(s)
             n += 1
+        return n
+
+    def load_repo(self, directory: str | Path) -> int:
+        """Skills merged through an Auto-PR live in app/forged/*.py + *.json. Merging the PR is the owner's review; each file's sha256 must match
+        its manifest or it is ignored. A skill the owner deleted stays deleted (any status counts as already known)."""
+        n = 0
+        for mf in sorted(Path(directory).glob("*.json")):
+            try:
+                m = json.loads(mf.read_text(encoding="utf-8"))
+                code = mf.with_suffix(".py").read_text(encoding="utf-8")
+                name = str(m["name"])
+                if hashlib.sha256(code.encode()).hexdigest() != m["sha256"] or not re.fullmatch(r"[a-z0-9_]{3,30}", name):
+                    log.error("forged/%s failed sha check, ignored", mf.name)
+                    continue
+                if self.store.any_name(name) is not None:
+                    continue
+                ok, _why, _imp = static_check(code)
+                if not ok:
+                    log.error("forged/%s failed static check, ignored", mf.name)
+                    continue
+                sid = self.store.add(name, str(m.get("description", ""))[:300], code, m.get("tests", []), {"source": "repo"}, "tested", self.clock())
+                self.store.set_status(sid, "approved", "shared" if m.get("scope") == "shared" else "private", self.clock())
+                self._register(self.store.get(sid))
+                n += 1
+            except Exception as e:
+                log.error("forged/%s unreadable: %s", mf.name, type(e).__name__)
         return n
 
     def _register(self, s: dict) -> None:
@@ -272,7 +303,17 @@ class Forge:
             return "رجّعت المهارات البرمجية."
         m = APPROVE.match(text)
         if m:
-            return self.approve(int(m.group(1)), m.group(2))
+            out = self.approve(int(m.group(1)), m.group(2))
+            s = self.store.get(int(m.group(1)))
+            if self.autopr is not None and s and s["status"] == "approved":
+                res = await self.autopr.propose(s["name"], s["description"], s["code"], s["scope"], json.loads(s["tests"]) if isinstance(s["tests"], str) else s["tests"])
+                if res.url:
+                    out += f"\nوفتحت طلب مراجعة (PR) على GitHub لتثبيتها بالمستودع: {res.url}\nما بتنثبّت دائما إلا لما تدمجه أنت."
+                elif res.error == "already proposed":
+                    out += "\n(طلب المراجعة لهالأداة مفتوح من قبل على GitHub.)"
+                else:
+                    out += "\n(الأداة شغالة عندك هلق، بس ما قدرت أفتح طلب المراجعة على GitHub؛ ما بتنحفظ بالمستودع قبل ما ينفتح.)"
+            return out
         fz = self.fuzzy_approve(text)
         if fz:
             return fz

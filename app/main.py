@@ -4,6 +4,7 @@ import asyncio
 import logging
 import secrets
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from aiogram.types import BufferedInputFile, Update
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -11,6 +12,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from app.access import AllowList, ConversationLog, WhitelistSkill
 from app.alerts import Alerts, AlertStore
 from app.analyst import DataAnalyst, E2BRunner
+from app.autopr import AutoPR
 from app.botname import BotNameSkill
 from app.brain.assistant import Assistant
 from app.brain.research import Researcher
@@ -95,6 +97,9 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     sandbox = E2BSandbox(s.e2b_api_key) if s.e2b_api_key else None
     forge = Forge(ForgeStore(f"{s.data_dir}/app.db"), router, tools, sandbox, profiles.is_owner)
     forge.load()
+    forge.load_repo(Path(__file__).parent / "forged")  # skills merged through Auto-PR (sha256-checked)
+    if s.github_token and s.github_repo:
+        forge.autopr = AutoPR(s.github_token, s.github_repo)
     team = Team(router, searcher)
     teamnote = TeamNote(escalator)
     assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, forge, teamnote, team, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
@@ -211,10 +216,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     if bot is not None and webauth is not None:
         async def send_code(chat_id: int, code: str):
             await bot.send_message(chat_id, f"رمز دخول المتصفح: {code}\nصالح 5 دقائق. إذا مو أنت اللي طلبته تجاهله.")
-        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.24"))
+        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.25"))
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.24", convlog=convlog, allowlist=allow, profiles=profiles))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.25", convlog=convlog, allowlist=allow, profiles=profiles))
 
     return app
 
