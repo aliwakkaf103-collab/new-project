@@ -42,6 +42,7 @@ from app.ops import Health
 from app.profiles import Profiles
 from app.projectbot import ProjectCompanion, ProjectStore
 from app.reminders import Reminders, ReminderStore
+from app.repair import Repairer, RepoSandbox
 from app.team import Team
 from app.teamnote import TeamNote
 from app.toolreg import build_tools
@@ -127,7 +128,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         if owners:
             err_store = ErrorStore(f"{s.data_dir}/app.db")
             logging.getLogger().addHandler(ErrorHandler(err_store))
-            operator = Operator(router, err_store, Path(__file__).parent.parent, next(iter(owners)))
+            repairer = Repairer(router, forge.autopr, RepoSandbox(s.e2b_api_key)) if (forge.autopr and s.e2b_api_key) else None
+            operator = Operator(router, err_store, Path(__file__).parent.parent, next(iter(owners)), repairer=repairer)
             companion.operator = operator
 
     @asynccontextmanager
@@ -254,10 +256,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     if bot is not None and webauth is not None:
         async def send_code(chat_id: int, code: str):
             await bot.send_message(chat_id, f"رمز دخول المتصفح: {code}\nصالح 5 دقائق. إذا مو أنت اللي طلبته تجاهله.")
-        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.27"))
+        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.28"))
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.27", convlog=convlog, allowlist=allow, profiles=profiles))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.28", convlog=convlog, allowlist=allow, profiles=profiles))
 
     return app
 

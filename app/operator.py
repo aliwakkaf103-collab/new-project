@@ -154,8 +154,9 @@ PROMPT = ("You diagnose a Python bot's runtime error for its owner. The tracebac
 
 
 class Operator:
-    def __init__(self, router, store: ErrorStore, root: Path, owner_id: int):
+    def __init__(self, router, store: ErrorStore, root: Path, owner_id: int, repairer=None):
         self.router, self.store, self.root, self.owner_id = router, store, root, owner_id
+        self.repairer = repairer  # stages 3-4: sandbox-tested fix PR; None = diagnosis only
 
     @property
     def paused(self) -> bool:
@@ -213,6 +214,7 @@ class Operator:
             await send(self.owner_id, self.summary(e, d))
             self.store.bump_notified(e["fp"])
             sent += 1
+            sent += await self.try_repair(e, d, send)
         self.store.set_state("diag_" + day, str(used))
         for e in self.store.recurring():
             d = Diagnosis(**json.loads(e["diagnosis"])) if e["diagnosis"] else None
@@ -220,6 +222,30 @@ class Operator:
             self.store.bump_notified(e["fp"])
             sent += 1
         return sent
+
+    async def try_repair(self, e: dict, d: Diagnosis, send) -> int:
+        """Stages 3-4 for a code problem of low or medium risk: at most 2 attempts per problem per day, 5 PRs per day."""
+        if self.repairer is None or d.kind != "code" or d.risk == "high" or not d.fix:
+            return 0
+        day = time.strftime("%Y-%m-%d")
+        tries, prs = int(self.store.get_state(f"rep_{e['fp']}_{day}", "0")), int(self.store.get_state("prs_" + day, "0"))
+        if tries >= 2 or prs >= 5:
+            return 0
+        self.store.set_state(f"rep_{e['fp']}_{day}", str(tries + 1))
+        line = f"{e['exc_type']}: {e['message']}"[:200]
+        try:
+            r = await self.repairer.repair(e["fp"], line, e["trace"], d)
+        except Exception as ex:
+            log.warning("repair crashed: %s", type(ex).__name__)
+            await send(self.owner_id, f"حاولت جهّز إصلاح للمشكلة {e['fp']} وتعطل المصلح نفسه ({type(ex).__name__}). ما غيّرت شي، بحاجة قرارك.")
+            return 1
+        if r.pr_url:
+            self.store.set_state("prs_" + day, str(prs + 1))
+            self.store.set_diag(e["fp"], d, "pr_open")
+            await send(self.owner_id, f"جهّزت إصلاح للمشكلة {e['fp']} واختبرته بصندوق معزول (محاولة {r.attempts}). الرابط: {r.pr_url}\nما انتشر شي. إذا اعتمدته ادمجه وبينزل لحاله بعد دقيقة تقريبا، وبراقب الصحة بعدها.")
+        else:
+            await send(self.owner_id, f"ما قدرت أنهي إصلاح آمن للمشكلة {e['fp']} بعد {r.attempts} محاولات: {r.error}\nما غيّرت شي. بحاجة قرارك: تركها أو أن نشوفها سوا.")
+        return 1
 
     async def run_forever(self, send, interval: float = 300.0) -> None:
         while True:

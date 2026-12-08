@@ -64,3 +64,45 @@ class AutoPR:
         except Exception as e:
             log.warning("autopr failed: %s", type(e).__name__)
             return PRResult(error=type(e).__name__)
+
+
+    async def read_file(self, path: str, ref: str = "") -> str | None:
+        """Text of a file at the base branch (or ref), None when missing. Used by the Operator to patch the deployed code."""
+        try:
+            r = self.gh.rest
+            ref = ref or self.base or (await r.repos.async_get(self.owner, self.name)).parsed_data.default_branch
+            data = (await r.repos.async_get_content(self.owner, self.name, path, params={"ref": ref})).parsed_data
+            return base64.b64decode(data.content).decode("utf-8")
+        except Exception:
+            return None
+
+    async def propose_change(self, slug: str, title: str, body: str, files: dict[str, str]) -> PRResult:
+        """Open a PR with the given full-file contents on a new branch fix/<slug>. Never pushes to the base branch."""
+        if not re.match(r"^[a-z0-9_\-]{3,50}$", slug) or not files:
+            return PRResult(error="bad slug or no files")
+        try:
+            r = self.gh.rest
+            base = self.base or (await r.repos.async_get(self.owner, self.name)).parsed_data.default_branch
+            sha = (await r.git.async_get_ref(self.owner, self.name, f"heads/{base}")).parsed_data.object_.sha
+            branch = f"fix/{slug}"
+            try:
+                await r.git.async_create_ref(self.owner, self.name, data={"ref": f"refs/heads/{branch}", "sha": sha})
+            except Exception as e:
+                if "422" in str(e) or "already exists" in str(e).lower() or "Reference" in str(e):
+                    return PRResult(error="already proposed")
+                raise
+            for path, content in files.items():
+                cur = None
+                try:
+                    cur = (await r.repos.async_get_content(self.owner, self.name, path, params={"ref": branch})).parsed_data.sha
+                except Exception:
+                    pass
+                data = {"message": f"fix: {title}"[:200], "content": base64.b64encode(content.encode()).decode(), "branch": branch}
+                if cur:
+                    data["sha"] = cur
+                await r.repos.async_create_or_update_file_contents(self.owner, self.name, path, data=data)
+            pr = (await r.pulls.async_create(self.owner, self.name, data={"title": title[:200], "head": branch, "base": base, "body": body})).parsed_data
+            return PRResult(url=pr.html_url)
+        except Exception as e:
+            log.warning("autopr change failed: %s", type(e).__name__)
+            return PRResult(error=type(e).__name__)
