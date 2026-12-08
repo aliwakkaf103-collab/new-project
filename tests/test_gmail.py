@@ -70,6 +70,8 @@ async def test_not_linked_and_skill_flow():
     s2 = GmailSkill(m)
     assert "للقراءة بس" in await s2.try_handle(7, "اربط الإيميل")
     assert "غير مُتحقق" in await s2.try_handle(7, "اربط الإيميل")
+    link = await s2.try_handle(7, "اربط الإيميل")
+    assert "للقراءة بس" in link and "المرسل والعنوان والتاريخ" in link and "ما بفتح نص الرسالة" in link and "غير مُتحقق" in link
     assert "أصلا مو مربوط" in await s2.try_handle(7, "افصل الإيميل")
     # query capture
     captured = {}
