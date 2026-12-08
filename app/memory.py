@@ -22,6 +22,10 @@ INSTRUCTIONS = (
 )
 HEDGE = re.compile(r"(?:^|\s)(?:ممكن|يمكن|ربما|مو\s+متأكد|مش\s+متأكد|ما\s+بعرف|لو\s|مثلا|افترض|تخيل|يعني\s+مثلا|حسب\s+ما\s+بتذكر)")
 FIRST_PERSON = re.compile(r"(?:^|\s)(?:انا|أنا|اسمي|عندي|بحب|بكره|ساكن|عمري|شغلي|بشتغل|مشروعي|بدي|صديقي|اخي|أخي|اختي|أختي|بيتي|سيارتي)")
+# An explicit preference stated in the user's own words ("بحب أهوتي سادة"). These must store verbatim
+# (mem0 infer=False): the LLM fact-extraction path is a nondeterministic filter that can silently drop
+# a statement the user expects us to keep (live selftest miss, 3:56).
+EXPLICIT_PREF = re.compile(r"(?:^|\s)(?:بحب|بكره|ما\s+بحب|ما\s+بكره|بفضّ?ل|بعشق|بكرّه)")
 
 
 def worth_saving(user_text: str) -> bool:
@@ -151,9 +155,14 @@ class LongMemory:
         if not worth_saving(user_text):
             return
         msgs = [{"role": "user", "content": user_text}]  # only the user's own words: the assistant's text is never a source of facts
+        uid = self.uid(chat_id)
+        verbatim = bool(EXPLICIT_PREF.search(user_text))
+        extra = {"infer": False} if verbatim else {}  # explicit prefs skip LLM extraction: verbatim, deterministic
         for attempt in range(len(self.retry_delays) + 1):
             try:
-                await asyncio.to_thread(self.backend.add, msgs, user_id=self.uid(chat_id))
+                await asyncio.to_thread(self.backend.add, msgs, user_id=uid, **extra)
+                if verbatim:
+                    await self._verify_stored(uid, user_text)  # a pref the user stated must be retrievable
                 try:
                     await self.dedupe_exact(chat_id)  # nothing is dropped except exact repeats
                 except Exception as e:
@@ -166,18 +175,38 @@ class LongMemory:
                 if attempt < len(self.retry_delays):
                     await asyncio.sleep(self.retry_delays[attempt])
 
-    async def list_all(self, chat_id: int | None = None) -> list[dict]:
-        """Every stored memory: [{id, memory, created_at}]. Empty on failure."""
+    async def _verify_stored(self, uid: str, user_text: str, tries: int = 4, gap: float = 1.5) -> bool:
+        """Confirm an explicit preference is retrievable after the write; vector upserts can lag, so poll
+        briefly. A write still missing after the window is logged loudly, never retried forever."""
+        from app.memory_quality import norm
+        want = norm(user_text)
+        for _ in range(tries):
+            try:
+                items = await self._list_uid(uid)
+            except Exception:
+                items = []
+            if any(want and (want in norm(x["memory"]) or norm(x["memory"]) in want) for x in items):
+                return True
+            await asyncio.sleep(gap)
+        log.error("preference write not retrievable after verify window: uid=%s", uid)
+        return False
+
+    async def _list_uid(self, uid: str) -> list[dict]:
+        """Every stored memory for a raw mem0 user_id: [{id, memory, created_at}]. Empty on failure."""
         if not self.backend:
             return []
         try:
-            res = await asyncio.to_thread(self.backend.get_all, filters={"user_id": self.uid(chat_id)}, top_k=1000)
+            res = await asyncio.to_thread(self.backend.get_all, filters={"user_id": uid}, top_k=1000)
             items = res["results"] if isinstance(res, dict) else res
             return [{"id": x.get("id"), "memory": x.get("memory", ""), "created_at": (x.get("created_at") or "")[:10]}
                     for x in items if x.get("memory")]
         except Exception as e:
             log.error("list failed: %s", type(e).__name__)
             return []
+
+    async def list_all(self, chat_id: int | None = None) -> list[dict]:
+        """Every stored memory for a chat. Empty on failure."""
+        return await self._list_uid(self.uid(chat_id))
 
     async def forget(self, query: str, limit: int = 3, chat_id: int | None = None) -> list[str]:
         """Really delete the memories that best match the query. Returns the deleted texts."""

@@ -149,6 +149,11 @@ class Reminders:
             return None
         if due.timestamp() <= self.clock():
             return "هالوقت فات يا علي، قلي وقت جديد وبحطه فورا."
+        task = (p.task or "").strip()
+        # Empty task ("ذكّرني بكرا" and nothing else): ask what to remind, never save an empty row (live bug, 3:56).
+        # A short task that still carries the trigger words is the model echoing the request, not a task.
+        if not task or (len(task) <= 25 and TRIGGER.search(task)):
+            return "ذكّرك بشو يا علي؟ احكيلي شو بدك ياني فكّرك فيه وبحطه فورا."
         named = mentioned_weekday(text)  # 9.1.4: if علي named a weekday, the parsed date must land on it
         if named is not None and due.weekday() != named:
             delta = (named - due.weekday()) % 7 or 7
@@ -156,14 +161,14 @@ class Reminders:
             return (f"انت قلت «{AR_DAYS[named]}» بس التاريخ اللي فهمته ({fmt_local(due.timestamp())}) مو {AR_DAYS[named]}. "
                     f"تقصد {fmt_local(right.timestamp())}؟ إذا اي كرر الطلب بـ«{AR_DAYS[named]} الجاي» وبحطه.")
         rep = p.repeat if p.repeat in ("daily", "weekly") else ""
-        self.store.add(chat_id, p.task or text, due.timestamp(), rep, p.ask)
+        self.store.add(chat_id, task, due.timestamp(), rep, p.ask)
         if rep:
             every = "كل أسبوع" if rep == "weekly" else "كل يوم"
-            what = f"بسألك: {p.task}" if p.ask else f"رح ذكّرك: {p.task}"
+            what = f"بسألك: {task}" if p.ask else f"رح ذكّرك: {task}"
             return f"تمام يا علي، {what} {every}، أول مرة {fmt_local(due.timestamp())} بتوقيت دمشق. لإلغائها قلي «الغي التذكيرات المتكررة»."
         if p.ask:
-            return f"تمام يا علي، رح أسألك: {p.task} ({fmt_local(due.timestamp())} بتوقيت دمشق)."
-        return f"تمام يا علي، رح ذكّرك: {p.task} ({fmt_local(due.timestamp())} بتوقيت دمشق)."
+            return f"تمام يا علي، رح أسألك: {task} ({fmt_local(due.timestamp())} بتوقيت دمشق)."
+        return f"تمام يا علي، رح ذكّرك: {task} ({fmt_local(due.timestamp())} بتوقيت دمشق)."
 
     async def deliver_due(self, send: Callable[[int, str], Awaitable[None]]) -> int:
         n = 0

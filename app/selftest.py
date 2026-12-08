@@ -17,10 +17,12 @@ DEFAULT_STEPS: list[tuple[str, str]] = [
     ("اربط الايميل", "main"),
     ("خزنتي", "main"),
     ("شو الحل", "project"),        # runs right after a fake operator alert
-    ("ذكّرني بكرا", "main"),
+    ("ذكّرني بكرا", "main"),       # no task: must ASK what to remind, never save an empty row
+    ("ذكّرني بكرا اتصل بالدكتور", "main"),  # reminder with content (live bug, 3:56)
     ("بحب أهوتي سادة بلا سكر", "main"),   # plain chat; also the memory-write probe
     ("شو بتعرف عني؟", "main"),            # memory recall probe
 ]
+MEMORY_PROBE = "بحب أهوتي سادة بلا سكر"
 
 
 def redact_links(text: str) -> str:
@@ -100,7 +102,15 @@ async def run_selftest(assistant, *, allowlist=None, companion=None, operator=No
                     route, reply = await _project_route(companion, operator, cid, phrase)
                 else:
                     route, reply = await _main_route(assistant, cid, phrase)
-                results.append({"phrase": phrase, "via": via, "route": route, "reply": redact_links(reply)})
+                entry = {"phrase": phrase, "via": via, "route": route, "reply": redact_links(reply)}
+                # Memory writes are fire-and-forget in chat; here the next phrase may be the recall probe,
+                # so drain pending writes first (live miss, 3:56) and record whether the pref actually landed.
+                drain = getattr(assistant, "drain_memory", None)
+                if drain is not None:
+                    await drain()
+                if memory is not None and phrase == MEMORY_PROBE:
+                    entry["memory_stored"] = bool(await memory.list_all(chat_id=cid))
+                results.append(entry)
             except Exception as e:
                 results.append({"phrase": phrase, "via": via, "route": "error", "reply": f"{type(e).__name__}"})
     finally:

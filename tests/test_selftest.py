@@ -39,6 +39,9 @@ class FakeMemory:
         self.forgotten.append(chat_id)
         return 2
 
+    async def list_all(self, chat_id=None):
+        return []
+
 
 class FakeCompanion:
     def __init__(self, operator):
@@ -92,6 +95,13 @@ async def test_cleanup_removes_every_trace(tmp_path):
     assert CID not in allow.admins and CID not in companion.owners
     assert op.store.recent() == []  # fake alert row deleted
     assert prefs.get(CID) == {"length": "normal", "voice": "auto", "tts": None, "saver": False}
+
+
+async def test_memory_probe_reports_whether_the_pref_landed(tmp_path):
+    allow = AllowList(":memory:", [1], [1])
+    out = await run_selftest(_assistant(allow, ReminderStore(":memory:")), allowlist=allow, memory=FakeMemory(),
+                             steps=[{"phrase": "بحب أهوتي سادة بلا سكر", "via": "main"}])
+    assert out["results"][0]["memory_stored"] is False  # FakeMemory stores nothing: report says so honestly
 
 
 def test_redact_links_keeps_host_only():

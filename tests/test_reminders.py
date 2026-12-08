@@ -48,6 +48,26 @@ async def test_past_time_rejected_and_not_stored():
     assert r.store.pending() == []
 
 
+async def test_empty_task_asks_instead_of_saving():
+    """Live bug (3:56): «ذكّرني بكرا» with no task saved an empty reminder. It must ask what to remind."""
+    r, _ = make(ParsedReminder(is_reminder=True, task="", due_iso="2026-12-08T09:00:00+03:00"))
+    out = await r.try_handle(1, "ذكّرني بكرا")
+    assert "بشو" in out and r.store.pending() == []
+
+
+async def test_echoed_trigger_task_asks_instead_of_saving():
+    """The model echoing «ذكّرني بكرا» as the task is not a task either."""
+    r, _ = make(ParsedReminder(is_reminder=True, task="ذكّرني بكرا", due_iso="2026-12-08T09:00:00+03:00"))
+    out = await r.try_handle(1, "ذكّرني بكرا")
+    assert "بشو" in out and r.store.pending() == []
+
+
+async def test_task_with_content_still_saves():
+    r, _ = make(ParsedReminder(is_reminder=True, task="اتصل بالدكتور", due_iso="2026-12-08T09:00:00+03:00"))
+    out = await r.try_handle(1, "ذكّرني بكرا اتصل بالدكتور")
+    assert "اتصل بالدكتور" in out and len(r.store.pending()) == 1
+
+
 async def test_failed_send_retries():
     r, clock = make(ParsedReminder(is_reminder=True, task="t", due_iso="2026-12-07T19:00:00+03:00"))
     await r.try_handle(1, "remind me at 7pm")

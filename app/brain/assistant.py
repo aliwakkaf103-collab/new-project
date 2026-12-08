@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import defaultdict
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -37,6 +38,8 @@ from app.textlab import (
 from app.tools.search import links_text
 
 FAIL_TEXT = "ثواني يا علي وبرجعلك، عم أرتب الاتصال."
+
+log = logging.getLogger("assistant")
 
 
 class Assistant:
@@ -247,6 +250,17 @@ class Assistant:
             self._tasks.add(t)
             t.add_done_callback(self._tasks.discard)
         return out
+
+    async def drain_memory(self, timeout: float = 30.0) -> None:
+        """Await pending background memory writes. Chat replies never wait on memory (fire-and-forget is
+        correct there); tests and the self-test drain so a write probe cannot race a recall probe (live
+        miss, 3:56: the recall ran before mem0's extraction+upsert finished)."""
+        pending = [t for t in self._tasks if not t.done()]
+        if pending:
+            try:
+                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout)
+            except Exception as e:
+                log.error("drain_memory failed: %s", type(e).__name__)
 
     def reset(self, chat_id: int) -> None:
         self._hist.pop(chat_id, None)
