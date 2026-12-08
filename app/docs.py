@@ -10,6 +10,8 @@ import asyncio
 import io
 import logging
 import mimetypes
+import re
+from collections import defaultdict, deque
 
 from app.analyst import is_tabular
 
@@ -97,17 +99,41 @@ class DocReader:
         self.router, self.api_key, self.model = router, api_key, model
         self.analyst = analyst  # DataAnalyst: real pandas analysis for tables
         self.native_fn = native_fn or gemini_native
+        self.recent: dict[int, deque] = defaultdict(lambda: deque(maxlen=4))  # 13.1.3: chat id -> (filename, basis text)
 
-    async def read(self, data: bytes, filename: str, mime: str | None, instruction: str = "") -> str:
+    def note_read(self, chat_id: int, filename: str, basis: str) -> None:
+        self.recent[chat_id].append((filename, basis[:12000]))
+
+    async def compare(self, chat_id: int) -> str:
+        """Compare the last 2+ documents this chat sent. One deep call; per-chat buffer."""
+        docs = list(self.recent.get(chat_id) or [])
+        if len(docs) < 2:
+            return "ما عندي ملفين مؤخرين منك لقارن بيناتن. ابعت الملفين (ورا بعض أو برسائل منفصلة) وبعدين قلي «قارن بيناتن»."
+        body = "\n\n".join(f"الملف {i} «{name[:60]}»:\n{text}" for i, (name, text) in enumerate(docs, 1))
+        res = await self.router.complete([{"role": "system", "content": SYS},
+                                          {"role": "user", "content": "قارن بين الملفات التالية بالعربية (لهجة سورية بسيطة): "
+                                           "نقاط الاتفاق أولا، ثم الفروقات الجوهرية سطرا بسطر، وأي تعارض بالأرقام أو التواريخ أو الأسماء سمّه صراحة مع رقم الملف، "
+                                           "وخاتمة بسطر واحد: أي ملف يغطي شو. لا تخترع معلومة مو بالنصوص، وإذا ملف ما انقرأ كاملا قل ذلك.\n\n" + body}],
+                                         kind="deep")
+        return res.text.strip()
+
+    async def read(self, data: bytes, filename: str, mime: str | None, instruction: str = "",
+                   chat_id: int | None = None) -> str:
         if len(data) > MAX_BYTES:
             return "الملف أكبر من 19 ميغا، ما قدرت أقرأه. إذا بتبعته مقسّم أو مضغوط أكتر بقرأه."
         mime = detect_mime(filename, mime)
         if self.analyst is not None and is_tabular(filename):
-            return await self.analyst.analyze(data, filename, instruction)
+            out = await self.analyst.analyze(data, filename, instruction)
+            if chat_id is not None:
+                self.note_read(chat_id, filename, out)
+            return out
         ask = instruction.strip() or "لخّص هالملف."
         try:
             if mime in GEMINI_NATIVE:
-                return await self.native_fn(data, mime, f"{SYS}\n\nطلب علي: {ask}", self.api_key, self.model)
+                out = await self.native_fn(data, mime, f"{SYS}\n\nطلب علي: {ask}", self.api_key, self.model)
+                if chat_id is not None:
+                    self.note_read(chat_id, filename, out)
+                return out
             text = await asyncio.to_thread(office_to_text, data, mime, filename)
         except Exception as e:
             log.warning("read failed: %s", type(e).__name__)
@@ -116,6 +142,8 @@ class DocReader:
             return f"هالنوع من الملفات ({mime}) لسا ما بقراه. بقدر أقرأ PDF وWord وExcel وPowerPoint وصور ونصوص."
         if not text.strip():
             return "الملف فاضي أو ما فيه نص أقدر أقرأه."
+        if chat_id is not None:
+            self.note_read(chat_id, filename, text[:MAX_CHARS])
         return await self._summarize(text[:MAX_CHARS], ask, truncated=len(text) > MAX_CHARS)
 
     async def _ask(self, content: str, ask: str) -> str:
@@ -137,3 +165,22 @@ class DocReader:
             log.warning("summarize failed: %s", type(e).__name__)
             return "قرأت الملف بس ما قدرت ألخصه هلق، جرب كمان شوي."
         return out + ("\n\n(الملف طويل جدا، قرأت أول جزء منه فقط)" if truncated else "")
+
+
+COMPARE_RE = re.compile(r"^(?:قارن|قارني|سوي مقارنة|مقارنة)\s+(?:بين|بينات|بيناتن|ال)?\s*(?:الملفات|الملفين|هالملفات|المستندات|المستندين)?\s*[.!؟?]*$", re.I)
+
+
+class CompareDocs:
+    """13.1.3 second half: «قارن بين الملفين» compares the last documents this chat sent (DocReader buffer)."""
+
+    def __init__(self, reader: DocReader):
+        self.reader = reader
+
+    async def try_handle(self, chat_id: int, text: str) -> str | None:
+        if not COMPARE_RE.match(text.strip()):
+            return None
+        try:
+            return await self.reader.compare(chat_id)
+        except Exception as e:
+            log.warning("compare failed: %s", type(e).__name__)
+            return "ما قدرت أقارن هلق، جرب بعد شوي. الملفات محفوظة عندي آخر 4 ملفات لكل محادثة."

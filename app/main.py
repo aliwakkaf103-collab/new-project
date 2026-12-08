@@ -80,7 +80,7 @@ from bots.telegram_bot import build_dispatcher, build_project_dispatcher, make_b
 
 log = logging.getLogger("app")
 
-APP_VERSION = "3.94"  # single source of truth: web router, admin router, and the architecture diagram
+APP_VERSION = "3.95"  # single source of truth: web router, admin router, and the architecture diagram
 
 
 def create_app(settings: Settings | None = None, router: ModelRouter | None = None, bot=None,
@@ -196,7 +196,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     teamnote = TeamNote(escalator)
     from app.activity import ActivitySkill
     activity_skill = ActivitySkill(activity, convlog, profiles.is_owner)
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[activity_skill, whitelist, CalmSkill(), ProjectQuestionRedirect(), forge, teamnote, team, deep_research, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, regen, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, mail_rules, alerts, brief, expiry, textlab, mathlab, webagent, secscan, libwatch, connect, gcal_skill, gmail_skill, drive_skill, connections, vault_skill, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
+    from app.docs import CompareDocs
+    docs_reader = DocReader(router, s.gemini_api_key, s.stt_model,
+                            analyst=DataAnalyst(router, E2BRunner(s.e2b_api_key)) if s.e2b_api_key else None)
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[activity_skill, whitelist, CalmSkill(), ProjectQuestionRedirect(), forge, teamnote, team, deep_research, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, regen, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, mail_rules, CompareDocs(docs_reader), alerts, brief, expiry, textlab, mathlab, webagent, secscan, libwatch, connect, gcal_skill, gmail_skill, drive_skill, connections, vault_skill, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
     assistant.convlog = convlog
     longwriter.history = lambda cid: [m for m in assistant._hist[cid] if not m["content"].startswith(FWD_PREFIX)]
     assistant.suggester = textlab
@@ -216,7 +219,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     reaction_store = ReactionStore(f"{s.data_dir}/app.db")
     dp = build_dispatcher(assistant, allow, router.stats,
                           voice_engine,
-                          DocReader(router, s.gemini_api_key, s.stt_model, analyst=DataAnalyst(router, E2BRunner(s.e2b_api_key)) if s.e2b_api_key else None), expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks, webauth, docmaker=docmaker, devagent=devagent, lab=ImageLab(), medialab=MediaLab(), webagent=webagent, vault=vault_store, reactions=reaction_store, approvals=approvals, killswitch=killswitch, quota=quota)
+                          docs_reader, expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks, webauth, docmaker=docmaker, devagent=devagent, lab=ImageLab(), medialab=MediaLab(), webagent=webagent, vault=vault_store, reactions=reaction_store, approvals=approvals, killswitch=killswitch, quota=quota)
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
     pbot = pdp = operator = companion = None

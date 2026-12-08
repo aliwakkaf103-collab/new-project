@@ -56,8 +56,8 @@ class Settings(BaseSettings):
     # Model names move weekly on free tiers: override by env (comma list = fallback order).
     # Verified live 2026-12-07 with the key: flash-lite-latest and 3.5-flash answer; 2.5-* are retired for new users;
     # pro-latest has no free quota.
-    model_gemini_fast: str = "gemini/gemini-flash-lite-latest,gemini/gemini-3.5-flash"
-    model_gemini_deep: str = "gemini/gemini-3.5-flash,gemini/gemini-flash-latest,gemini/gemini-flash-lite-latest"
+    model_gemini_fast: str = "gemini/gemini-4-hydrogen,gemini/gemini-flash-lite-latest,gemini/gemini-3.5-flash"  # hydrogen: free tier (AI Studio docs, 9 كانون الأول 2026)
+    model_gemini_deep: str = "gemini/gemini-4-hydrogen,gemini/gemini-3.5-flash,gemini/gemini-flash-latest,gemini/gemini-flash-lite-latest"  # hydrogen first: free, 1M ctx, vision-capable
     model_groq_fast: str = "groq/openai/gpt-oss-20b,groq/qwen/qwen3.8-27b,groq/allam-2-7b"
     model_groq_deep: str = "groq/openai/gpt-oss-120b,groq/qwen/qwen3.8-27b,groq/allam-2-7b"
     model_openrouter: str = "openrouter/openrouter/free"

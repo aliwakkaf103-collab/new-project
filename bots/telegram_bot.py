@@ -485,7 +485,7 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
                     from app.ledger import EXTRACT_NOTE
                     from app.snapshot import DEFAULT_SNAP_PROMPT
                     base = m.caption or (DEFAULT_SNAP_PROMPT if (mime or "").startswith("image/") else "")
-                    answer = await docs.read(buf.read(), name, mime, base + (EXTRACT_NOTE if on else ""))
+                    answer = await docs.read(buf.read(), name, mime, base + (EXTRACT_NOTE if on else ""), chat_id=m.chat.id)
                     if on:
                         answer += await ledger.offer(m.chat.id, answer)
                     if actionable is not None:

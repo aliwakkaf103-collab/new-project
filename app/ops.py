@@ -22,6 +22,8 @@ DBS = ("app.db", "mem0_history.db", "prefs.json")
 
 # 2.2.4: warn-before-depletion thresholds per provider, conservative estimates of the free daily limits
 # (checked 9 كانون الأول 2026: OpenRouter :free ~50/day, Gemini flash ~1500/day, Groq ~1000+/day by model;
+#  gemini-4-hydrogen joined the chain 9 كانون الأول — its free daily limit is unpublished (shown per project
+#  in AI Studio only), so the shared gemini counter keeps the conservative 1000 warn threshold;
 # limits shift every few weeks, so these aim low on purpose). The counter is per boot, so after a restart
 # it under-counts the real day and the alert fires early, never late.
 PROVIDER_WARN = {"openrouter": 40, "gemini": 1000, "groq": 800}
