@@ -1,6 +1,6 @@
 """Gold and currency prices from live sources. Answers are built from numbers, never from model memory.
 
-Gold: three spot feeds (gold-api.com, Swissquote, stooq) cross-checked; an outlier is dropped and said so.
+Gold: three spot feeds (gold-api.com, Swissquote, currency-api) cross-checked; an outlier is dropped and said so.
 Currency: open.er-api.com (has SYP, official rate) cross-checked with Frankfurter where it covers the pair.
 The Syrian parallel (street) market is NOT covered: no reliable open feed, said in every SYP answer.
 """
@@ -44,22 +44,31 @@ async def _swissquote(c: httpx.AsyncClient) -> Quote:
     return Quote("Swissquote", (float(p["bid"]) + float(p["ask"])) / 2, datetime.now(timezone.utc).isoformat())
 
 
-async def _stooq(c: httpx.AsyncClient) -> Quote:
-    """Third spot source (review item 11): stooq's free keyless CSV quote for XAUUSD."""
-    t = (await c.get("https://stooq.com/q/l/?s=xauusd&f=sd2t2ohlcv&h&e=csv")).raise_for_status().text
-    sym, date, _time, _o, _h, _l, close, *_v = t.strip().split(",")
-    if sym.upper() != "XAUUSD" or close in ("N/D", ""):
-        raise ValueError("stooq: no quote")
-    return Quote("stooq.com", float(close), f"{date}T{_time}")
+async def _fawaz(c: httpx.AsyncClient) -> Quote:
+    """Third spot source: fawazahmed0 currency-api (free, keyless, CDN-hosted JSON). xau.usd is already USD per 1 XAU.
+    stooq was tried first and returned 404 live, so it was replaced."""
+    last: Exception | None = None
+    for url in ("https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/xau.json",
+                "https://latest.currency-api.pages.dev/v1/currencies/xau.json"):
+        try:
+            j = (await c.get(url)).raise_for_status().json()
+            rate = float(j["xau"]["usd"])
+            if rate <= 0:
+                raise ValueError("bad rate")
+            return Quote("currency-api (fawazahmed0)", rate, str(j.get("date", "")))
+        except Exception as e:  # try the mirror, then report honestly
+            last = e
+    raise last or RuntimeError("no mirror")
 
 
 async def gold_quotes(c: httpx.AsyncClient) -> tuple[list[Quote], list[str]]:
     qs, notes = [], []
-    for fn in (_gold_api, _swissquote, _stooq):
+    for fn in (_gold_api, _swissquote, _fawaz):
         try:
             qs.append(await fn(c))
         except Exception as e:
-            notes.append(f"{fn.__name__} فشل ({type(e).__name__})")
+            label = {"_gold_api": "gold-api.com", "_swissquote": "Swissquote", "_fawaz": "currency-api"}.get(fn.__name__, fn.__name__)
+            notes.append(f"مصدر {label} ما رد هلق ({type(e).__name__})، حسبت من الباقي")
     return qs, notes
 
 
@@ -143,7 +152,7 @@ def parse_pair(text: str) -> tuple[str, str]:
         base = "USD"
     elif re.search(r"(مقابل|الى|إلى|to)\s*(ال)?(يورو|eur)", t):
         quote = "EUR"
-    elif re.search(r"(بالتركي|مقابل التركي|try)", t):
+    elif re.search(r"(بالتركي|التركي|التركية|try)", t):
         quote = "TRY"
     if base == "USD" and quote == "USD":
         quote = "SYP"
