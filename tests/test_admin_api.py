@@ -52,3 +52,17 @@ def test_token_is_scrubbed_from_logs_and_errors():
     assert TOKEN not in rec.getMessage()
     r = c.post("/admin/ask", json={"message": "hi"}, headers={"X-Admin-Token": "wrong" + TOKEN})
     assert r.status_code == 401 and TOKEN not in r.text
+
+
+def test_users_lists_the_whitelist_only_with_the_admin_token(tmp_path):
+    s = Settings(data_dir=str(tmp_path), telegram_webhook_secret="sec", admin_api_token=TOKEN, telegram_allowed_user_ids=[11, 22], telegram_admin_user_id=11, _env_file=None)
+
+    async def comp(model, messages, **kw):
+        raise AssertionError("no model call")
+    c = TestClient(create_app(s, ModelRouter({"fast": [Candidate("p", "m")], "deep": [Candidate("p", "m")]}, completion=comp), FakeBot()))
+    assert c.get("/admin/users").status_code == 401
+    assert c.get("/admin/users", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    r = c.get("/admin/users", headers={"Authorization": f"Bearer {TOKEN}"}).json()
+    assert r["count"] == 2
+    assert {(u["chat_id"], u["role"]) for u in r["users"]} == {(11, "owner"), (22, "user")}
+    assert all("name" in u for u in r["users"])

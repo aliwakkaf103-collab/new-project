@@ -29,7 +29,7 @@ def extract_token(authorization: str | None, x_admin_token: str | None) -> str:
     return (x_admin_token or "").strip()
 
 
-def build_admin_router(token: str, assistant, health, router, escalator, version: str = "", convlog=None) -> APIRouter:
+def build_admin_router(token: str, assistant, health, router, escalator, version: str = "", convlog=None, allowlist=None, profiles=None) -> APIRouter:
     r = APIRouter(prefix="/admin")
     if token:
         register_secret(token)
@@ -52,6 +52,15 @@ def build_admin_router(token: str, assistant, health, router, escalator, version
         except Exception as e:
             log.warning("admin status failed: %s", type(e).__name__)
             raise HTTPException(500, "status failed") from None
+
+    @r.get("/users")
+    async def users(authorization: str | None = Header(default=None), x_admin_token: str | None = Header(default=None)):
+        """The whitelist: chat ids, role, and the first name Telegram gave us (if the person has written to the bot)."""
+        auth(authorization, x_admin_token)
+        if allowlist is None:
+            raise HTTPException(503, "whitelist not available")
+        rows = [{"chat_id": i, "role": "owner" if allowlist.is_admin(i) else "user", "name": (profiles.name(i) if profiles else None)} for i in allowlist.list()]
+        return {"count": len(rows), "users": rows}
 
     @r.post("/ask")
     async def ask(body: Ask, authorization: str | None = Header(default=None), x_admin_token: str | None = Header(default=None)):

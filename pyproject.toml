@@ -13,6 +13,6 @@ markers = ["live: needs real model keys"]
 
 [tool.ruff]
 line-length = 100
-extend-exclude = ["scripts"]
+extend-exclude = ["scripts", "catalog"]
 lint.select = ["E", "F", "I"]
 lint.ignore = ["E501"]
