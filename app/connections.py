@@ -48,6 +48,8 @@ class ConnectionsSkill:
         return next((e for e in self.entries if e.matches(name)), None)
 
     def status_text(self, chat_id: int) -> str:
+        if not self.entries:
+            return "ما في خدمات قابلة للربط مسجلة هالمرحلة."
         lines = []
         for e in self.entries:
             if e.obj is None:

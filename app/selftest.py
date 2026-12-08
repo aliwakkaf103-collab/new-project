@@ -24,6 +24,10 @@ DEFAULT_STEPS: list[tuple[str, str]] = [
     ("شو بتعرف عني؟", "project"),             # redirect to main-bot memory
     ("ابعت ايميل لسامر", "project"),           # not possible anywhere: read-only link (live 4:41)
     ("ابعت ايميل لسامر", "main"),              # main bot says plainly: read-only, offers what it CAN do
+    ("الحسابات", "main"),                      # connections center: every service with its status
+    ("آخر الإيميلات", "main"),                 # not linked: honest line, never invented mail
+    ("شو عندي اليوم؟", "main"),                # calendar not linked: honest line
+    ("ملفاتي بدرايف", "main"),                 # drive not linked: honest line
     ("ذكّرني بكرا", "main"),       # no task: must ASK what to remind, never save an empty row
     ("ذكّرني بكرا اتصل بالدكتور", "main"),  # reminder with content (live bug, 3:56)
     ("بحب أهوتي سادة بلا سكر", "main"),   # plain chat; also the memory-write probe
