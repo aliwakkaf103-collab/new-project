@@ -1,3 +1,4 @@
+import itertools
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -52,7 +53,11 @@ class FakeBot:
         return SimpleNamespace(message_id=1)
 
 
-def make_client(allowed=(7,), reply="مرحبا"):
+_ids = itertools.count(1000)  # real Telegram update_ids are unique and increasing; dedup stores them
+
+
+def make_client(allowed=(7,), reply="مرحبا", tmp_path=None):
+    import tempfile
     async def comp(model, messages, **kw):
         class R:
             choices = [SimpleNamespace(message=SimpleNamespace(content=reply))]
@@ -60,13 +65,13 @@ def make_client(allowed=(7,), reply="مرحبا"):
         return R()
 
     router = ModelRouter({"fast": [Candidate("p", "m")]}, completion=comp)
-    s = Settings(telegram_allowed_user_ids=list(allowed), telegram_webhook_secret="sec", _env_file=None)
+    s = Settings(telegram_allowed_user_ids=list(allowed), telegram_webhook_secret="sec", data_dir=tempfile.mkdtemp(), _env_file=None)
     bot = FakeBot()
     return TestClient(create_app(s, router, bot)), bot
 
 
 def upd(uid, text, uid_chat=None):
-    return {"update_id": 1, "message": {"message_id": 5, "date": 1700000000,
+    return {"update_id": next(_ids), "message": {"message_id": 5, "date": 1700000000,
             "chat": {"id": uid_chat or uid, "type": "private"},
             "from": {"id": uid, "is_bot": False, "first_name": "t"}, "text": text}}
 

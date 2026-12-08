@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime
 
 from app.reminders import TZ, ParsedReminder, Reminders, ReminderStore
@@ -183,34 +184,35 @@ async def test_daypart_not_confused_with_default():
 
 
 async def test_every_two_hours_reschedules_by_interval():
-    """6.1.1: «كل ساعتين ذكّرني اشرب مي» — an interval repeat, next slot is +120 minutes."""
+    """6.1.1: «كل ساعتين ذكّرني اشرب مي» — an interval repeat, first slot now+120min, next +120 again."""
     r, clock = make(ParsedReminder(is_reminder=True, task="اشرب مي", due_iso="2026-12-08T10:00:00+03:00", repeat="every:120"))
     out = await r.try_handle(7, "ذكّرني كل ساعتين اشرب مي")
-    assert "كل ساعتين" in out and "2026-12-08 10:00" in out
+    assert "كل ساعتين" in out and "2026-12-07 20:00" in out  # deterministic: now (18:00) + 2h
     sent = []
 
     async def send(chat, text):
         sent.append((chat, text))
 
-    clock[0] = datetime(2026, 12, 8, 10, 0, 5, tzinfo=TZ).timestamp()
+    clock[0] = datetime(2026, 12, 7, 20, 0, 5, tzinfo=TZ).timestamp()
     assert await r.deliver_due(send) == 1
     _, _, due = r.store.info(1)
-    assert datetime.fromtimestamp(due, TZ) == datetime(2026, 12, 8, 12, 0, tzinfo=TZ)  # +2h, not next day
+    assert datetime.fromtimestamp(due, TZ) == datetime(2026, 12, 7, 22, 0, tzinfo=TZ)  # +2h, not next day
 
 
 async def test_every_repeat_survives_a_missed_window():
     """If the bot was down past several slots, the next one is still in the future, same interval."""
     r, clock = make(ParsedReminder(is_reminder=True, task="اشرب مي", due_iso="2026-12-08T10:00:00+03:00", repeat="every:30"))
-    await r.try_handle(7, "ذكّرني كل نص ساعة اشرب مي")
+    clock[0] = datetime(2026, 12, 8, 10, 0, tzinfo=TZ).timestamp()
+    await r.try_handle(7, "ذكّرني كل نص ساعة اشرب مي")  # first slot 10:30
     sent = []
 
     async def send(chat, text):
         sent.append((chat, text))
 
-    clock[0] = datetime(2026, 12, 8, 11, 20, tzinfo=TZ).timestamp()  # 80 min later: 10:00,10:30,11:00 missed
+    clock[0] = datetime(2026, 12, 8, 11, 50, tzinfo=TZ).timestamp()  # 80 min later: 10:30,11:00,11:30 missed
     assert await r.deliver_due(send) == 1
     _, _, due = r.store.info(1)
-    assert datetime.fromtimestamp(due, TZ) == datetime(2026, 12, 8, 11, 30, tzinfo=TZ)
+    assert datetime.fromtimestamp(due, TZ) == datetime(2026, 12, 8, 12, 0, tzinfo=TZ)
 
 
 async def test_bogus_interval_drops_the_repeat():
@@ -218,3 +220,30 @@ async def test_bogus_interval_drops_the_repeat():
     r, _ = make(ParsedReminder(is_reminder=True, task="x", due_iso="2026-12-08T10:00:00+03:00", repeat="every:2"))
     out = await r.try_handle(7, "ذكّرني كل دقيقتين اشرب مي")
     assert "كل يوم" not in out and "كل ساعتين" not in out and "دقيقة" not in out.split("ذكّرك:")[-1]
+
+
+def test_interval_parse_is_deterministic_at_any_clock_time():
+    """Live 5:55: «كل ساعتين» intermittently answered «هالوقت فات» depending on the time of day.
+    The interval layer is rule-based now: 240 runs at varied clocks, due is always now+2h, no model."""
+    from datetime import timedelta as td
+    for i in range(240):
+        moment = datetime(2026, 1, 1, tzinfo=TZ) + td(minutes=37 * i)  # every corner of the clock
+        r, clock = make(ParsedReminder(is_reminder=False))
+        clock[0] = moment.timestamp()
+        out = asyncio.run(r.try_handle(7, "ذكّرني كل ساعتين اشرب مي"))
+        assert out and "كل ساعتين" in out and "هالوقت فات" not in out, (moment, out)
+        _, _, due = r.store.info(1)  # each make() has its own fresh store: one row, id 1
+        assert due == moment.timestamp() + 7200, (moment, due)
+        assert not hasattr(r.router, "sys")  # the model was never called
+
+
+def test_every_phrase_variants():
+    from app.reminders import every_phrase
+    assert every_phrase("كل ساعة")[0] == 60
+    assert every_phrase("كل ساعتين")[0] == 120
+    assert every_phrase("كل نص ساعة")[0] == 30
+    assert every_phrase("كل ربع ساعة")[0] == 15
+    assert every_phrase("كل ٤٥ دقيقة")[0] == 45
+    assert every_phrase("كل ٣ ساعات")[0] == 180
+    assert every_phrase("كل دقيقتين")[0] is None  # under the 5-minute floor: model path
+    assert every_phrase("بكرا الصبح")[0] is None
