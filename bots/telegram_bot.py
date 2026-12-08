@@ -302,6 +302,13 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
             return
         if await guard_secret(m, m.caption):
             return
+        mem = getattr(assistant, "memory", None)
+
+        def _note(desc: str) -> None:
+            # record the file/photo event for later recall; background, never delays the reply
+            if mem is not None:
+                asyncio.create_task(mem.remember_event(desc, chat_id=m.chat.id))
+
         stop = asyncio.Event()
         task = asyncio.create_task(keep_typing(m.bot, m.chat.id, stop))
         try:
@@ -321,6 +328,7 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
                     for i, (blob, fname) in enumerate(files):
                         await m.answer_document(BufferedInputFile(blob, filename=fname), caption=note if i == 0 else None)
                     if files:
+                        _note(f"حوّل ملف وسائط «{name}» بطلب: {(m.caption or '')[:200]}")
                         return
                     answer = note
                 elif lab is not None and (mime or "").startswith("image/") and lab.wants(m.caption):
@@ -328,17 +336,20 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
                     for i, (blob, fname) in enumerate(files):
                         await m.answer_document(BufferedInputFile(blob, filename=fname), caption=note if i == 0 else None)
                     if files:
+                        _note(f"عالج صورة بطلب: {(m.caption or '')[:200]}")
                         return
                     answer = note
                 elif images is not None and images.wants_edit(m.caption) and (mime or "").startswith("image/"):
                     out, fname, desc = await images.edit(buf.read(), m.caption)
                     if out:
                         await m.answer_document(BufferedInputFile(out, filename=fname), caption=desc)
+                        _note(f"عدّل صورة بطلب: {(m.caption or '')[:200]}")
                         return
                     answer = desc
                 elif expiry is not None and expiry.wants_document(m.caption):
                     from app.docs import detect_mime
                     answer = await expiry.from_document(m.chat.id, buf.read(), detect_mime(name, mime))
+                    _note(f"سجّل مستند «{name}» عند المؤقّتات: {answer[:200]}")
                 else:
                     on = ledger is not None and ledger.active(m.chat.id)
                     from app.ledger import EXTRACT_NOTE
@@ -349,6 +360,7 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
                         answer += await ledger.offer(m.chat.id, answer)
                     if actionable is not None:
                         answer += await actionable.offer(m.chat.id, answer)
+                    _note(f"قرأ «{name}»: {answer[:400]}")
         except Exception:
             answer = "ما قدرت أحمّل الملف هلق، ابعته مرة تانية."
         finally:
