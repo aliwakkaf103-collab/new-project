@@ -93,7 +93,7 @@ async def keep_typing(bot: Any, chat_id: int, stop: asyncio.Event, interval: flo
             pass
 
 
-def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None, reactions=None, approvals=None, killswitch=None) -> Router:
+def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None, reactions=None, approvals=None, killswitch=None, quota=None) -> Router:
     r = Router()
     allowed = allowed_ids.ids if hasattr(allowed_ids, "ids") else set(allowed_ids)  # live set: whitelist edits apply at once
     admins = getattr(allowed_ids, "admins", set())
@@ -113,6 +113,16 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
             killswitch.set(False)
             return "رجع البوت شغال للكل."
         return None
+
+    async def over_quota(m: Message) -> bool:
+        """Daily per-chat turn budget (review item 11): counted even when exempt, blocked only past the limit."""
+        if quota is None:
+            return False
+        allowed, _n = quota.hit(m.chat.id, exempt=_is_admin(m))
+        if allowed:
+            return False
+        await m.answer(loc(m, quota.over_line()))
+        return True
 
     async def killed(m: Message) -> bool:
         """True when the switch is on and the sender is not the owner: a short honest line, once an hour per chat."""
@@ -282,6 +292,8 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
             return
         if await killed(m):
             return
+        if await over_quota(m):
+            return
         lines = await collector.submit(m.chat.id, f"[{origin_label(m)}]: {m.text}")
         if lines is None:
             return
@@ -310,6 +322,8 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
             await m.answer(toggle)
             return
         if await killed(m):
+            return
+        if await over_quota(m):
             return
         if hooks is not None:  # token issuing answers directly: it never enters assistant history or the conversation log
             reply = hooks.handle_command(m.chat.id, m.text)
@@ -376,6 +390,8 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
         seen(m)
         if await killed(m):
             return
+        if await over_quota(m):
+            return
         if voice is None:
             await m.answer("وصلتني رسالتك الصوتية، بس الصوت لسا ما اشتغل عندي، اكتبلي هلق.")
             return
@@ -408,6 +424,8 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     async def on_file(m: Message):
         seen(m)
         if await killed(m):
+            return
+        if await over_quota(m):
             return
         if docs is None:
             await m.answer("وصلني الملف بس قراءة الملفات لسا ما اشتغلت عندي.")
@@ -489,9 +507,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     return r
 
 
-def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None, reactions=None, approvals=None, killswitch=None) -> Dispatcher:
+def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None, reactions=None, approvals=None, killswitch=None, quota=None) -> Dispatcher:
     dp = Dispatcher()
-    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest, ledger, hooks, webauth, docmaker, devagent, lab, medialab, webagent, vault, reactions, approvals, killswitch))
+    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest, ledger, hooks, webauth, docmaker, devagent, lab, medialab, webagent, vault, reactions, approvals, killswitch, quota))
     return dp
 
 

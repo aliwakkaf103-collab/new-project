@@ -80,7 +80,7 @@ from bots.telegram_bot import build_dispatcher, build_project_dispatcher, make_b
 
 log = logging.getLogger("app")
 
-APP_VERSION = "3.84"  # single source of truth: web router, admin router, and the architecture diagram
+APP_VERSION = "3.85"  # single source of truth: web router, admin router, and the architecture diagram
 
 
 def create_app(settings: Settings | None = None, router: ModelRouter | None = None, bot=None,
@@ -130,6 +130,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     allow = AllowList(f"{s.data_dir}/app.db", s.telegram_allowed_user_ids, admins, activity=activity)
     from app.killswitch import KillSwitch
     killswitch = KillSwitch(f"{s.data_dir}/app.db", activity=activity)
+    from app.quota import Quota
+    quota = Quota(f"{s.data_dir}/app.db")
     profiles = Profiles(f"{s.data_dir}/app.db", allow.admins)
     webagent = WebAgentSkill(router, s.e2b_api_key, profiles.is_owner)
     secscan = SecurityScanSkill(profiles.is_owner, root=Path(__file__).parent.parent)
@@ -208,7 +210,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     reaction_store = ReactionStore(f"{s.data_dir}/app.db")
     dp = build_dispatcher(assistant, allow, router.stats,
                           voice_engine,
-                          DocReader(router, s.gemini_api_key, s.stt_model, analyst=DataAnalyst(router, E2BRunner(s.e2b_api_key)) if s.e2b_api_key else None), expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks, webauth, docmaker=docmaker, devagent=devagent, lab=ImageLab(), medialab=MediaLab(), webagent=webagent, vault=vault_store, reactions=reaction_store, approvals=approvals, killswitch=killswitch)
+                          DocReader(router, s.gemini_api_key, s.stt_model, analyst=DataAnalyst(router, E2BRunner(s.e2b_api_key)) if s.e2b_api_key else None), expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks, webauth, docmaker=docmaker, devagent=devagent, lab=ImageLab(), medialab=MediaLab(), webagent=webagent, vault=vault_store, reactions=reaction_store, approvals=approvals, killswitch=killswitch, quota=quota)
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
     pbot = pdp = operator = companion = None

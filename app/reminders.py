@@ -69,6 +69,9 @@ def parse_prompt(now: datetime) -> str:
             "إذا طلب أن تسأله أنت عن شي («اسألني عن خطة الويكند») حط ask=true والـ task هو السؤال نفسه.")
 
 
+CLAIM_HOLD_S = 300  # seconds a claim blocks other workers / retries after a failed send
+
+
 class ReminderStore:
     def __init__(self, path: str | Path = ":memory:"):
         if str(path) != ":memory:":
@@ -79,6 +82,7 @@ class ReminderStore:
                 id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, task TEXT, due REAL, sent INTEGER DEFAULT 0)""")),
             (2, add_column_step("reminders", "repeat TEXT DEFAULT ''")),
             (3, add_column_step("reminders", "ask INTEGER DEFAULT 0")),
+            (4, add_column_step("reminders", "claimed REAL DEFAULT 0")),  # item 7: atomic claim (redeploy overlap guard)
         ])
 
     def add(self, chat_id: int, task: str, due_ts: float, repeat: str = "", ask: bool = False) -> int:
@@ -87,14 +91,23 @@ class ReminderStore:
         return int(cur.lastrowid)
 
     def due(self, now_ts: float) -> list[tuple[int, int, str]]:
-        return self.db.execute("SELECT id,chat_id,task FROM reminders WHERE sent=0 AND due<=? ORDER BY due",
-                               (now_ts,)).fetchall()
+        return self.db.execute("SELECT id,chat_id,task FROM reminders WHERE sent=0 AND due<=? AND (claimed=0 OR claimed<?) ORDER BY due",
+                               (now_ts, now_ts - CLAIM_HOLD_S)).fetchall()
+
+    def claim(self, rid: int, now_ts: float) -> bool:
+        """Atomic claim (review item 7): exactly one worker wins an occurrence, even if an old and a new
+        deploy overlap. The loser rowcount is 0. A claim holds for CLAIM_HOLD_S so a failed send is
+        retried a few minutes later, never in a tight loop."""
+        cur = self.db.execute("UPDATE reminders SET claimed=? WHERE id=? AND sent=0 AND (claimed=0 OR claimed<?)",
+                              (now_ts, rid, now_ts - CLAIM_HOLD_S))
+        self.db.commit()
+        return cur.rowcount == 1
 
     def info(self, rid: int) -> tuple[str, int, float]:
         return self.db.execute("SELECT repeat, ask, due FROM reminders WHERE id=?", (rid,)).fetchone()
 
     def reschedule(self, rid: int, due_ts: float) -> None:
-        self.db.execute("UPDATE reminders SET due=? WHERE id=?", (due_ts, rid))
+        self.db.execute("UPDATE reminders SET due=?, claimed=0 WHERE id=?", (due_ts, rid))
         self.db.commit()
 
     def recurring(self, chat_id: int) -> list[tuple]:
@@ -112,7 +125,7 @@ class ReminderStore:
         return cur.rowcount
 
     def mark_sent(self, rid: int) -> None:
-        self.db.execute("UPDATE reminders SET sent=1 WHERE id=?", (rid,))
+        self.db.execute("UPDATE reminders SET sent=1, claimed=0 WHERE id=?", (rid,))
         self.db.commit()
 
     def pending(self) -> list[tuple]:
@@ -273,6 +286,8 @@ class Reminders:
     async def deliver_due(self, send: Callable[[int, str], Awaitable[None]]) -> int:
         n = 0
         for rid, chat_id, task in self.store.due(self.clock()):
+            if hasattr(self.store, "claim") and not self.store.claim(rid, self.clock()):
+                continue  # another worker (redeploy overlap) owns this occurrence
             try:
                 repeat, ask, due = self.store.info(rid)
                 await send(chat_id, f"❓ {task}" if ask else f"⏰ تذكير: {task}")
