@@ -41,22 +41,23 @@ class TokenStore:
             "CREATE TABLE IF NOT EXISTS oauth_states(state TEXT PRIMARY KEY, chat_id INTEGER, ts REAL);")
         self.db.commit()
 
-    def new_state(self, chat_id: int) -> str:
-        st = secrets.token_urlsafe(24)
+    def new_state(self, chat_id: int, service: str = "calendar") -> str:
+        st = service + "." + secrets.token_urlsafe(24)
         with self.lock:
             self.db.execute("DELETE FROM oauth_states WHERE ts<?", (time.time() - STATE_TTL,))
             self.db.execute("INSERT INTO oauth_states(state, chat_id, ts) VALUES(?,?,?)", (st, chat_id, time.time()))
             self.db.commit()
         return st
 
-    def pop_state(self, state: str) -> int | None:
+    def pop_state(self, state: str) -> tuple[int, str] | None:
+        """-> (chat_id, service), consuming the one-time state. Service is embedded in the state value."""
         with self.lock:
             row = self.db.execute("SELECT chat_id, ts FROM oauth_states WHERE state=?", (state,)).fetchone()
             self.db.execute("DELETE FROM oauth_states WHERE state=?", (state,))
             self.db.commit()
-        if not row or time.time() - row[1] > STATE_TTL:
+        if not row or time.time() - row[1] > STATE_TTL or "." not in state:
             return None
-        return row[0]
+        return row[0], state.split(".", 1)[0]
 
     def put(self, chat_id: int, service: str, access: str, refresh: str, expiry: float) -> None:
         with self.lock:
@@ -102,8 +103,13 @@ async def _get(url: str, token: str, params: dict) -> tuple[int, dict]:
         return r.status_code, {}
 
 
-class GoogleCalendar:
-    SERVICE = "calendar"
+class GoogleService:
+    """Shared OAuth plumbing for one Google scope (calendar, gmail, ...)."""
+
+    SERVICE = ""
+    SCOPE = ""
+    LINK_CMD = "اربط الحساب"
+    LINKED_MSG = "تم الربط للقراءة بس. ارجع لتيليغرام."
 
     def __init__(self, store: TokenStore, client_id: str, client_secret: str, redirect_uri: str):
         self.store, self.cid, self.secret, self.redirect = store, client_id, client_secret, redirect_uri
@@ -113,23 +119,24 @@ class GoogleCalendar:
         return bool(self.cid and self.secret)
 
     def auth_url(self, chat_id: int) -> str:
-        st = self.store.new_state(chat_id)
+        st = self.store.new_state(chat_id, self.SERVICE)
         return (f"{AUTH_URL}?client_id={self.cid}&redirect_uri={self.redirect}&response_type=code"
-                f"&scope={SCOPE}&access_type=offline&prompt=consent&state={st}")
+                f"&scope={self.SCOPE}&access_type=offline&prompt=consent&state={st}")
 
     async def handle_callback(self, code: str, state: str) -> str:
-        chat_id = self.store.pop_state(state)
-        if chat_id is None:
-            return "الرابط منتهي أو غير معروف. ارجع لتيليغرام واطلب «اربط التقويم» من جديد."
+        popped = self.store.pop_state(state)
+        if popped is None or popped[1] != self.SERVICE:
+            return f"الرابط منتهي أو غير معروف. ارجع لتيليغرام واطلب «{self.LINK_CMD}» من جديد."
+        chat_id = popped[0]
         status, body = await _post(TOKEN_URL, {"code": code, "client_id": self.cid, "client_secret": self.secret,
                                                "redirect_uri": self.redirect, "grant_type": "authorization_code"})
         if status != 200 or not body.get("access_token"):
-            log.error("google token exchange failed: status %s", status)
-            return "ما نجح الربط مع جوجل. جرّب «اربط التقويم» مرة تانية."
+            log.error("google token exchange failed (%s): status %s", self.SERVICE, status)
+            return f"ما نجح الربط مع جوجل. جرّب «{self.LINK_CMD}» مرة تانية."
         self.store.put(chat_id, self.SERVICE, body["access_token"], body.get("refresh_token", ""),
                        time.time() + int(body.get("expires_in", 3600)))
-        log.info("calendar linked for a user")
-        return "تم ربط تقويمك للقراءة بس. ارجع لتيليغرام واسأل «شو عندي اليوم»."
+        log.info("%s linked for a user", self.SERVICE)
+        return self.LINKED_MSG
 
     async def _fresh_access(self, chat_id: int) -> str | None:
         tok = self.store.get(chat_id, self.SERVICE)
@@ -147,6 +154,12 @@ class GoogleCalendar:
         self.store.put(chat_id, self.SERVICE, body["access_token"], tok["refresh"],
                        time.time() + int(body.get("expires_in", 3600)))
         return body["access_token"]
+
+class GoogleCalendar(GoogleService):
+    SERVICE = "calendar"
+    SCOPE = SCOPE
+    LINK_CMD = "اربط التقويم"
+    LINKED_MSG = "تم ربط تقويمك للقراءة بس. ارجع لتيليغرام واسأل «شو عندي اليوم»."
 
     async def events(self, chat_id: int, day_offset: int = 0) -> str:
         access = await self._fresh_access(chat_id)

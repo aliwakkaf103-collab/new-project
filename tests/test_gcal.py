@@ -24,7 +24,7 @@ def test_token_store_roundtrip_and_isolation():
 def test_state_one_time_and_expiry():
     s = mk()
     st = s.new_state(7)
-    assert s.pop_state(st) == 7 and s.pop_state(st) is None  # one-time
+    assert s.pop_state(st) == (7, 'calendar') and s.pop_state(st) is None  # one-time
     st2 = s.new_state(7)
     s.db.execute("UPDATE oauth_states SET ts=?", (time.time() - 9999,))
     s.db.commit()
