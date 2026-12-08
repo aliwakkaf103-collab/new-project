@@ -256,3 +256,25 @@ def test_already_approved_fake_tools_are_removed_at_startup():
         f.store.set_status(sid, "approved", "shared", 2.0)
     assert f.load() == 1
     assert f.store.get(a)["status"] == "deleted" and f.store.get(b)["status"] == "deleted" and f.store.get(c)["status"] == "approved"
+
+
+async def test_arabic_spelling_and_digit_variants_do_not_fail_a_correct_draft_and_table_shows_expected_vs_actual():
+    code = "def run(request: str) -> str:\n    return 'المجموع: ٦ أشخاص'\n"
+    f, reg, sb = mk(draft(code=code, expected=("المجموع: 6 اشخاص", "المجموع: 6 اشخاص", "المجموع: 6 اشخاص")))
+    out = await f.try_handle(OWNER, "ابني لي أداة بايثون تعد الأشخاص")
+    assert "✗" not in out and "المتوقع:" in out and "الفعلي:" in out
+    f2, _, _ = mk(draft(code=code, expected=("7", "7", "7")))
+    out2 = await f2.try_handle(OWNER, "ابني لي أداة بايثون تعد الأشخاص")
+    assert "✗" in out2 and "فوق" in out2 and "اعتمد 1" not in out2
+
+
+async def test_typo_approval_asks_to_confirm_and_approves_nothing():
+    f, reg, sb = mk()
+    await f.try_handle(OWNER, "ابني لي أداة بايثون تعد الأرقام")
+    for t in ("عتمديا مشتركه", "اعتمدي 1 خاصه", "اعتمت"):
+        out = await f.try_handle(OWNER, t)
+        assert out and "تقصد" in out, t
+    assert f.store.get(1)["status"] == "tested"  # nothing was approved by a guess
+    assert "تقصد «اعتمد 1 مشتركة»" in await f.try_handle(OWNER, "عتمديا مشتركه")
+    assert "ما في مسودة مجربة رقمها 9" in await f.try_handle(OWNER, "اعتمدي 9")
+    assert await f.try_handle(OWNER, "كيفك اليوم") is None and await f.try_handle(OWNER, "اعتماد على النفس مهم بالحياة والشغل") is None

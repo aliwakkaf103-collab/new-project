@@ -107,3 +107,26 @@ async def test_classifier_failure_or_chat_verdict_falls_through_and_rate_cap():
 ])
 def test_tidy(src, expected):
     assert tidy(src) == expected
+
+
+async def test_followup_uses_recent_context_states_the_request_and_asks_when_ambiguous():
+    seen = []
+
+    class Rt:
+        def __init__(self, out):
+            self.out = out
+
+        async def complete_structured(self, msgs, model, kind="fast", **k):
+            seen.append(msgs[-1]["content"])
+            return self.out
+
+    class F:
+        async def draft(self, chat_id, request):
+            return "جهزت مسودة رقم 3: x"
+    r = IntentRouter(Rt(Intent(intent="build_tool", confidence="high", request="أداة تحسب الضريبة 5%")), F(), None, None, lambda c: True)
+    r.history = lambda cid: ["كم الضريبة على 200؟", "اعمل لي أداة تحسب الضريبة 5%"]
+    out = await r.try_handle(1, "ابنيها")
+    assert out.startswith("بنيت المسودة على هالطلب: «أداة تحسب الضريبة 5%»") and "اعمل لي أداة تحسب الضريبة" in seen[0]
+    amb = IntentRouter(Rt(Intent(intent="build_tool", confidence="high", request="", clarify="أي وحدة بدك: أداة الضريبة ولا أداة التحويل؟")), F(), None, None, lambda c: True)
+    amb.history = lambda cid: ["أداة الضريبة", "أداة التحويل"]
+    assert (await amb.try_handle(1, "ابنيها")) == "أي وحدة بدك: أداة الضريبة ولا أداة التحويل؟"

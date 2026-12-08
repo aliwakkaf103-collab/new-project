@@ -30,7 +30,7 @@ async def test_variants_and_non_matches():
         assert await t.try_handle(1, text)
     for text in ("حكيت للفريق: شي", "شو رأيك بالفريق؟", "للفريق شي بدون نقطتين"):
         assert await t.try_handle(1, text) is None
-    assert "اكتب رسالتك" in await t.try_handle(1, "للفريق:   ")
+    assert "شو بدك قله" in await t.try_handle(1, "للفريق:   ")
     assert len(store.list()) == 3
 
 
@@ -53,3 +53,16 @@ async def test_forwarded_text_cannot_file_and_assistant_routes_it():
     n = len(store.list())
     assert "وصّلت" not in await a.reply(2, FWD_PREFIX + "للفريق: مرحبا")
     assert len(store.list()) == n
+
+
+async def test_relay_variants_and_empty_ones():
+    class E:
+        async def file(self, c, b, label):
+            return 7
+    t = TeamNote(E())
+    for text in ("حكي الفريق: بدي ميزة", "قول للفريق بدي ميزة", "قل للفريق ضيفوا X", "بلغ الفريق مرحبا", "للفريق: x"):
+        assert "وصّلت" in await t.try_handle(1, text), text
+    for text in ("قل للفريق", "حكي الفريق", "للفريق:"):
+        assert "شو بدك قله" in await t.try_handle(1, text), text
+    for text in ("الفريق خسر مبارح", "للفريق شي", "قول لفريق التطوير شي"):
+        assert await t.try_handle(1, text) is None, text

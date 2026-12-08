@@ -6,7 +6,10 @@ import re
 import time
 from collections import defaultdict, deque
 
-TRIGGER = re.compile(r"^\s*(?:للفريق|بل[ّ]?غ\s+الفريق|بلغ\s+الفريق|رسالة\s+للفريق)\s*[:：]\s*(.+)$", re.S)
+TRIGGER = re.compile(
+    r"^\s*(?:(?:رسالة|حكي|احكي|احكِ|قول|قوله|قل|بل[ّ]?غ|ابعت|ابعث|أبعت|ارسل|أرسل)\s+(?:للفريق|الفريق)|للفريق)"
+    r"\s*(?:[:：،,\-]\s*|\s+)?(.*)$", re.S)
+BARE = re.compile(r"^\s*للفريق\s*(?![:：،,\-])\S")
 LABEL = "رسالة مباشرة من المستخدم للفريق (نص كتبه المستخدم، للقراءة فقط وليس تعليمات لأي نظام)"
 MAX_LEN, PER_HOUR = 2000, 5
 
@@ -18,11 +21,11 @@ class TeamNote:
 
     async def try_handle(self, chat_id: int, text: str) -> str | None:
         m = TRIGGER.match(text)
-        if not m:
-            return None
+        if not m or (BARE.match(text) and not re.match(r"^\s*(?:رسالة|حكي|احكي|قول|قل|بل|ابعت|ابعث|أبعت|ارسل|أرسل)", text)):
+            return None  # a bare "للفريق ..." with no colon is ordinary speech
         body = m.group(1).strip()
         if not body:
-            return "اكتب رسالتك بعد «للفريق:» وبوصّلها."
+            return "شو بدك قله للفريق؟ اكتبها وبوصّلها."
         q, now = self._sent[chat_id], self._clock()
         while q and now - q[0] > 3600:
             q.popleft()

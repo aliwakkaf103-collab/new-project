@@ -5,6 +5,7 @@ plain words with its real test results and its full code; and it becomes a tool 
 call (never inside the app process), are rate limited and logged, and a kill switch disables them all at once.
 The owner decides, per tool, whether it stays private (owner only) or is shared with every allowed user."""
 import ast
+import difflib
 import hashlib
 import json
 import logging
@@ -99,6 +100,15 @@ class E2BSandbox:
                     await sbx.kill()
                 except Exception:
                     pass
+
+
+_DIG = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+
+def norm_cmp(t: str) -> str:
+    """Comparison form for expected-vs-actual: Arabic spelling variants, Arabic-Indic digits, spacing and case never decide a test."""
+    from app.conversation import normalize_ar
+    return re.sub(r"\s+", " ", normalize_ar(str(t)).translate(_DIG)).strip().lower()
 
 
 CLAIM = re.compile(r"تم\s[^\n]{0,40}?(?:بنجاح|إرسال|ارسال|تحويل|تثبيت|حفظ|حجز|شراء|دفع|نشر)|بنجاح|successfully", re.I)
@@ -263,6 +273,9 @@ class Forge:
         m = APPROVE.match(text)
         if m:
             return self.approve(int(m.group(1)), m.group(2))
+        fz = self.fuzzy_approve(text)
+        if fz:
+            return fz
         m = REJECT.match(text)
         if m:
             s = self.store.get(int(m.group(2)))
@@ -289,6 +302,26 @@ class Forge:
         if CREATE.search(text):
             return await self.draft(chat_id, text)
         return None
+
+    def fuzzy_approve(self, text: str) -> str | None:
+        """A typo'd approval ("عتمديا مشتركه") asks "تقصد اعتمد 2 مشتركة؟" and approves NOTHING: approval stays an exact command.
+        Only active while a tested draft is waiting, so ordinary chat is never caught."""
+        toks = text.replace("،", " ").split()
+        if not toks or len(text) > 40 or len(toks) > 4:
+            return None
+        tested = [r for r in self.store.listing() if r[2] == "tested"]
+        if not tested or difflib.SequenceMatcher(None, toks[0], "اعتمد").ratio() < 0.7:
+            return None
+        num = next((int(re.sub(r"\D", "", t)) for t in toks if re.search(r"\d", t)), None)
+        sid = num if num is not None else tested[-1][0]
+        if num is not None and num not in [r[0] for r in tested]:
+            return f"ما في مسودة مجربة رقمها {num}. المنتظرة اعتمادك: " + "، ".join(str(r[0]) for r in tested) + "."
+        word = ""
+        for t in toks[1:]:
+            for cand in ("مشتركة", "خاصة"):
+                if difflib.SequenceMatcher(None, t.replace("يا", ""), cand).ratio() >= 0.75 or difflib.SequenceMatcher(None, t, cand).ratio() >= 0.75:
+                    word = cand
+        return f"تقصد «{('اعتمد %s %s' % (sid, word)).strip()}»؟ اكتبها هيك بالضبط وبعتمدها."
 
     def approve(self, sid: int, scope_word: str | None) -> str:
         s = self.store.get(sid)
@@ -328,14 +361,14 @@ class Forge:
         if not res.ok:
             sid = self.store.add(name, d.description, d.code, tests, {"error": res.error}, "drafted", self.clock())
             return f"جربتها بالصندوق وفشلت ({res.error}). المسودة {sid} ما بتنعتمد."
-        rows = [(i, o, e in o) for (i, e), o in zip(tests, res.outputs, strict=True)]
-        passed = all(p for _, _, p in rows)
-        sid = self.store.add(name, d.description, d.code, tests, [{"in": i, "out": o, "pass": p} for i, o, p in rows],
+        rows = [(i, o, norm_cmp(e) in norm_cmp(o), e) for (i, e), o in zip(tests, res.outputs, strict=True)]
+        passed = all(p for _, _, p, _ in rows)
+        sid = self.store.add(name, d.description, d.code, tests, [{"in": i, "out": o, "pass": p, "expected": e} for i, o, p, e in rows],
                              "tested" if passed else "drafted", self.clock())
-        table = "\n".join(f"{'✓' if p else '✗'} «{i[:60]}» ← «{o[:80]}»" for i, o, p in rows)
+        table = "\n".join(f"{'✓' if p else '✗'} «{i[:60]}»\n   المتوقع: «{e[:60]}»\n   الفعلي: «{o[:80]}»" for i, o, p, e in rows)
         facts = ("فحص bandit الأمني: " + ("نظيف" if sec == [] else "ما اشتغل، فاعتمد على قراءتك للكود") + ". "
                  "بتستعمل: " + (", ".join(imports) if imports else "بايثون الأساسي فقط") + ". ما بتوصل للنت ولا للملفات ولا لبياناتك، وبتشتغل بصندوق معزول وتاخد النص تبع الطلب بس.")
         head = f"جهزت مسودة رقم {sid}: {name}\n{d.description}\n\n{d.explanation.strip()}\n\n{facts}\n\nنتائج الاختبار بالصندوق:\n{table}\n\nالكود:\n{d.code}\n\n"
         if not passed:
-            return head + "فيه اختبار ما نجح، فما بتنعتمد. اطلب تعديلا أو مسودة جديدة."
+            return head + "فيه اختبار ما نجح، فما بتنعتمد. (المتوقع من كتابة النموذج وممكن يكون هو الغلطان مو الكود: قارن المتوقع بالفعلي فوق.) اطلب تعديلا أو مسودة جديدة."
         return head + f"مو لازم تثق باختباراتي: اقرا الكود والنتائج. إذا مناسبة اكتب «اعتمد {sid} خاصة» أو «اعتمد {sid} مشتركة»، أو «ارفض {sid}»."
