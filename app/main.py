@@ -80,7 +80,7 @@ from bots.telegram_bot import build_dispatcher, build_project_dispatcher, make_b
 
 log = logging.getLogger("app")
 
-APP_VERSION = "3.97"  # single source of truth: web router, admin router, and the architecture diagram
+APP_VERSION = "3.98"  # single source of truth: web router, admin router, and the architecture diagram
 
 
 def create_app(settings: Settings | None = None, router: ModelRouter | None = None, bot=None,
@@ -278,8 +278,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
                 logging.getLogger("main").error("cloudflare memory init failed, local mirror still works: %s", type(e).__name__)
         loop_task = alert_task = brief_task = expiry_task = health_task = focus_task = feeds_task = libwatch_task = mailrules_task = None
         if bot is not None:
-            async def send(chat_id: int, text: str):
+            async def _raw_send(chat_id: int, text: str):
                 await bot.send_message(chat_id, text)
+            from app.sendq import SendQueue
+            send = SendQueue(_raw_send)  # 14.3.3: proactive bursts queue FIFO and respect flood retry_after
             team.send = send
             longtask.send = send
             asyncio.create_task(longtask.drain_notifications())  # deliver completions that missed their notification
