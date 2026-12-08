@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-import sqlite3
 import time
 from datetime import datetime
 from pathlib import Path
@@ -18,7 +17,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from pydantic import BaseModel, Field
 
-from app.migrate import migrate, sql_step
+from app.migrate import durable_connect, migrate, sql_step
 from app.tools.gold import OZ_G, fx_rate, gold_quotes, pick_price
 
 log = logging.getLogger("alerts")
@@ -46,7 +45,7 @@ class AlertStore:
     def __init__(self, path: str | Path = ":memory:"):
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(path), check_same_thread=False)
+        self.db = durable_connect(path)
         migrate(self.db, "alerts", [(1, sql_step("""
         CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, kind TEXT, unit TEXT,
             threshold REAL, window_h REAL, hhmm TEXT, active INTEGER DEFAULT 1, armed INTEGER DEFAULT 1, last_fired REAL DEFAULT 0, last_day TEXT DEFAULT '');

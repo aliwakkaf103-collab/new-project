@@ -10,7 +10,6 @@ import asyncio
 import json
 import logging
 import re
-import sqlite3
 import time
 from datetime import date, datetime
 from pathlib import Path
@@ -19,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
-from app.migrate import migrate, sql_step
+from app.migrate import durable_connect, migrate, sql_step
 
 log = logging.getLogger("expiry")
 TZ = ZoneInfo("Asia/Damascus")
@@ -41,7 +40,7 @@ class ExpiryStore:
     def __init__(self, path: str | Path = ":memory:"):
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(path), check_same_thread=False)
+        self.db = durable_connect(path)
         migrate(self.db, "expiry", [(1, sql_step("""CREATE TABLE IF NOT EXISTS expiries(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER,
             label TEXT, due TEXT, warned TEXT DEFAULT '[]');
         CREATE TABLE IF NOT EXISTS expiry_meta(k TEXT PRIMARY KEY, v TEXT);"""))])

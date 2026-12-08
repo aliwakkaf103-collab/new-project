@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-import sqlite3
 import time
 from datetime import datetime
 from pathlib import Path
@@ -16,7 +15,7 @@ from typing import Awaitable, Callable
 from zoneinfo import ZoneInfo
 
 from app.alerts import describe, parse_daily
-from app.migrate import migrate, sql_step
+from app.migrate import durable_connect, migrate, sql_step
 from app.reminders import fmt_local
 
 log = logging.getLogger("brief")
@@ -31,7 +30,7 @@ class BriefStore:
     def __init__(self, path: str | Path = ":memory:"):
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(path), check_same_thread=False)
+        self.db = durable_connect(path)
         migrate(self.db, "brief", [(1, sql_step("CREATE TABLE IF NOT EXISTS brief(chat_id INTEGER PRIMARY KEY, hhmm TEXT, last_day TEXT DEFAULT '')"))])
 
     def set(self, chat_id: int, hhmm: str) -> None:

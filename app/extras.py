@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 
 from app.brain.router import AllProvidersFailed
 from app.conversation import normalize_ar
-from app.migrate import migrate, sql_step
+from app.migrate import durable_connect, migrate, sql_step
 
 log = logging.getLogger("extras")
 TZ = ZoneInfo("Asia/Damascus")
@@ -26,7 +26,7 @@ FLAGS = re.S
 def _db(path: str | Path) -> sqlite3.Connection:
     if str(path) != ":memory:":
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-    return sqlite3.connect(str(path), check_same_thread=False)
+    return durable_connect(path)
 
 
 # ---------------------------------------------------------------- notes

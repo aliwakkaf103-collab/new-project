@@ -6,19 +6,18 @@ the bot itself stays silent — reacting never triggers a reply."""
 from __future__ import annotations
 
 import json
-import sqlite3
 import threading
 import time
 from pathlib import Path
 
-from app.migrate import migrate, sql_step
+from app.migrate import durable_connect, migrate, sql_step
 
 
 class ReactionStore:
     def __init__(self, path: str | Path = ":memory:"):
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db, self.lock = sqlite3.connect(str(path), check_same_thread=False), threading.Lock()
+        self.db, self.lock = durable_connect(path), threading.Lock()
         migrate(self.db, "reactions", [(1, sql_step(
             "CREATE TABLE IF NOT EXISTS reactions(chat_id INTEGER, message_id INTEGER, emojis TEXT, ts REAL,"
             " PRIMARY KEY(chat_id, message_id))"))])

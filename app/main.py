@@ -80,7 +80,7 @@ from bots.telegram_bot import build_dispatcher, build_project_dispatcher, make_b
 
 log = logging.getLogger("app")
 
-APP_VERSION = "3.80"  # single source of truth: web router, admin router, and the architecture diagram
+APP_VERSION = "3.81"  # single source of truth: web router, admin router, and the architecture diagram
 
 
 def create_app(settings: Settings | None = None, router: ModelRouter | None = None, bot=None,
@@ -168,10 +168,9 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     researcher = Researcher(router, searcher)
     actionable = Actionable(router, reminders.store)
     hooks = Hooks(HookStore(f"{s.data_dir}/app.db"), router, reminders, notes_store, lambda cid: cid in allow.ids, s.public_base_url)
-    import sqlite3 as _sq
-
     from app.approvals import Approvals, whitelist_executor
-    approvals_db = _sq.connect(f"{s.data_dir}/app.db", check_same_thread=False)
+    from app.migrate import durable_connect as _dc
+    approvals_db = _dc(f"{s.data_dir}/app.db")
     approvals = Approvals(approvals_db, {"whitelist": whitelist_executor(allow)})
     whitelist = WhitelistSkill(allow, approvals)
     tools = build_tools(profiles, reminders, alerts, focus, notes_store, gold, researcher, router, whitelist)

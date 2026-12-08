@@ -7,13 +7,13 @@ import time
 from pathlib import Path
 
 from app.logging_setup import redact
-from app.migrate import migrate, sql_step
+from app.migrate import durable_connect, migrate, sql_step
 
 
 def _connect(path: str | Path) -> sqlite3.Connection:
     if str(path) != ":memory:":
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-    c = sqlite3.connect(str(path), check_same_thread=False)
+    c = durable_connect(path)
     return c
 
 

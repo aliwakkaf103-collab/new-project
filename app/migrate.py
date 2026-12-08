@@ -31,6 +31,19 @@ def add_column_step(table: str, column_ddl: str) -> Callable[[sqlite3.Connection
     return run
 
 
+def durable_connect(path) -> "sqlite3.Connection":
+    """Item 7 (durability): WAL + NORMAL sync + 5s busy timeout on every store connection.
+    Many stores share app.db from separate connections: without WAL one writer blocks every reader,
+    and without busy_timeout a brief overlap raised 'database is locked' (crash loops on restart)."""
+    import sqlite3 as _s
+    c = _s.connect(str(path), check_same_thread=False)
+    if str(path) != ":memory:":
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
+        c.execute("PRAGMA busy_timeout=5000")
+    return c
+
+
 def migrate(db: sqlite3.Connection, store: str, steps: list[Step]) -> int:
     """Apply pending steps for one store in version order. Returns the store's final version."""
     db.execute("CREATE TABLE IF NOT EXISTS _schema_migrations(store TEXT PRIMARY KEY, version INTEGER)")

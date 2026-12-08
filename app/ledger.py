@@ -3,7 +3,6 @@ confirmed line is saved. A monthly Excel file can be requested. Receipt text is 
 and spreadsheet cells are neutralised against formula injection."""
 import logging
 import re
-import sqlite3
 import threading
 import time
 from datetime import date, datetime
@@ -12,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
-from app.migrate import migrate, sql_step
+from app.migrate import durable_connect, migrate, sql_step
 from app.profiles import clean_name
 
 log = logging.getLogger("ledger")
@@ -58,7 +57,7 @@ class LedgerStore:
     def __init__(self, path: str | Path):
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db, self.lock = sqlite3.connect(str(path), check_same_thread=False), threading.Lock()
+        self.db, self.lock = durable_connect(path), threading.Lock()
         migrate(self.db, "ledger", [(1, sql_step("""
         CREATE TABLE IF NOT EXISTS ledger_optin(chat_id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, day TEXT, merchant TEXT,

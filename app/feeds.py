@@ -7,11 +7,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-import sqlite3
 import threading
 from pathlib import Path
 
-from app.migrate import migrate, sql_step
+from app.migrate import durable_connect, migrate, sql_step
 
 log = logging.getLogger("feeds")
 MAX_FEEDS = 10
@@ -27,7 +26,7 @@ class FeedStore:
     def __init__(self, path: str | Path = ":memory:"):
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db, self.lock = sqlite3.connect(str(path), check_same_thread=False), threading.Lock()
+        self.db, self.lock = durable_connect(path), threading.Lock()
         migrate(self.db, "feeds", [(1, sql_step(
             "CREATE TABLE IF NOT EXISTS feeds(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, url TEXT, title TEXT, UNIQUE(chat_id, url));"
             "CREATE TABLE IF NOT EXISTS seen(feed_id INTEGER, item_id TEXT, PRIMARY KEY(feed_id, item_id))"))])

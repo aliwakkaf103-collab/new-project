@@ -11,12 +11,11 @@ from __future__ import annotations
 import logging
 import re
 import secrets
-import sqlite3
 import threading
 import time
 from pathlib import Path
 
-from app.migrate import migrate, sql_step
+from app.migrate import durable_connect, migrate, sql_step
 
 log = logging.getLogger("gcal")
 SCOPE = "https://www.googleapis.com/auth/calendar.readonly"
@@ -37,7 +36,7 @@ class TokenStore:
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.f = fernet
-        self.db, self.lock = sqlite3.connect(str(path), check_same_thread=False), threading.Lock()
+        self.db, self.lock = durable_connect(path), threading.Lock()
         migrate(self.db, "oauth", [(1, sql_step(
             "CREATE TABLE IF NOT EXISTS oauth_tokens(chat_id INTEGER, service TEXT, access TEXT, refresh TEXT, expiry REAL, PRIMARY KEY(chat_id, service));"
             "CREATE TABLE IF NOT EXISTS oauth_states(state TEXT PRIMARY KEY, chat_id INTEGER, ts REAL);"))])

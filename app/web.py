@@ -9,7 +9,6 @@ import hashlib
 import hmac
 import logging
 import secrets
-import sqlite3
 import threading
 import time
 from collections import defaultdict, deque
@@ -20,7 +19,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from app.format import tidy
-from app.migrate import add_column_step, migrate, sql_step
+from app.migrate import add_column_step, durable_connect, migrate, sql_step
 from app.web_page import PAGE
 
 log = logging.getLogger("web")
@@ -38,7 +37,7 @@ class WebStore:
     def __init__(self, path: str | Path):
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db, self.lock = sqlite3.connect(str(path), check_same_thread=False), threading.Lock()
+        self.db, self.lock = durable_connect(path), threading.Lock()
         migrate(self.db, "web", [
             (1, sql_step("""
         CREATE TABLE IF NOT EXISTS web_sessions(h TEXT PRIMARY KEY, chat_id INTEGER, exp REAL);

@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import logging
 import re
-import sqlite3
 import time
 import uuid
 from pathlib import Path
@@ -15,7 +14,7 @@ from typing import Awaitable, Callable
 import httpx
 
 from app.conversation import normalize_ar
-from app.migrate import migrate, sql_step
+from app.migrate import durable_connect, migrate, sql_step
 
 log = logging.getLogger("capabilities")
 
@@ -104,7 +103,7 @@ class CapabilityStore:
     def __init__(self, path: str | Path = ":memory:"):
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(path), check_same_thread=False)
+        self.db = durable_connect(path)
         migrate(self.db, "capabilities", [(1, sql_step("""CREATE TABLE IF NOT EXISTS capability_requests(
             id TEXT PRIMARY KEY, ts REAL, chat_id INTEGER, message TEXT, need TEXT,
             status TEXT DEFAULT 'open', notified INTEGER DEFAULT 0);

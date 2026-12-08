@@ -12,13 +12,12 @@ import hashlib
 import logging
 import re
 import secrets
-import sqlite3
 import threading
 import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-from app.migrate import migrate, sql_step
+from app.migrate import durable_connect, migrate, sql_step
 
 log = logging.getLogger("vault")
 TOKEN_TTL = 600
@@ -49,7 +48,7 @@ class VaultStore:
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.f = fernet
-        self.db, self.lock = sqlite3.connect(str(path), check_same_thread=False), threading.Lock()
+        self.db, self.lock = durable_connect(path), threading.Lock()
         migrate(self.db, "vault", [(1, sql_step(
             "CREATE TABLE IF NOT EXISTS vault(chat_id INTEGER, name TEXT, site TEXT, value TEXT, created REAL, PRIMARY KEY(chat_id, name));"
             "CREATE TABLE IF NOT EXISTS vault_tokens(hash TEXT PRIMARY KEY, chat_id INTEGER, ts REAL);"))])

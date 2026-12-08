@@ -12,7 +12,6 @@ import hashlib
 import json
 import logging
 import re
-import sqlite3
 import time
 import traceback
 from pathlib import Path
@@ -20,7 +19,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from app.logging_setup import redact
-from app.migrate import migrate, sql_step
+from app.migrate import durable_connect, migrate, sql_step
 
 log = logging.getLogger("operator")
 ENV_HINTS = ("ratelimit", "rate limit", "quota", "timeout", "timed out", "connection", "unavailable", "429", "503", "502",
@@ -53,7 +52,7 @@ def fingerprint(exc_type: str, trace: str, message: str) -> str:
 
 class ErrorStore:
     def __init__(self, path: str | Path = ":memory:"):
-        self.db = sqlite3.connect(str(path), check_same_thread=False)
+        self.db = durable_connect(path)
         migrate(self.db, "op_errors", [(1, sql_step("""CREATE TABLE IF NOT EXISTS op_errors(fp TEXT PRIMARY KEY, first REAL, last REAL, count INTEGER,
             exc_type TEXT, message TEXT, trace TEXT, status TEXT, diagnosis TEXT, notified INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS op_state(k TEXT PRIMARY KEY, v TEXT);

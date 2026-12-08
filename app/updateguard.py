@@ -6,12 +6,11 @@ SQLite (not memory: a restart must not open the window again) and are pruned aft
 Fail-open choice: never blocks an update on a DB error, the bot answering twice beats not answering."""
 from __future__ import annotations
 
-import sqlite3
 import threading
 import time
 from pathlib import Path
 
-from app.migrate import migrate, sql_step
+from app.migrate import durable_connect, migrate, sql_step
 
 TTL = 48 * 3600
 
@@ -20,7 +19,7 @@ class UpdateGuard:
     def __init__(self, path: str | Path = ":memory:"):
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db, self.lock = sqlite3.connect(str(path), check_same_thread=False), threading.Lock()
+        self.db, self.lock = durable_connect(path), threading.Lock()
         migrate(self.db, "updates_seen", [(1, sql_step(
             "CREATE TABLE IF NOT EXISTS updates_seen(bot TEXT, update_id INTEGER, ts REAL, PRIMARY KEY(bot, update_id))"))])
 

@@ -5,14 +5,13 @@ import asyncio
 import json
 import logging
 import re
-import sqlite3
 import threading
 import time
 from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from app.migrate import migrate, sql_step
+from app.migrate import durable_connect, migrate, sql_step
 from app.profiles import clean_name
 
 log = logging.getLogger("focus")
@@ -44,7 +43,7 @@ class FocusStore:
     def __init__(self, path: str | Path):
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db, self.lock = sqlite3.connect(str(path), check_same_thread=False), threading.Lock()
+        self.db, self.lock = durable_connect(path), threading.Lock()
         migrate(self.db, "focus", [(1, sql_step("""CREATE TABLE IF NOT EXISTS focus(chat_id INTEGER PRIMARY KEY, until REAL, rules TEXT);
         CREATE TABLE IF NOT EXISTS focus_held(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, source TEXT, text TEXT, ts REAL);"""))])
 

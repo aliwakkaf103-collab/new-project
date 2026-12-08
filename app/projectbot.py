@@ -7,11 +7,10 @@ from __future__ import annotations
 
 import json
 import re
-import sqlite3
 import time
 from pathlib import Path
 
-from app.migrate import migrate, sql_step
+from app.migrate import durable_connect, migrate, sql_step
 
 ASSETS = Path(__file__).parent / "assets" / "project"
 NOTE_RE = re.compile(r"^\s*(سجّ?ل\s+(?:قرار|ملاحظة|فكرة)|قرار|ملاحظة|فكرة)\s*[:：]\s*(.+)$", re.S)
@@ -75,7 +74,7 @@ def _tokens(text: str) -> set[str]:
 
 class ProjectStore:
     def __init__(self, path: str | Path = ":memory:"):
-        self.db = sqlite3.connect(str(path), check_same_thread=False)
+        self.db = durable_connect(path)
         migrate(self.db, "project", [(1, sql_step(
             "CREATE TABLE IF NOT EXISTS project_notes(id INTEGER PRIMARY KEY, chat_id INTEGER, ts REAL, kind TEXT, text TEXT)"))])
 
