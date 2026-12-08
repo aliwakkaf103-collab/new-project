@@ -12,6 +12,9 @@ import threading
 import time
 from pathlib import Path
 
+from fastapi import Request
+from fastapi.responses import JSONResponse
+
 PAIR_TTL = 600
 MAX_OUTPUT = 1500
 
@@ -161,9 +164,6 @@ class TaskerSkill:
 
 
 def register_routes(app, store: TaskerStore, clock=time.time) -> None:
-    from fastapi import Request
-    from fastapi.responses import JSONResponse
-
     @app.post("/tasker/pair")
     async def tasker_pair(request: Request):
         body = await request.json()
