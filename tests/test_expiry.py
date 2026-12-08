@@ -114,7 +114,7 @@ async def test_bot_routes_expiry_caption_to_expiry_not_summary():
         async def answer(self, t, **k): sent.append(t)
 
     class Docs:
-        async def read(self, *a): return "ملخص عادي"
+        async def read(self, *a, **k): return "ملخص عادي"
 
     class Exp:
         def wants_document(self, c): return "سجل" in (c or "")

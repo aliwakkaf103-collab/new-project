@@ -28,7 +28,7 @@ class Ast:
 
 
 class Docs:
-    async def read(self, *a): return "ملخص الملف"
+    async def read(self, *a, **k): return "ملخص الملف"
 
 
 def handler(r):
@@ -63,7 +63,7 @@ async def test_no_memory_no_crash():
 
 async def test_error_path_not_remembered():
     class BadDocs:
-        async def read(self, *a): raise RuntimeError("x")
+        async def read(self, *a, **k): raise RuntimeError("x")
     mem = Mem()
     r = build_router(Ast(mem), [1], None, None, BadDocs())
     await handler(r)(doc_msg(mem))

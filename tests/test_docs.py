@@ -1,4 +1,5 @@
 import io
+from types import SimpleNamespace
 
 import pytest
 
@@ -95,7 +96,6 @@ def test_helpers():
 
 async def test_bot_file_flow():
     import io as _io
-    from types import SimpleNamespace
 
     from bots.telegram_bot import build_router
     sent = []
@@ -107,7 +107,7 @@ async def test_bot_file_flow():
         async def answer(self, t, **k): sent.append(t)
 
     class Docs:
-        async def read(self, data, name, mime, cap): return f"{name}|{mime}|{cap}|{len(data)}"
+        async def read(self, data, name, mime, cap, chat_id=None): return f"{name}|{mime}|{cap}|{len(data)}"
     r = build_router(object(), [1], None, None, Docs())
     h = next(x for x in r.message.handlers if x.callback.__name__ == "on_file").callback
     await h(Msg(bot=Bot(), chat=SimpleNamespace(id=1), caption="لخص",
@@ -133,3 +133,47 @@ async def test_live_pdf_and_image(tmp_path):
     out2 = await DocReader(Router(), key).read(png.read_bytes(), "a.png", "image/png", "شو لون الصورة؟")
     print(out2)
     assert out2
+
+
+class CmpRouter:
+    def __init__(self):
+        self.last = ""
+
+    async def complete(self, messages, kind="deep", **kw):
+        self.last = messages[1]["content"]
+        return SimpleNamespace(text="اتفاق: الموضوع واحد. فرق: الملف 2 فيه رقم إضافي.", provider="p")
+
+
+async def test_compare_two_buffered_docs():
+    from app.docs import DocReader
+    reader = DocReader(CmpRouter())
+    reader.note_read(7, "عقد-قديم.docx", "عقد إيجار: الأجار 500 دولار بالشهر.")
+    reader.note_read(7, "عقد-جديد.docx", "عقد إيجار: الأجار 600 دولار بالشهر.")
+    out = await reader.compare(7)
+    assert "اتفاق" in out and "عقد-قديم.docx" in reader.router.last and "600 دولار" in reader.router.last
+
+
+async def test_compare_needs_two_docs_and_is_per_chat():
+    from app.docs import DocReader
+    reader = DocReader(CmpRouter())
+    reader.note_read(7, "أ.docx", "نص أ")
+    assert "ملفين" in await reader.compare(7)  # one file is not enough, names what to do
+    reader.note_read(8, "أ.docx", "نص أ")
+    reader.note_read(8, "ب.docx", "نص ب")
+    assert "اتفاق" in await reader.compare(8)  # chat 8 has its own buffer
+    assert "ملفين" in await reader.compare(7)  # chat 7 still has only one
+
+
+async def test_compare_skill_trigger_and_failure():
+    from app.docs import CompareDocs, DocReader
+    reader = DocReader(CmpRouter())
+    skill = CompareDocs(reader)
+    assert await skill.try_handle(7, "شو أخبارك") is None
+    assert "ملفين" in await skill.try_handle(7, "قارن بين الملفين")
+    reader.note_read(7, "أ", "نص")
+    reader.note_read(7, "ب", "نص")
+
+    class Boom:
+        async def complete(self, *a, **kw): raise OSError("down")
+    reader.router = Boom()
+    assert "ما قدرت أقارن هلق" in await skill.try_handle(7, "قارن الملفات")  # honest failure, buffer kept

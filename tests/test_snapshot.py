@@ -7,7 +7,7 @@ class FakeDocs:
     def __init__(self):
         self.calls = []
 
-    async def read(self, data, name, mime, instruction=""):
+    async def read(self, data, name, mime, instruction="", chat_id=None):
         self.calls.append((data, name, mime, instruction))
         return "بهالصورة قطة على طاولة."
 

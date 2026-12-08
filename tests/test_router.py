@@ -80,9 +80,9 @@ def test_build_chains_only_with_keys():
     from app.brain.router import build_chains
     from app.config import Settings
     c = build_chains(Settings(gemini_api_key="k", _env_file=None))
-    assert {x.provider for x in c["fast"]} == {"gemini"} and len(c["fast"]) == 2
+    assert {x.provider for x in c["fast"]} == {"gemini"} and len(c["fast"]) == 3
     c = build_chains(Settings(gemini_api_key="k", groq_api_key="g", ollama_base_url="http://x", _env_file=None))
-    assert [x.provider for x in c["deep"]] == ["gemini"] * 3 + ["groq"] * 3 + ["ollama"]
+    assert [x.provider for x in c["deep"]] == ["gemini"] * 4 + ["groq"] * 3 + ["ollama"]
     assert {x.provider for x in c["vision"]} == {"gemini"}
 
 
@@ -190,3 +190,15 @@ async def test_structured_cache_hits_on_identical_input():
     a = await r.complete_structured(msgs, Intent, kind="fast", use_cache=True)
     b = await r.complete_structured(msgs, Intent, kind="fast", use_cache=True)
     assert a.kind == b.kind == "chat" and calls["n"] == 1  # second call served from the structured cache
+
+
+def test_hydrogen_leads_gemini_chains():
+    # Ali 9 كانون الأول: gemini-4-hydrogen (free AI Studio tier, verified against Google docs) heads fast/deep/vision
+    from app.brain.router import build_chains
+    from app.config import Settings
+    c = build_chains(Settings(gemini_api_key="k", _env_file=None))
+    assert c["fast"][0].model == "gemini/gemini-4-hydrogen"
+    assert c["deep"][0].model == "gemini/gemini-4-hydrogen"
+    assert c["vision"][0].model == "gemini/gemini-4-hydrogen"
+    assert any(m.model == "gemini/gemini-3.5-flash" for m in c["deep"])  # fallbacks kept
+    assert all(m.provider == "gemini" and m.kwargs["api_key"] == "k" for m in c["fast"][:3])

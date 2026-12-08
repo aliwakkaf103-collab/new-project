@@ -105,7 +105,7 @@ async def test_file_handler_reads_receipt_and_offers_when_opted_in(tmp_path):
     sent, seen_caps = [], []
 
     class Docs:
-        async def read(self, data, name, mime, caption):
+        async def read(self, data, name, mime, caption, chat_id=None):
             seen_caps.append(caption)
             return "إيصال سوبرماركت"
 
