@@ -15,7 +15,6 @@ from typing import Awaitable, Callable
 import httpx
 
 from app.conversation import normalize_ar
-from app.migrate import migrate, sql_step
 
 log = logging.getLogger("capabilities")
 
@@ -105,10 +104,11 @@ class CapabilityStore:
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path), check_same_thread=False)
-        migrate(self.db, "capabilities", [(1, sql_step("""CREATE TABLE IF NOT EXISTS capability_requests(
+        self.db.execute("""CREATE TABLE IF NOT EXISTS capability_requests(
             id TEXT PRIMARY KEY, ts REAL, chat_id INTEGER, message TEXT, need TEXT,
-            status TEXT DEFAULT 'open', notified INTEGER DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS capability_waiters(rid TEXT, chat_id INTEGER, message TEXT, PRIMARY KEY(rid, chat_id));"""))])
+            status TEXT DEFAULT 'open', notified INTEGER DEFAULT 0)""")
+        self.db.execute("CREATE TABLE IF NOT EXISTS capability_waiters(rid TEXT, chat_id INTEGER, message TEXT, PRIMARY KEY(rid, chat_id))")
+        self.db.commit()
 
     def find_same(self, need: str) -> dict | None:
         """The newest request (open, acked or done) whose need means the same thing, or None."""

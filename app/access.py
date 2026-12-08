@@ -7,7 +7,6 @@ import time
 from pathlib import Path
 
 from app.logging_setup import redact
-from app.migrate import migrate, sql_step
 
 
 def _connect(path: str | Path) -> sqlite3.Connection:
@@ -20,8 +19,8 @@ def _connect(path: str | Path) -> sqlite3.Connection:
 class AllowList:
     def __init__(self, path: str | Path, seed: list[int], admins: list[int]):
         self._db, self._lock = _connect(path), threading.Lock()
-        migrate(self._db, "allowlist", [(1, sql_step("""CREATE TABLE IF NOT EXISTS allowed(user_id INTEGER PRIMARY KEY, added_ts REAL);
-        CREATE TABLE IF NOT EXISTS allowed_meta(k TEXT PRIMARY KEY, v TEXT);"""))])
+        self._db.execute("CREATE TABLE IF NOT EXISTS allowed(user_id INTEGER PRIMARY KEY, added_ts REAL)")
+        self._db.execute("CREATE TABLE IF NOT EXISTS allowed_meta(k TEXT PRIMARY KEY, v TEXT)")
         self.admins = set(admins)
         with self._lock:
             if not self._db.execute("SELECT 1 FROM allowed_meta WHERE k='seeded'").fetchone():
@@ -97,7 +96,7 @@ class ConversationLog:
 
     def __init__(self, path: str | Path, max_len: int = 4000):
         self._db, self._lock, self.max_len = _connect(path), threading.Lock(), max_len
-        migrate(self._db, "convlog", [(1, sql_step("CREATE TABLE IF NOT EXISTS conversations(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, chat_id INTEGER, user_text TEXT, bot_text TEXT)"))])
+        self._db.execute("CREATE TABLE IF NOT EXISTS conversations(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, chat_id INTEGER, user_text TEXT, bot_text TEXT)")
 
     def add(self, chat_id: int, user_text: str, bot_text: str) -> None:
         try:

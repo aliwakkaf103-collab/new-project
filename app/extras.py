@@ -16,7 +16,6 @@ from pydantic import BaseModel, Field
 
 from app.brain.router import AllProvidersFailed
 from app.conversation import normalize_ar
-from app.migrate import migrate, sql_step
 
 log = logging.getLogger("extras")
 TZ = ZoneInfo("Asia/Damascus")
@@ -35,7 +34,8 @@ class NotesStore:
 
     def __init__(self, path: str | Path = ":memory:"):
         self.db, self.lock = _db(path), threading.Lock()
-        migrate(self.db, "notes", [(1, sql_step("CREATE TABLE IF NOT EXISTS notes(chat_id INTEGER, n INTEGER, text TEXT, ts REAL, PRIMARY KEY(chat_id, n))"))])
+        self.db.execute("CREATE TABLE IF NOT EXISTS notes(chat_id INTEGER, n INTEGER, text TEXT, ts REAL, PRIMARY KEY(chat_id, n))")
+        self.db.commit()
 
     def add(self, chat_id: int, text: str) -> int | None:
         with self.lock:
@@ -123,7 +123,8 @@ class SkillStore:
 
     def __init__(self, path: str | Path = ":memory:"):
         self.db, self.lock = _db(path), threading.Lock()
-        migrate(self.db, "skills", [(1, sql_step("CREATE TABLE IF NOT EXISTS skills(chat_id INTEGER, name TEXT, prompt TEXT, PRIMARY KEY(chat_id, name))"))])
+        self.db.execute("CREATE TABLE IF NOT EXISTS skills(chat_id INTEGER, name TEXT, prompt TEXT, PRIMARY KEY(chat_id, name))")
+        self.db.commit()
 
     @staticmethod
     def key(name: str) -> str:

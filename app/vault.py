@@ -18,8 +18,6 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-from app.migrate import migrate, sql_step
-
 log = logging.getLogger("vault")
 TOKEN_TTL = 600
 STATUS_RE = re.compile(r"^(الخزنة|خزنتي|خزنة الأسرار|أسراري|كلمات السر|كلماتي السرية|أضف سر|اضف سر|خزنة)\s*[؟?]*$")
@@ -50,9 +48,10 @@ class VaultStore:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.f = fernet
         self.db, self.lock = sqlite3.connect(str(path), check_same_thread=False), threading.Lock()
-        migrate(self.db, "vault", [(1, sql_step(
+        self.db.executescript(
             "CREATE TABLE IF NOT EXISTS vault(chat_id INTEGER, name TEXT, site TEXT, value TEXT, created REAL, PRIMARY KEY(chat_id, name));"
-            "CREATE TABLE IF NOT EXISTS vault_tokens(hash TEXT PRIMARY KEY, chat_id INTEGER, ts REAL);"))])
+            "CREATE TABLE IF NOT EXISTS vault_tokens(hash TEXT PRIMARY KEY, chat_id INTEGER, ts REAL);")
+        self.db.commit()
 
     def save(self, chat_id: int, name: str, site: str, value: str) -> None:
         with self.lock:

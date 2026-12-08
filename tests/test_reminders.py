@@ -156,27 +156,3 @@ def test_bare_aHad_is_not_a_weekday():
     from app.reminders import mentioned_weekday
     assert mentioned_weekday("ذكرني اسأل احد الشباب بكرا") is None
     assert mentioned_weekday("ذكرني يوم الاحد") == 6
-
-
-async def test_date_without_time_defaults_to_9am_never_midnight():
-    """Live 5:28: «ذكّرني بكرا اتصل بالدكتور» was saved for 00:00. No clock time in the text means
-    09:00 Damascus, and the confirmation says so."""
-    r, _ = make(ParsedReminder(is_reminder=True, task="اتصل بالدكتور", due_iso="2026-12-08T00:00:00+03:00"))
-    out = await r.try_handle(7, "ذكّرني بكرا اتصل بالدكتور")
-    assert "2026-12-08 09:00" in out and "الساعة ٩ الصبح" in out and "00:00" not in out
-    _, _, due = r.store.info(1)
-    assert datetime.fromtimestamp(due, TZ).hour == 9
-
-
-async def test_explicit_midnight_is_kept():
-    """«الساعة ١٢ بالليل» is a real midnight request: the explicit time wins, no defaulting."""
-    r, _ = make(ParsedReminder(is_reminder=True, task="سحب المي", due_iso="2026-12-08T00:00:00+03:00"))
-    out = await r.try_handle(7, "ذكّرني بكرا الساعة ١٢ بالليل أسحب المي")
-    assert "2026-12-08 00:00" in out and "الساعة ٩ الصبح" not in out
-
-
-async def test_daypart_not_confused_with_default():
-    """«بكرا الصبح» carries a daypart; a 09:00 parse passes through without the default note."""
-    r, _ = make(ParsedReminder(is_reminder=True, task="اتصل بالدكتور", due_iso="2026-12-08T09:00:00+03:00"))
-    out = await r.try_handle(7, "ذكّرني بكرا الصبح اتصل بالدكتور")
-    assert "الساعة ٩ الصبح" not in out

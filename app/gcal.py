@@ -16,8 +16,6 @@ import threading
 import time
 from pathlib import Path
 
-from app.migrate import migrate, sql_step
-
 log = logging.getLogger("gcal")
 SCOPE = "https://www.googleapis.com/auth/calendar.readonly"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -38,9 +36,10 @@ class TokenStore:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.f = fernet
         self.db, self.lock = sqlite3.connect(str(path), check_same_thread=False), threading.Lock()
-        migrate(self.db, "oauth", [(1, sql_step(
+        self.db.executescript(
             "CREATE TABLE IF NOT EXISTS oauth_tokens(chat_id INTEGER, service TEXT, access TEXT, refresh TEXT, expiry REAL, PRIMARY KEY(chat_id, service));"
-            "CREATE TABLE IF NOT EXISTS oauth_states(state TEXT PRIMARY KEY, chat_id INTEGER, ts REAL);"))])
+            "CREATE TABLE IF NOT EXISTS oauth_states(state TEXT PRIMARY KEY, chat_id INTEGER, ts REAL);")
+        self.db.commit()
 
     def new_state(self, chat_id: int, service: str = "calendar") -> str:
         st = service + "." + secrets.token_urlsafe(24)

@@ -12,7 +12,6 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from app.migrate import migrate, sql_step
 from app.profiles import clean_name
 
 log = logging.getLogger("focus")
@@ -45,8 +44,9 @@ class FocusStore:
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db, self.lock = sqlite3.connect(str(path), check_same_thread=False), threading.Lock()
-        migrate(self.db, "focus", [(1, sql_step("""CREATE TABLE IF NOT EXISTS focus(chat_id INTEGER PRIMARY KEY, until REAL, rules TEXT);
-        CREATE TABLE IF NOT EXISTS focus_held(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, source TEXT, text TEXT, ts REAL);"""))])
+        self.db.execute("CREATE TABLE IF NOT EXISTS focus(chat_id INTEGER PRIMARY KEY, until REAL, rules TEXT)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS focus_held(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, source TEXT, text TEXT, ts REAL)")
+        self.db.commit()
 
     def start(self, chat_id: int, until: float, rules: dict) -> None:
         with self.lock:
