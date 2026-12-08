@@ -167,3 +167,26 @@ async def test_permanent_error_no_retries(monkeypatch):
     r._completion = comp
     res = await r.complete([{"role": "user", "content": "q"}])
     assert res.text == "ok" and n["c"] == 1
+
+
+async def test_structured_cache_hits_on_identical_input():
+    from pydantic import BaseModel
+
+    class Intent(BaseModel):
+        kind: str = "chat"
+
+    calls = {"n": 0}
+
+    async def comp(model, messages, **kw):
+        calls["n"] += 1
+
+        class R:
+            choices = [type("C", (), {"message": type("M", (), {"content": '{"kind": "chat"}', "tool_calls": None})(), "finish_reason": "stop"})()]
+            usage = None
+        return R()
+
+    r = ModelRouter({"fast": [Candidate("p", "m")], "deep": [Candidate("p", "m")]}, completion=comp)
+    msgs = [{"role": "user", "content": "نفس السؤال"}]
+    a = await r.complete_structured(msgs, Intent, kind="fast", use_cache=True)
+    b = await r.complete_structured(msgs, Intent, kind="fast", use_cache=True)
+    assert a.kind == b.kind == "chat" and calls["n"] == 1  # second call served from the structured cache

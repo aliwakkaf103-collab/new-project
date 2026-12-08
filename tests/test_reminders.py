@@ -70,3 +70,48 @@ async def test_parse_failure_falls_back_to_chat():
 
     r = Reminders(ReminderStore(), Boom(), clock=lambda: NOW)
     assert await r.try_handle(1, "ذكرني بكرا") is None
+
+
+def test_fmt_local_shows_the_weekday():
+
+    from app.reminders import fmt_local
+    ts = datetime(2026, 12, 9, 14, 0, tzinfo=TZ).timestamp()  # a Wednesday
+    out = fmt_local(ts)
+    assert out.startswith("الأربعاء") and "2026-12-09 14:00" in out
+
+
+def test_weekday_mismatch_is_caught_by_computation():
+    import asyncio
+
+    from app.reminders import ParsedReminder, Reminders
+
+    class R:
+        async def complete_structured(self, msgs, model, kind="fast", **kw):
+            return ParsedReminder(is_reminder=True, task="أدفع الفاتورة", due_iso="2026-12-10T09:00:00+03:00", repeat="", ask=False)
+    now = datetime(2026, 12, 8, 12, 0, tzinfo=TZ).timestamp()
+    r = Reminders(ReminderStore(":memory:"), R(), clock=lambda: now)
+    # «الجمعة» named, parser said Thursday 2026-12-10: refused, correct Friday offered, nothing saved
+    out = asyncio.run(r.try_handle(7, "ذكرني أدفع الفاتورة يوم الجمعة الساعة 9"))
+    assert "الجمعة" in out and "تقصد" in out and "2026-12-11" in out
+    assert r.store.pending() == []
+
+
+def test_weekday_match_saves_normally():
+    import asyncio
+
+    from app.reminders import ParsedReminder, Reminders
+
+    class R:
+        async def complete_structured(self, msgs, model, kind="fast", **kw):
+            return ParsedReminder(is_reminder=True, task="أدفع الفاتورة", due_iso="2026-12-11T09:00:00+03:00", repeat="", ask=False)
+    now = datetime(2026, 12, 8, 12, 0, tzinfo=TZ).timestamp()
+    store = ReminderStore(":memory:")
+    r = Reminders(store, R(), clock=lambda: now)
+    out = asyncio.run(r.try_handle(7, "ذكرني أدفع الفاتورة يوم الجمعة الساعة 9"))
+    assert "رح ذكّرك" in out and "الجمعة" in out and store.pending()
+
+
+def test_bare_aHad_is_not_a_weekday():
+    from app.reminders import mentioned_weekday
+    assert mentioned_weekday("ذكرني اسأل احد الشباب بكرا") is None
+    assert mentioned_weekday("ذكرني يوم الاحد") == 6

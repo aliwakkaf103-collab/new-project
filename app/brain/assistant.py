@@ -195,7 +195,7 @@ class Assistant:
                 system += "\n" + self._loc(chat_id, COMPARE_NOTE)
         msgs = [{"role": "system", "content": system}, *h]
         try:
-            res = await self.router.complete(msgs, kind=kind, force=force, **self._mine(chat_id, kind))
+            res = await self.router.complete(msgs, kind=kind, force=force, use_cache=not srcs, **self._mine(chat_id, kind))  # cache plain answers; answers with fresh web sources never cached
         except AllProvidersFailed:
             h.pop()  # do not keep a turn that got no answer
             return self._loc(chat_id, FAIL_TEXT)

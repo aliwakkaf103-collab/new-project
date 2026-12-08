@@ -43,6 +43,7 @@ class FakeMemory:
 class FakeCompanion:
     def __init__(self, operator):
         self.operator = operator
+        self.owners = {1}
 
     async def reply(self, chat_id, text, reply_to=None):
         if reply_to and (ans := self.operator.alert_answer(reply_to, text)):
@@ -87,8 +88,8 @@ async def test_cleanup_removes_every_trace(tmp_path):
     assert by["شو الحل"]["route"] == "projectbot:operator.alert_answer"
     assert "selftest" in by["شو الحل"]["reply"]  # about the fake alert, not the changelog
     assert out["cleanup"]["reminders_dropped"] == 1 and reminders.pending() == []
-    assert memory.forgotten == [CID]
-    assert CID not in allow.admins
+    assert memory.forgotten.count(CID) == 2  # pre-purge + post-run purge
+    assert CID not in allow.admins and CID not in companion.owners
     assert op.store.recent() == []  # fake alert row deleted
     assert prefs.get(CID) == {"length": "normal", "voice": "auto", "tts": None, "saver": False}
 

@@ -52,15 +52,39 @@ async def _project_route(companion, operator, chat_id: int, text: str) -> tuple[
     return "projectbot:companion", await companion.reply(chat_id, text)
 
 
+async def _purge(cid: int, assistant, *, memory=None, reminders_store=None, prefs=None, operator=None) -> dict:
+    """Remove EVERY trace of the self-test chat id. Runs before the run too: a killed earlier run
+    (v3.60, first live run) may have left a reminder that would fire at a real wall-clock time."""
+    out: dict[str, object] = {}
+    assistant._hist.pop(cid, None)
+    assistant._summary.pop(cid, None)
+    if reminders_store is not None:
+        out["reminders_dropped"] = reminders_store.drop_chat(cid)
+    if memory is not None:
+        out["memories_forgotten"] = await memory.forget_all(chat_id=cid)
+    if prefs is not None:
+        out["prefs_cleared"] = prefs.drop(cid)
+    if operator is not None:
+        cur = operator.store.db.execute("DELETE FROM op_errors WHERE message LIKE 'selftest:%'")
+        operator.store.db.commit()
+        out["fake_alerts_removed"] = cur.rowcount
+    return out
+
+
 async def run_selftest(assistant, *, allowlist=None, companion=None, operator=None, memory=None,
                        reminders_store=None, prefs=None, steps: list[dict] | None = None) -> dict:
     """Run the phrases as the owner, then remove every trace. Returns {results, cleanup, duration_s}."""
     cid = SELFTEST_CHAT_ID
     todo = [(s["phrase"], s.get("via", "main")) for s in steps] if steps else DEFAULT_STEPS
+    pre = await _purge(cid, assistant, memory=memory, reminders_store=reminders_store, prefs=prefs, operator=operator)
     added_owner = False
     if allowlist is not None and cid not in allowlist.admins:
         allowlist.admins.add(cid)
         added_owner = True
+    added_companion = False
+    if companion is not None and cid not in companion.owners:
+        companion.owners.add(cid)  # the project bot has its own owners set: owner there too (live bug, 3:46)
+        added_companion = True
     prev_convlog = assistant.convlog
     assistant.convlog = None  # nothing from the self-test reaches the conversation log (or D1)
     fake_fp = None
@@ -80,21 +104,12 @@ async def run_selftest(assistant, *, allowlist=None, companion=None, operator=No
             except Exception as e:
                 results.append({"phrase": phrase, "via": via, "route": "error", "reply": f"{type(e).__name__}"})
     finally:
-        cleanup: dict[str, object] = {}
         if added_owner and allowlist is not None:
             allowlist.admins.discard(cid)
+        if added_companion and companion is not None:
+            companion.owners.discard(cid)
         assistant.convlog = prev_convlog
-        assistant._hist.pop(cid, None)
-        assistant._summary.pop(cid, None)
-        if reminders_store is not None:
-            cleanup["reminders_dropped"] = reminders_store.drop_chat(cid)
-        if memory is not None:
-            cleanup["memories_forgotten"] = await memory.forget_all(chat_id=cid)
-        if prefs is not None:
-            cleanup["prefs_cleared"] = prefs.drop(cid)
-        if fake_fp is not None and operator is not None:
-            operator.store.db.execute("DELETE FROM op_errors WHERE fp=?", (fake_fp,))
-            operator.store.db.commit()
-            cleanup["fake_alert_removed"] = True
-        cleanup["owner_flag_removed"] = added_owner
+        cleanup = await _purge(cid, assistant, memory=memory, reminders_store=reminders_store, prefs=prefs, operator=operator)
+        cleanup["pre_purge"] = pre
+        cleanup["owner_flags_removed"] = {"allowlist": added_owner, "projectbot": added_companion}
     return {"chat_id": cid, "duration_s": round(time.time() - started, 2), "results": results, "cleanup": cleanup}

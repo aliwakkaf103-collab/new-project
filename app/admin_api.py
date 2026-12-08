@@ -73,20 +73,40 @@ def build_admin_router(token: str, assistant, health, router, escalator, version
             log.warning("admin ask failed: %s", type(e).__name__)
             raise HTTPException(500, "ask failed") from None
 
+    selftest_jobs: dict[str, dict] = {}
+
     @r.post("/selftest")
     async def selftest(body: dict | None = None, authorization: str | None = Header(default=None), x_admin_token: str | None = Header(default=None)):
-        """Run the built-in (or given) phrases through the real skill chains as the owner; no Telegram, full cleanup."""
+        """Start the owner-context self-test as a background job (it outlives any HTTP timeout).
+        Returns {job_id}; poll GET /admin/selftest/{job_id} for {status, result}."""
         auth(authorization, x_admin_token)
+        import asyncio as _asyncio
+        import uuid as _uuid
+
         from app.selftest import run_selftest
-        try:
-            steps = (body or {}).get("steps")
-            out = await run_selftest(assistant, allowlist=allowlist, companion=companion, operator=operator,
-                                     memory=memory, reminders_store=reminders_store, prefs=prefs, steps=steps)
-            out["version"] = version
-            return out
-        except Exception as e:
-            log.warning("admin selftest failed: %s", type(e).__name__)
-            raise HTTPException(500, "selftest failed") from None
+        job_id = _uuid.uuid4().hex[:12]
+        steps = (body or {}).get("steps")
+        selftest_jobs[job_id] = {"status": "running", "result": None}
+
+        async def _run() -> None:
+            try:
+                out = await run_selftest(assistant, allowlist=allowlist, companion=companion, operator=operator,
+                                         memory=memory, reminders_store=reminders_store, prefs=prefs, steps=steps)
+                out["version"] = version
+                selftest_jobs[job_id] = {"status": "done", "result": out}
+            except Exception as e:
+                log.warning("admin selftest failed: %s", type(e).__name__)
+                selftest_jobs[job_id] = {"status": "failed", "result": None}
+        _asyncio.create_task(_run())
+        return {"job_id": job_id, "poll": f"/admin/selftest/{job_id}"}
+
+    @r.get("/selftest/{job_id}")
+    async def selftest_result(job_id: str, authorization: str | None = Header(default=None), x_admin_token: str | None = Header(default=None)):
+        auth(authorization, x_admin_token)
+        job = selftest_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(404, "unknown job")
+        return job
 
     @r.get("/conversations")
     async def conversations(limit: int = 50, chat_id: int | None = None, include_admin: bool = False,

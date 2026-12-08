@@ -77,7 +77,7 @@ class IntentRouter:
     async def classify(self, text: str, recent: list[str] | None = None) -> Intent | None:
         ctx = ("آخر رسائل المستخدم قبل الحالية (للسياق فقط):\n" + "\n".join(f"- {t}" for t in recent) + "\n\nالرسالة الحالية:\n") if recent else ""
         try:
-            c = await self.router.complete_structured([{"role": "system", "content": PROMPT}, {"role": "user", "content": ctx + text}], Intent, kind="fast")
+            c = await self.router.complete_structured([{"role": "system", "content": PROMPT}, {"role": "user", "content": ctx + text}], Intent, kind="fast", use_cache=True)  # repeated phrasing -> cached intent (2.2.5)
         except Exception as e:
             log.warning("intent classify failed: %s", type(e).__name__)
             return None

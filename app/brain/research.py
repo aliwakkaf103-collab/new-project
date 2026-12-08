@@ -57,7 +57,7 @@ class Researcher:
         msgs = [{"role": "system", "content": PLAN_PROMPT.format(today=self.today())},
                 {"role": "user", "content": f"آخر المحادثة:\n{tail or '(بداية)'}\n\nرسالة علي الجديدة:\n{text}"}]
         try:
-            p = await self.router.complete_structured(msgs, Plan, kind="fast")
+            p = await self.router.complete_structured(msgs, Plan, kind="fast", use_cache=True)  # same question + same context -> same plan (2.2.5)
         except Exception as e:  # planner trouble must never block an answer
             log.warning("plan failed: %s", type(e).__name__)
             return Plan()

@@ -14,7 +14,7 @@ class R:
 
     def all_models(self): return []
 
-    async def complete(self, msgs, kind="fast", force=None):
+    async def complete(self, msgs, kind="fast", force=None, use_cache=False):
         self.calls.append(msgs)
         txt = "ملخص: علي سأل عن الذهب" if msgs[0]["role"] == "user" and "لخّص" in msgs[0]["content"] else "تمام"
         return type("Res", (), {"text": txt})()
@@ -89,7 +89,7 @@ async def test_long_context_is_compressed_not_lost():
 
 async def test_compress_failure_still_bounded():
     class Bad(R):
-        async def complete(self, msgs, kind="fast", force=None):
+        async def complete(self, msgs, kind="fast", force=None, use_cache=False):
             if "لخّص" in msgs[0]["content"]:
                 raise RuntimeError("x")
             return await super().complete(msgs, kind, force)

@@ -13,6 +13,8 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
+from app.conversation import normalize_ar
+
 log = logging.getLogger("reminders")
 TZ = ZoneInfo("Asia/Damascus")
 
@@ -89,8 +91,28 @@ class ReminderStore:
         return self.db.execute("SELECT id,chat_id,task,due FROM reminders WHERE sent=0 ORDER BY due").fetchall()
 
 
+AR_DAYS = ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]  # weekday(): Monday=0
+
+# Named weekdays in the message (normalized): bare «احد» is excluded (it also means "someone").
+_WD = [("الاثنين", 0), ("اثنين", 0), ("التنين", 0), ("تنين", 0),
+       ("الثلاثاء", 1), ("ثلاثاء", 1),
+       ("الاربعاء", 2), ("اربعاء", 2),
+       ("الخميس", 3), ("خميس", 3),
+       ("الجمعة", 4), ("الجمعه", 4), ("جمعه", 4),  # normalize_ar turns ة into ه
+       ("السبت", 5), ("سبت", 5),
+       ("الاحد", 6)]
+
+
+def mentioned_weekday(text: str) -> int | None:
+    """The weekday a reminder text names, if it names exactly one (9.1.4: verified by computation, never guessed)."""
+    t = " " + normalize_ar(text) + " "
+    found = {wd for word, wd in _WD if f" {word} " in t}
+    return found.pop() if len(found) == 1 else None
+
+
 def fmt_local(ts: float) -> str:
-    return datetime.fromtimestamp(ts, TZ).strftime("%Y-%m-%d %H:%M")
+    d = datetime.fromtimestamp(ts, TZ)
+    return f"{AR_DAYS[d.weekday()]} {d:%Y-%m-%d %H:%M}"
 
 
 class Reminders:
@@ -127,6 +149,12 @@ class Reminders:
             return None
         if due.timestamp() <= self.clock():
             return "هالوقت فات يا علي، قلي وقت جديد وبحطه فورا."
+        named = mentioned_weekday(text)  # 9.1.4: if علي named a weekday, the parsed date must land on it
+        if named is not None and due.weekday() != named:
+            delta = (named - due.weekday()) % 7 or 7
+            right = due + timedelta(days=delta)
+            return (f"انت قلت «{AR_DAYS[named]}» بس التاريخ اللي فهمته ({fmt_local(due.timestamp())}) مو {AR_DAYS[named]}. "
+                    f"تقصد {fmt_local(right.timestamp())}؟ إذا اي كرر الطلب بـ«{AR_DAYS[named]} الجاي» وبحطه.")
         rep = p.repeat if p.repeat in ("daily", "weekly") else ""
         self.store.add(chat_id, p.task or text, due.timestamp(), rep, p.ask)
         if rep:

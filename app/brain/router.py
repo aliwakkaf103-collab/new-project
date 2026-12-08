@@ -99,6 +99,7 @@ class ModelRouter:
         self._cooldown_until: dict[str, float] = {}
         self._cache: dict[str, Result] = {}
         self._cache_size = cache_size
+        self._scache: dict[str, Any] = {}  # parsed structured outputs (intent, research plans): identical input -> identical answer
         self.timeout_s = timeout_s
         self.usage_calls: dict[str, int] = defaultdict(int)
         self.usage_tokens: dict[str, int] = defaultdict(int)
@@ -219,8 +220,14 @@ class ModelRouter:
         raise AllProvidersFailed(errors)
 
     async def complete_structured(self, messages: list[dict], response_model: type, kind: str = "fast",
-                                  **params: Any):
-        """Standard structured-output call: Instructor on top of the same fallback chain."""
+                                  use_cache: bool = False, **params: Any):
+        """Standard structured-output call: Instructor on top of the same fallback chain.
+        use_cache caches the parsed object by (kind, model, messages): for classifiers/planners with static prompts."""
+        ck = ""
+        if use_cache:
+            ck = self._cache_key(kind + ":" + response_model.__name__, messages)
+            if ck in self._scache:
+                return self._scache[ck]
         chain = self.chains.get(kind, [])
         if not chain:
             raise AllProvidersFailed({"config": "no provider configured for " + kind})
@@ -239,6 +246,10 @@ class ModelRouter:
                 self._cooldown_until[c.key] = self._clock() + self.cooldown_s
                 continue
             self.usage_calls[c.key] += 1
+            if use_cache:
+                if len(self._scache) >= self._cache_size:
+                    self._scache.pop(next(iter(self._scache)))
+                self._scache[ck] = out
             return out
         raise AllProvidersFailed(errors)
 

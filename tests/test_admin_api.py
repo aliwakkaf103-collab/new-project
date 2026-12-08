@@ -73,12 +73,21 @@ def test_selftest_endpoint_requires_token_and_runs():
     assert c.post("/admin/selftest", headers={}).status_code == 401
     r = c.post("/admin/selftest", json={}, headers={"Authorization": f"Bearer {TOKEN}"})
     assert r.status_code == 200 and TOKEN not in r.text
-    j = r.json()
+    job = r.json()
+    assert job["job_id"]
+    import time as _t
+    for _ in range(120):  # background job: poll until done
+        jr = c.get(f"/admin/selftest/{job['job_id']}", headers={"Authorization": f"Bearer {TOKEN}"}).json()
+        if jr["status"] != "running":
+            break
+        _t.sleep(0.5)
+    assert jr["status"] == "done", jr
+    j = jr["result"]
     phrases = [x["phrase"] for x in j["results"]]
     assert "اربط التقويم" in phrases and "خزنتي" in phrases and "شو الحل" in phrases
     by = {x["phrase"]: x for x in j["results"]}
     assert by["اربط التقويم"]["route"].startswith("pre_skill:CalendarSkill")
     assert by["خزنتي"]["route"] == "pre_skill:VaultSkill"
     assert all(x["route"] for x in j["results"])
-    assert j["cleanup"]["owner_flag_removed"] is True
+    assert j["cleanup"]["owner_flags_removed"]["allowlist"] is True
     assert "topsecret" not in r.text and "?t=" not in r.text  # one-time tokens never leak
