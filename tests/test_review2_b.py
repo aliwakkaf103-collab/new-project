@@ -104,12 +104,18 @@ def test_drive_list_phrasings():
         assert LIST_RE.match(phrase), phrase
 
 
-# N8: the connect reply names the Test-users step and the 7-day expiry while the OAuth app is in Testing
-def test_link_reply_mentions_test_users_and_expiry():
+# N8: the connect reply no longer claims Testing mode (consent screen is In production since Dec 9);
+# it still warns about Google's "unverified app" screen, which is separate from Testing status
+def test_link_reply_has_no_testing_claims():
     import asyncio
     from types import SimpleNamespace
 
     from app.gcal import CalendarSkill
-    cal = SimpleNamespace(enabled=True, auth_url=lambda cid: "https://accounts.google.com/o/oauth2/auth?state=" + "s" * 40)
-    out = asyncio.run(CalendarSkill(cal).try_handle(7, "اربط التقويم"))
-    assert "Test users" in out and "7 أيام" in out
+    from app.gdrive import DriveSkill
+    from app.gmail import GmailSkill
+    link = "https://accounts.google.com/o/oauth2/auth?state=" + "s" * 40
+    for cls, trig in ((CalendarSkill, "اربط التقويم"), (GmailSkill, "اربط الإيميل"), (DriveSkill, "اربط درايف")):
+        svc = SimpleNamespace(enabled=True, auth_url=lambda cid: link)
+        out = asyncio.run(cls(svc).try_handle(7, trig))
+        assert out and "Test users" not in out and "7 أيام" not in out and "وضع التجربة" not in out, trig
+        assert "غير مُتحقق منه" in out, trig
