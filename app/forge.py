@@ -379,37 +379,73 @@ class Forge:
         return f"تمام، اعتمدت المهارة {s['name']} ({'مشتركة' if scope == 'shared' else 'خاصة فيك'}). بتشتغل بالصندوق المعزول بكل استدعاء، وبتوقيفها بـ«احذف مهارة {s['name']}» أو «وقف المهارات البرمجية»."
 
     async def draft(self, chat_id: int, text: str) -> str:
+        """Build a draft skill. On a failed gate (static check, bandit, sandbox run, failing tests) the failure is fed
+        back to the model and it tries again, up to 3 drafts, before giving up with a summary (tree 18.1.5 leftover)."""
         if self.sandbox is None:
             return "جاهز ابني الأداة بس الصندوق المعزول (E2B) لسا مو مفعّل، فما بقدر أجربها قبل ما تعتمدها. ما بعتمد شي بلا اختبار."
-        try:
-            d = await self.router.complete_structured([{"role": "system", "content": DRAFT_PROMPT}, {"role": "user", "content": text}], Draft, kind="code")
-        except Exception as e:
-            log.warning("draft failed: %s", type(e).__name__)
-            return "ما قدرت أكتب المسودة هلق، جرّب بعد شوي."
+        messages = [{"role": "system", "content": DRAFT_PROMPT}, {"role": "user", "content": text}]
+        failed: list[str] = []
+        d = None
+        sec = None
+        imports: list[str] = []
+        rows: list[tuple[str, str, bool, str]] = []
+        tests: list[tuple[str, str]] = []
+        res_error: str | None = None
+        for attempt in range(1, 4):
+            try:
+                d = await self.router.complete_structured(messages, Draft, kind="code")
+            except Exception as e:
+                log.warning("draft failed: %s", type(e).__name__)
+                return "ما قدرت أكتب المسودة هلق، جرّب بعد شوي."
+            ok, why, imports = static_check(d.code)
+            tests = list(zip(d.test_inputs[:5], d.expected[:5], strict=False))
+            sec = None
+            reason = None
+            res_error = None
+            if not ok:
+                reason = f"ما عدّت الفحص الأولي ({why})"
+            else:
+                sec = await codecheck.security_issues(d.code)
+                if sec:
+                    reason = f"ما عدّت الفحص الأمني ({sec[0]['id']}: {sec[0]['text'][:80]})"
+                elif len(tests) < 2:
+                    reason = "ما جاء معها اختبارات كافية"
+                else:
+                    res = await self.sandbox.run(d.code, [t_[0] for t_ in tests])
+                    if not res.ok:
+                        res_error = res.error
+                        reason = f"فشلت بالصندوق ({res.error[:120]})"
+                    else:
+                        rows = [(i, o, norm_cmp(e) in norm_cmp(o), e) for (i, e), o in zip(tests, res.outputs, strict=True)]
+                        bad = [f"«{i[:30]}»: متوقع «{e[:30]}» فعلي «{o[:30]}»" for i, o, p, e in rows if not p]
+                        if bad:
+                            reason = "اختبارات ما نجحت: " + "، ".join(bad[:3])
+            if reason is None:
+                break
+            failed.append(f"المحاولة {attempt}: {reason}")
+            messages.append({"role": "user", "content": f"هذه المسودة فشلت وما انقبلت: {reason}. "
+                             "صحّح سبب الفشل بالذات وأعد مسودة كاملة جديدة بنفس الشكل. لا تكرر نفس الغلط."})
+        else:
+            if res_error is not None:
+                sid = self.store.add(re.sub(r"[^a-z0-9_]", "", d.name.lower())[:24] or f"tool_{int(self.clock()) % 100000}",
+                                     d.description, d.code, tests, {"error": res_error}, "drafted", self.clock())
+            elif rows:
+                sid = self.store.add(re.sub(r"[^a-z0-9_]", "", d.name.lower())[:24] or f"tool_{int(self.clock()) % 100000}",
+                                     d.description, d.code, tests, [{"in": i, "out": o, "pass": p, "expected": e} for i, o, p, e in rows],
+                                     "drafted", self.clock())
+            else:
+                sid = None
+            tail = f" آخر مسودة محفوظة رقم {sid} وما بتنعتمد." if sid else ""
+            return "جربت أبنيها 3 مرات وكل مرة طاحت بوابة مختلفة أو نفسها:\n" + "\n".join(failed) + \
+                   f".{tail}\nاطلب بصيغة تانية أو بسّط الفكرة شوي وبعيد المحاولة."
         name = re.sub(r"[^a-z0-9_]", "", d.name.lower())[:24]
         if len(name) < 3 or self.store.by_name(name):
             name = f"tool_{int(self.clock()) % 100000}"
-        ok, why, imports = static_check(d.code)
-        tests = list(zip(d.test_inputs[:5], d.expected[:5], strict=False))
-        sec = await codecheck.security_issues(d.code) if ok else None  # bandit: a second, independent opinion (None = could not run)
-        if ok and sec:
-            return f"المسودة ما عدّت الفحص الأمني ({sec[0]['id']}: {sec[0]['text'][:80]}). ما شغلتها. اطلب بصيغة تانية."
-        if not ok:
-            return f"المسودة ما عدّت الفحص الأولي ({why}). ما شغلتها. اطلب بصيغة تانية."
-        if len(tests) < 2:
-            return "المسودة ما جاء معها اختبارات كافية، ما شغلتها."
-        res = await self.sandbox.run(d.code, [t[0] for t in tests])
-        if not res.ok:
-            sid = self.store.add(name, d.description, d.code, tests, {"error": res.error}, "drafted", self.clock())
-            return f"جربتها بالصندوق وفشلت ({res.error}). المسودة {sid} ما بتنعتمد."
-        rows = [(i, o, norm_cmp(e) in norm_cmp(o), e) for (i, e), o in zip(tests, res.outputs, strict=True)]
-        passed = all(p for _, _, p, _ in rows)
         sid = self.store.add(name, d.description, d.code, tests, [{"in": i, "out": o, "pass": p, "expected": e} for i, o, p, e in rows],
-                             "tested" if passed else "drafted", self.clock())
+                             "tested", self.clock())
         table = "\n".join(f"{'✓' if p else '✗'} «{i[:60]}»\n   المتوقع: «{e[:60]}»\n   الفعلي: «{o[:80]}»" for i, o, p, e in rows)
         facts = ("فحص bandit الأمني: " + ("نظيف" if sec == [] else "ما اشتغل، فاعتمد على قراءتك للكود") + ". "
                  "بتستعمل: " + (", ".join(imports) if imports else "بايثون الأساسي فقط") + ". ما بتوصل للنت ولا للملفات ولا لبياناتك، وبتشتغل بصندوق معزول وتاخد النص تبع الطلب بس.")
-        head = f"جهزت مسودة رقم {sid}: {name}\n{d.description}\n\n{d.explanation.strip()}\n\n{facts}\n\nنتائج الاختبار بالصندوق:\n{table}\n\nالكود:\n{d.code}\n\n"
-        if not passed:
-            return head + "فيه اختبار ما نجح، فما بتنعتمد. (المتوقع من كتابة النموذج وممكن يكون هو الغلطان مو الكود: قارن المتوقع بالفعلي فوق.) اطلب تعديلا أو مسودة جديدة."
+        tries = "" if not failed else f"نجحت من المحاولة {len(failed) + 1} بعد ما صححت: {'؛ '.join(failed)}.\n"
+        head = f"جهزت مسودة رقم {sid}: {name}\n{d.description}\n\n{d.explanation.strip()}\n\n{tries}{facts}\n\nنتائج الاختبار بالصندوق:\n{table}\n\nالكود:\n{d.code}\n\n"
         return head + f"مو لازم تثق باختباراتي: اقرا الكود والنتائج. إذا مناسبة اكتب «اعتمد {sid} خاصة» أو «اعتمد {sid} مشتركة»، أو «ارفض {sid}»."

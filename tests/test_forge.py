@@ -103,7 +103,7 @@ async def test_shared_scope_is_available_to_friends_and_nothing_leaks_but_the_te
 async def test_failed_tests_or_sandbox_errors_can_never_be_approved():
     f, reg, sb = mk(draft(expected=("99", "1", "0")))
     out = await f.try_handle(OWNER, "ابني لي أداة بايثون")
-    assert "✗" in out and "ما بتنعتمد" in out
+    assert "جربت أبنيها 3 مرات" in out and "ما بتنعتمد" in out
     assert "ما في مسودة مجربة" in await f.try_handle(OWNER, "اعتمد 1 خاصة") and reg.allowed(OWNER) == []
 
     class Bad(FakeSandbox):
@@ -265,7 +265,7 @@ async def test_arabic_spelling_and_digit_variants_do_not_fail_a_correct_draft_an
     assert "✗" not in out and "المتوقع:" in out and "الفعلي:" in out
     f2, _, _ = mk(draft(code=code, expected=("7", "7", "7")))
     out2 = await f2.try_handle(OWNER, "ابني لي أداة بايثون تعد الأشخاص")
-    assert "✗" in out2 and "فوق" in out2 and "اعتمد 1" not in out2
+    assert "جربت أبنيها 3 مرات" in out2 and "متوقع" in out2 and "اعتمد 1" not in out2
 
 
 async def test_typo_approval_asks_to_confirm_and_approves_nothing():
@@ -278,3 +278,41 @@ async def test_typo_approval_asks_to_confirm_and_approves_nothing():
     assert "تقصد «اعتمد 1 مشتركة»" in await f.try_handle(OWNER, "عتمديا مشتركه")
     assert "ما في مسودة مجربة رقمها 9" in await f.try_handle(OWNER, "اعتمدي 9")
     assert await f.try_handle(OWNER, "كيفك اليوم") is None and await f.try_handle(OWNER, "اعتماد على النفس مهم بالحياة والشغل") is None
+
+
+class SeqDR(CR):
+    """Returns drafts in order; counts model calls and keeps the messages it saw."""
+
+    def __init__(self, drafts):
+        super().__init__("x")
+        self.drafts = list(drafts)
+        self.calls = 0
+        self.seen: list[list[dict]] = []
+
+    async def complete_structured(self, msgs, model, kind="fast", **k):
+        if model is Draft:
+            self.calls += 1
+            self.seen.append(list(msgs))
+            return self.drafts[min(self.calls - 1, len(self.drafts) - 1)]
+        if model is ToolChoice:
+            return self.choice
+        return await R.complete_structured(self, msgs, model, kind, **k)
+
+
+async def test_builder_retries_with_feedback_and_reports_the_attempt():
+    bad = draft(code="def run(request: str) -> str:\n    import os\n    return 'x'\n")
+    f, reg, sb = mk()
+    r = SeqDR([bad, draft()])
+    f.router = r
+    out = await f.try_handle(OWNER, "ابني لي أداة بايثون")
+    assert r.calls == 2 and "نجحت من المحاولة 2" in out and "اعتمد 1" in out
+    feedback = r.seen[1][-1]["content"]
+    assert "فشلت وما انقبلت" in feedback and "الفحص الأولي" in feedback
+
+
+async def test_builder_stops_at_three_drafts():
+    r = SeqDR([draft(expected=("99", "1", "0"))])
+    f, reg, sb = mk()
+    f.router = r
+    out = await f.try_handle(OWNER, "ابني لي أداة بايثون")
+    assert r.calls == 3 and "جربت أبنيها 3 مرات" in out
