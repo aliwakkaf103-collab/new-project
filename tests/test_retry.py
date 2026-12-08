@@ -37,7 +37,9 @@ async def test_with_backoff_reraises_last_and_respects_transient():
         pass
 
     calls = []
-    async def permanent(): calls.append(1); raise KeyError("permanent")
+    async def permanent():
+        calls.append(1)
+        raise KeyError("permanent")
     try:
         await with_backoff(permanent, tries=3, sleep=_no_sleep,
                            is_transient=lambda e: not isinstance(e, KeyError))
@@ -94,11 +96,8 @@ async def test_backup_retries_with_backoff_before_alerting(tmp_path):
         from app.ops import backup_data
         return backup_data(dd, **k)
 
-    import app.retry as retry_mod
-    orig_sleep = None
     async def no_sleep(s): pass
-    # patch the module-level default sleep by passing through: Health calls with_backoff with default sleep;
-    # instead make delays harmless by monkeypatching asyncio.sleep used inside retry
+    # make the backoff delays harmless by monkeypatching asyncio.sleep used inside retry
     import asyncio
     real = asyncio.sleep
     asyncio.sleep = no_sleep
@@ -111,7 +110,9 @@ async def test_backup_retries_with_backoff_before_alerting(tmp_path):
     assert len(calls) == 3 and h.last_backup_error == ""
 
     calls.clear()
-    def always_fail(dd, **k): calls.append(1); raise OSError("dead")
+    def always_fail(dd, **k):
+        calls.append(1)
+        raise OSError("dead")
     asyncio.sleep = no_sleep
     try:
         h2 = Health(FakeRouter(), str(d), [1], clock=lambda: now[0], disk_fn=lambda p: 50, backup_fn=always_fail)
