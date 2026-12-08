@@ -12,6 +12,7 @@ REVIEWED = {
     "app/capabilities.py": "fixed internal escalation endpoint",
     "app/cfstore.py": "fixed Cloudflare API host",
     "app/gcal.py": "fixed Google API hosts",
+    "app/ghub.py": "fixed api.github.com host, GET only (11.2.4)",
     "app/images.py": "provider-returned image URLs (documented, v3.82)",
     "app/libadd.py": "fixed PyPI/GitHub hosts",
     "app/libwatch.py": "fixed PyPI host",
