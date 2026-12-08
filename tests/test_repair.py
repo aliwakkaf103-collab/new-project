@@ -113,7 +113,8 @@ def _op(repairer):
     return Operator(SimpleNamespace(complete_structured=None), s, Path("."), 5, repairer=repairer), s
 
 
-def test_operator_reports_pr_and_caps_attempts():
+def test_operator_reports_pr_and_caps_attempts(monkeypatch):
+    monkeypatch.setattr("app.freeze.SELF_FIX", True)  # unfrozen in this test: the repair flow is still exercised
     class Rep:
         calls = 0
 
@@ -144,7 +145,8 @@ def test_operator_skips_high_risk_and_env():
         assert asyncio.run(op.try_repair(e, d, send)) == 0
 
 
-def test_operator_escalates_on_failed_repair():
+def test_operator_escalates_on_failed_repair(monkeypatch):
+    monkeypatch.setattr("app.freeze.SELF_FIX", True)
     class Rep:
         async def repair(self, *a):
             return SimpleNamespace(pr_url="", error="فشلت كل المحاولات: x", attempts=3)

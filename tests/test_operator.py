@@ -128,7 +128,8 @@ def test_source_excerpt_reads_app_files():
     assert fingerprint("E", tb, "m 1") == fingerprint("E", tb, "m 2")
 
 
-def test_missing_module_goes_to_libadd_and_records_merged_pr():
+def test_missing_module_goes_to_libadd_and_records_merged_pr(monkeypatch):
+    monkeypatch.setattr("app.freeze.SELF_MERGE", True)  # unfrozen in this test: the machinery itself is still exercised
     s = ErrorStore()
 
     def rl(_):
