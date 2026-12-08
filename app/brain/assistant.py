@@ -53,7 +53,8 @@ class Assistant:
         self.reminders = reminders
         self.skills = list(skills or [])
         self.pre_skills = list(pre_skills or [])
-        self.suggester = None  # set by main: TextLab fuzzy "did you mean" before the model  # run before reminders (e.g. price alerts share the word 'نبهني')
+        self.suggester = None  # set by main: TextLab fuzzy "did you mean" before the model
+        self.agent_loop = None  # set by main: AgentLoop (plan/execute/verify/answer) replaces one-shot try_tool  # run before reminders (e.g. price alerts share the word 'نبهني')
         self._tasks: set = set()
         self.pinned: dict[int, str] = {}  # manual model per chat; empty = automatic router
         self.last_used: dict[int, object] = {}
@@ -212,7 +213,10 @@ class Assistant:
                 out = self._loc(chat_id, CLARIFY)
         elif wants_tool:
             need = m.group(1).strip() if m else text
-            via_tool = await self.tools.try_tool(self.router, chat_id, text) if (self.tools is not None and not fwd) else None
+            via_tool = None
+            if self.tools is not None and not fwd:
+                via_tool = await (self.agent_loop.run(chat_id, text) if self.agent_loop is not None
+                                  else self.tools.try_tool(self.router, chat_id, text))
             if via_tool:
                 h.append({"role": "assistant", "content": via_tool})
                 return self._loc(chat_id, via_tool)
