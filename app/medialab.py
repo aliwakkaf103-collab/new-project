@@ -22,6 +22,27 @@ def wants(caption: str | None) -> bool:
     return bool(caption) and bool(WANTS.search(caption))
 
 
+_encoders: str | None = None
+
+
+async def _mp3_codec() -> str | None:
+    """MP3 encoder this ffmpeg build actually has (libmp3lame/libshine/mp3_mf), or None. Cached."""
+    global _encoders
+    if _encoders is None:
+        try:
+            p = await asyncio.create_subprocess_exec("ffmpeg", "-hide_banner", "-encoders",
+                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            out, _ = await asyncio.wait_for(p.communicate(), timeout=30)
+            _encoders = out.decode(errors="replace")
+        except Exception:
+            _encoders = ""
+    return next((c for c in ("libmp3lame", "libshine", "mp3_mf") if c in _encoders), None)
+
+
+def _mp3_args(codec: str) -> list[str]:
+    return ["-codec:a", codec] + (["-q:a", "4"] if codec == "libmp3lame" else [])
+
+
 async def _ff(args: list[str]) -> tuple[bool, str]:
     try:
         p = await asyncio.create_subprocess_exec("ffmpeg", "-y", *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -68,20 +89,29 @@ async def run(data: bytes, filename: str, caption: str) -> tuple[list[tuple[byte
             return [], "معلومات الملف:\n" + _tags(src)
         m = TRIM.search(caption)
         if re.search(r"قص|اقصى|اقطع|جزء\s*من", caption) and m:
+            codec = await _mp3_codec()
+            if codec is None:
+                return [], "القص بيشتغل، بس الترميز لـ MP3 مو متاح بالنسخة المنشورة (ffmpeg بلا مرمّز MP3). بقدر أعرضلك بيانات الملف هلق."
             out = str(Path(td) / "cut.mp3")
-            ok, err = await _ff(["-i", src, "-ss", m.group(1), "-to", m.group(3), "-vn", "-q:a", "4", out])
+            ok, err = await _ff(["-i", src, "-ss", m.group(1), "-to", m.group(3), "-vn", *_mp3_args(codec), out])
             if ok and Path(out).stat().st_size > 100:
                 return [(Path(out).read_bytes(), "cut.mp3")], f"قصيت الجزء من {m.group(1)} لـ {m.group(3)} وبعتته MP3."
             return [], f"ما قدرت أقص ({err.splitlines()[-1] if err else 'خطأ ffmpeg'}). تأكد من الأوقات بصيغة د:ث مثل «من 0:10 لـ 1:00»."
         if is_video and re.search(r"استخرج|طلع", caption):
+            codec = await _mp3_codec()
+            if codec is None:
+                return [], "استخراج الصوت بيشتغل، بس الترميز لـ MP3 مو متاح بالنسخة المنشورة (ffmpeg بلا مرمّز MP3). بقدر أعرضلك بيانات الملف هلق."
             out = str(Path(td) / "audio.mp3")
-            ok, err = await _ff(["-i", src, "-vn", "-q:a", "4", out])
+            ok, err = await _ff(["-i", src, "-vn", *_mp3_args(codec), out])
             if ok and Path(out).stat().st_size > 100:
                 return [(Path(out).read_bytes(), "audio.mp3")], "استخرجت الصوت من الفيديو وبعتته MP3."
             return [], f"ما قدرت أستخرج الصوت ({err.splitlines()[-1] if err else 'خطأ ffmpeg'})."
         if re.search(r"(حول|حوّل)\w*\s*(لـ?|الى|إلى)?\s*(ام\s*بي\s*3|mp3|صوت)", caption):
+            codec = await _mp3_codec()
+            if codec is None:
+                return [], "التحويل لـ MP3 مو متاح بالنسخة المنشورة: نسخة ffmpeg المثبتة بلا مرمّز MP3 (libmp3lame). سجّلتها، وبقدر هلق أعرضلك بيانات الملف أو أقصه بصيغته الأصلية."
             out = str(Path(td) / "converted.mp3")
-            ok, err = await _ff(["-i", src, "-vn", "-q:a", "4", out])
+            ok, err = await _ff(["-i", src, "-vn", *_mp3_args(codec), out])
             if ok and Path(out).stat().st_size > 100:
                 return [(Path(out).read_bytes(), "converted.mp3")], "حولته لـ MP3."
             return [], f"ما قدرت أحوله ({err.splitlines()[-1] if err else 'خطأ ffmpeg'})."

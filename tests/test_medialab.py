@@ -10,6 +10,16 @@ from app.medialab import MediaLab, wants
 FFMPEG = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not installed")
 
 
+def _has_mp3_encoder() -> bool:
+    if not shutil.which("ffmpeg"):
+        return False
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True)
+    return any(c in r.stdout for c in ("libmp3lame", "libshine", "mp3_mf"))
+
+
+MP3 = pytest.mark.skipif(not _has_mp3_encoder(), reason="no MP3 encoder in this ffmpeg build")
+
+
 def make_wav(seconds=3, rate=8000):
     import io
     buf = io.BytesIO()
@@ -28,6 +38,7 @@ def test_wants_specific():
 
 
 @FFMPEG
+@MP3
 def test_convert_wav_to_mp3_real_ffmpeg():
     pytest.importorskip("mutagen")
     files, note = asyncio.run(MediaLab.run(make_wav(), "a.wav", "حوله لـ mp3"))
@@ -37,6 +48,7 @@ def test_convert_wav_to_mp3_real_ffmpeg():
 
 
 @FFMPEG
+@MP3
 def test_trim_real_ffmpeg(tmp_path):
     files, note = asyncio.run(MediaLab.run(make_wav(4), "a.wav", "قص من 0:01 لـ 0:02"))
     assert files and "0:01" in note and files[0][1] == "cut.mp3"
@@ -67,3 +79,11 @@ def test_missing_ffmpeg_is_a_clear_message_not_a_crash(monkeypatch):
     assert files == [] and "ffmpeg" in note and "مو موجودة" in note and "ما بقدر" not in note
     files, note = asyncio.run(MediaLab.run(make_wav(), "a.wav", "شو بيانات الصوت؟"))
     assert "المدة" in note  # tags still work: mutagen needs no ffmpeg
+
+
+def test_no_mp3_encoder_gives_a_clear_note(monkeypatch):
+    import app.medialab as ml
+    monkeypatch.setattr(ml, "_encoders", "")  # probe found no encoders
+    files, note = asyncio.run(MediaLab.run(make_wav(), "a.wav", "حوله لـ mp3"))
+    assert files == [] and "مرمّز MP3" in note and "سجّلتها" in note
+    monkeypatch.setattr(ml, "_encoders", None)
