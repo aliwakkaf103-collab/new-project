@@ -48,6 +48,10 @@ _GREETING = re.compile(
     re.I)
 # N4: a bare affirmative continues the pending question; it is never a new query and never answered from memory.
 _AFFIRM = re.compile(r"^(اي|أي|اه|آه|نعم|أكيد|اكيد|تمام|اوكي|أوكي|ok|okay|yes|صح|مظبوط|هاي)[!.؟?]*$", re.I)
+# N6: bare references (المشكلة/الموضوع) resolve to the last 1-2 turns, never to the summary or saved memory.
+_REF = re.compile(r"المشكلة|المشكله|هالموضوع|هاد الموضوع|الموضوع\b|هالحكي|هاد الحكي|نفس الشي|شو الحل|كيف احلها|كيف حلها")
+# N6: stale hallucinated fragments (e.g. a truncated Latin draft like "Wor…") never reach the prompt.
+_FRAGMENT = re.compile(r"^[\x00-\x7F]+$")  # pure ASCII/Latin; Arabic facts always pass
 
 log = logging.getLogger("assistant")
 
@@ -178,6 +182,14 @@ class Assistant:
             kind = "deep" if len(text) >= 15 or quoted else "fast"
         await self._compress(chat_id)
         h.append({"role": "user", "content": with_reply_context(text, quoted)})
+        ref_hint = ""
+        prior = h[:-1]
+        if _REF.search(text) and len(text) < 60 and len(prior) >= 2:  # N6: resolve from the last turns, not memory
+            tail = "\n".join(f"{'علي' if m['role'] == 'user' else 'أنت'}: {m['content'][:300]}" for m in prior[-4:])
+            ref_hint = ("\n" + self._loc(chat_id, "رسالة علي الأخيرة فيها إحالة («المشكلة/الموضوع/شو الحل»): قصده موضوع آخر تبادل أو تبادلين بالمحادثة تحديدا. "
+                        "حلّ الإحالة من هالأسطر فقط، ولا تستخدم الملخص ولا المعلومات المحفوظة لتفسيرها:\n") + tail)
+        elif any(m["role"] == "user" and m["content"].strip() == text.strip() for m in prior):  # N6: repeated question
+            ref_hint = ("\n" + self._loc(chat_id, "علي كرر نفس سؤاله حرفيا: جاوب مباشرة وأوضح من المرة الماضية — ممنوع سؤال توضيح ولا التفاف."))
         owner = self.profiles is None or self.profiles.is_owner(chat_id)
         base = self.system_prompt if owner else self.generic_prompt.replace("{name}", self.profiles.who(chat_id))
         bn = self.profiles.bot_name(chat_id) if self.profiles is not None else None
@@ -192,6 +204,7 @@ class Assistant:
             system += "\nملخص ما سبق من هالمحادثة (للسياق):\n" + self._summary[chat_id]
         if self.memory and not _GREETING.match(text.strip()) and not _AFFIRM.match(text.strip()):
             facts = await self.memory.recall(text, chat_id=chat_id)
+            facts = [f for f in facts if not (_FRAGMENT.match(f.strip()) and len(f.split()) <= 3 and not any(c.isdigit() for c in f))]  # N6
             if facts:
                 system += "\n" + self._loc(chat_id, "معلومات محفوظة عن علي") + " (استخدمها إذا لها علاقة، ولا تذكرها إذا ما لزمت):\n- " + "\n- ".join(facts)
         srcs, plan, ctx = [], None, ""
@@ -209,6 +222,7 @@ class Assistant:
                     system += "\n\n" + self._loc(chat_id, "حاولت أبحث وما لقيت مصادر هلق: قل لعلي بصراحة إنك ما قدرت تتأكد وما تجاوب أرقام أو ترتيب من حفظك.")
             if plan.compare:
                 system += "\n" + self._loc(chat_id, COMPARE_NOTE)
+        system += ref_hint
         msgs = [{"role": "system", "content": system}, *h]
         try:
             res = await self.router.complete(msgs, kind=kind, force=force, use_cache=not srcs, **self._mine(chat_id, kind))  # cache plain answers; answers with fresh web sources never cached
