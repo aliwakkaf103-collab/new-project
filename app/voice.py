@@ -211,10 +211,31 @@ async def to_ogg_opus(src: Path, dst: Path) -> None:
         raise RuntimeError(f"ffmpeg failed: {err.decode()[:200]}")
 
 
+LONG_AUDIO_BYTES, SEGMENT_SECONDS, MAX_SEGMENTS = 2_500_000, 300, 12  # ~10 min of Telegram opus; 5-min pieces; ~1 hour cap
+
+
+async def split_audio(data: bytes, mime: str, seconds: int = SEGMENT_SECONDS) -> list[tuple[bytes, str]]:
+    """4.1.4: cut long audio into fixed-length pieces with ffmpeg (stream copy, no re-encode) so each STT call stays small."""
+    import tempfile
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        raise RuntimeError("ffmpeg missing")
+    ext = "ogg" if "ogg" in mime or "opus" in mime else (mime.split("/")[-1] or "ogg")
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d) / f"in.{ext}"
+        src.write_bytes(data)
+        p = await asyncio.create_subprocess_exec(ff, "-loglevel", "error", "-y", "-i", str(src), "-f", "segment", "-segment_time", str(seconds),
+                                                 "-c", "copy", str(Path(d) / f"seg_%03d.{ext}"), stderr=asyncio.subprocess.PIPE)
+        _, err = await p.communicate()
+        if p.returncode != 0:
+            raise RuntimeError(f"ffmpeg split failed: {err.decode()[:200]}")
+        return [(f.read_bytes(), mime) for f in sorted(Path(d).glob(f"seg_*.{ext}"))]
+
+
 class Voice:
     def __init__(self, data_dir: str, api_key: str = "", stt_model: str = "gemini-3.5-flash",
                  stt_fn=None, tts_fn=None, convert_fn=None, voice: str = VOICE,
-                 fallback_stt_fn=None, groq_api_key: str = "", gemini_tts_fn=None):
+                 fallback_stt_fn=None, groq_api_key: str = "", gemini_tts_fn=None, split_fn=None):
         self.dir = Path(data_dir) / "tts_cache"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.api_key, self.stt_model, self.voice = api_key, stt_model, voice
@@ -224,9 +245,27 @@ class Voice:
         self.groq_api_key = groq_api_key
         self.gemini_tts_fn = gemini_tts_fn or (gemini_tts_audio if api_key else None)
         self._gem_down_until = 0.0
+        self.split_fn = split_fn or split_audio
         self.fallback_stt_fn = fallback_stt_fn or (groq_whisper if groq_api_key else None)
 
     async def transcribe(self, data: bytes, mime: str = "audio/ogg", context: str = "") -> str:
+        if len(data) <= LONG_AUDIO_BYTES:
+            return await self._transcribe_one(data, mime, context)
+        try:
+            pieces = (await self.split_fn(data, mime))[:MAX_SEGMENTS]
+        except Exception as e:
+            log.warning("audio split failed (%s), sending whole file", type(e).__name__)
+            return await self._transcribe_one(data, mime, context)
+        if len(pieces) <= 1:
+            return await self._transcribe_one(data, mime, context)
+        texts = []
+        for i, (chunk, cmime) in enumerate(pieces):
+            t = await self._transcribe_one(chunk, cmime, context if i == 0 else "")  # context only helps the opening piece
+            if t and t != "[غير مفهوم]":
+                texts.append(t)
+        return " ".join(texts).strip() or "[غير مفهوم]"
+
+    async def _transcribe_one(self, data: bytes, mime: str = "audio/ogg", context: str = "") -> str:
         try:
             return await (self.stt_fn(data, mime, self.api_key, self.stt_model, context) if context else self.stt_fn(data, mime, self.api_key, self.stt_model))
         except Exception as e:
