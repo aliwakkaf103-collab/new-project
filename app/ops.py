@@ -20,6 +20,12 @@ log = logging.getLogger("ops")
 TZ = ZoneInfo("Asia/Damascus")
 DBS = ("app.db", "mem0_history.db", "prefs.json")
 
+# 2.2.4: warn-before-depletion thresholds per provider, conservative estimates of the free daily limits
+# (checked 9 كانون الأول 2026: OpenRouter :free ~50/day, Gemini flash ~1500/day, Groq ~1000+/day by model;
+# limits shift every few weeks, so these aim low on purpose). The counter is per boot, so after a restart
+# it under-counts the real day and the alert fires early, never late.
+PROVIDER_WARN = {"openrouter": 40, "gemini": 1000, "groq": 800}
+
 
 def backup_data(data_dir: str | Path, keep: int = 7, now: datetime | None = None) -> Path:
     data, now = Path(data_dir), now or datetime.now(TZ)
@@ -106,6 +112,16 @@ class Health:
             out.append(("التخزين", False, "ما قدرت أقرأ مساحة التخزين"))
         lb = latest_backup(self.data_dir)
         age_ok = bool(lb) and (self.clock().date() - datetime.strptime(lb.name, "%Y-%m-%d").date()) <= timedelta(days=1)
+        used_by: dict[str, int] = {}
+        for k, v in (getattr(self.router, "usage_calls", {}) or {}).items():
+            used_by[k.split(":", 1)[0]] = used_by.get(k.split(":", 1)[0], 0) + v
+        provs = {getattr(c, "key", "").split(":", 1)[0]
+                 for chain in (getattr(self.router, "chains", {}) or {}).values() for c in chain}
+        for prov in sorted(provs & set(PROVIDER_WARN)):
+            used, lim = used_by.get(prov, 0), PROVIDER_WARN[prov]
+            out.append((f"حصة {prov}", used < lim,
+                        f"{used} طلب منذ آخر تشغيل (حد التحذير {lim})" if used < lim
+                        else f"{used}/{lim} طلب منذ آخر تشغيل — السلسلة بتتحول تلقائيا للمزودين الباقيين"))
         if self.last_backup_error:
             out.append(("النسخ الاحتياطي", False, "فشل: " + self.last_backup_error))
         else:

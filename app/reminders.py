@@ -70,6 +70,47 @@ def parse_prompt(now: datetime) -> str:
 
 
 CLAIM_HOLD_S = 300  # seconds a claim blocks other workers / retries after a failed send
+SNOOZE_WINDOW_S = 7200  # a «ذكرني بعد 10 دقايق» snoozes the reminder that fired within the last 2 hours
+
+_AR_DIGIT = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+# After normalize_ar (ة->ه, أ->ا): exact duration phrases -> minutes.
+_PHRASE_MIN = {
+    "دقيقه": 1, "دقيقتين": 2, "دقتين": 2, "خمس دقايق": 5, "خمس دقائق": 5, "عشر دقايق": 10, "عشر دقائق": 10,
+    "ربع ساعه": 15, "خمستعشر دقيقه": 15, "تلت ساعه": 20, "عشرين دقيقه": 20,
+    "نص ساعه": 30, "نصف ساعه": 30,
+    "ساعه": 60, "ساعه ونص": 90, "ساعه ونصف": 90, "ساعتين": 120, "يوم": 1440,
+}
+_SNOOZE_RE = re.compile(r"^(?:لو سمحت |ياريت |ممكن )?(?:رجع |عيد )?(?:ذك?رني|فك?رني|نب?هني) بعد (.+)$")
+
+
+def snooze_minutes(text: str) -> int | None:
+    """Minutes for a snooze-only message («ذكرني بعد 10 دقايق» / «رجع ذكرني بعد نص ساعة»), else None.
+    The whole message must be trigger + «بعد» + duration: any extra words mean it is a normal request."""
+    t = re.sub(r"[.!؟?]+$", "", normalize_ar(text)).strip()
+    m = _SNOOZE_RE.match(t)
+    if not m:
+        return None
+    s = re.sub(r"\s+", " ", m.group(1).translate(_AR_DIGIT)).strip()
+    d = re.fullmatch(r"(\d+)\s*(دقيقه|دقايق|دقائق|ساعه|ساعات|يوم|يومين|ايام)", s)
+    if d:
+        n, u = int(d.group(1)), d.group(2)
+        mins = n * (1440 if u in ("يوم", "يومين", "ايام") else 60 if u.startswith("ساع") else 1)
+    else:
+        mins = _PHRASE_MIN.get(s)
+        if mins is None:
+            return None
+    return mins if 1 <= mins <= 1440 else None
+
+
+def ar_duration(mins: int) -> str:
+    """«10 دقايق» / «ساعة» / «ساعتين» / «3 ساعات» / «ساعة ونص» for a duration in minutes."""
+    if mins < 60:
+        return "دقيقة" if mins == 1 else ("دقيقتين" if mins == 2 else f"{mins} دقايق")
+    h, m = divmod(mins, 60)
+    base = "ساعة" if h == 1 else ("ساعتين" if h == 2 else f"{h} ساعات")
+    if m == 0:
+        return base
+    return base + (" ونص" if m == 30 else (" وربع" if m == 15 else f" و{m} دقيقة"))
 
 
 class ReminderStore:
@@ -83,6 +124,8 @@ class ReminderStore:
             (2, add_column_step("reminders", "repeat TEXT DEFAULT ''")),
             (3, add_column_step("reminders", "ask INTEGER DEFAULT 0")),
             (4, add_column_step("reminders", "claimed REAL DEFAULT 0")),  # item 7: atomic claim (redeploy overlap guard)
+            (5, sql_step("""CREATE TABLE IF NOT EXISTS fired(
+                chat_id INTEGER PRIMARY KEY, task TEXT, ts REAL)""")),  # 9.1.3 snooze: last fired reminder per chat
         ])
 
     def add(self, chat_id: int, task: str, due_ts: float, repeat: str = "", ask: bool = False) -> int:
@@ -123,6 +166,17 @@ class ReminderStore:
         cur = self.db.execute("DELETE FROM reminders WHERE chat_id=?", (chat_id,))
         self.db.commit()
         return cur.rowcount
+
+    def note_fired(self, chat_id: int, task: str, ts: float) -> None:
+        """Remember the last delivered reminder of a chat so «ذكرني بعد 10 دقايق» can snooze it."""
+        self.db.execute("INSERT OR REPLACE INTO fired(chat_id,task,ts) VALUES(?,?,?)", (chat_id, task, ts))
+        self.db.commit()
+
+    def last_fired(self, chat_id: int, now_ts: float, window: float = SNOOZE_WINDOW_S) -> str | None:
+        row = self.db.execute("SELECT task, ts FROM fired WHERE chat_id=?", (chat_id,)).fetchone()
+        if not row or now_ts - row[1] > window:
+            return None
+        return row[0]
 
     def mark_sent(self, rid: int) -> None:
         self.db.execute("UPDATE reminders SET sent=1, claimed=0 WHERE id=?", (rid,))
@@ -225,6 +279,15 @@ class Reminders:
             return "تذكيراتك المتكررة:\n" + "\n".join(
                 f"- {t} ({every_ar(m) if (m := every_minutes(rp)) else ('كل أسبوع' if rp == 'weekly' else 'كل يوم')}، الجاي {fmt_local(d)})"
                 for _, t, d, rp in rows)
+        sn = snooze_minutes(text)
+        if sn is not None:
+            fired = self.store.last_fired(chat_id, self.clock())
+            if fired:  # 9.1.3: snooze the reminder that just fired as a new one-shot, series untouched
+                due = self.clock() + sn * 60
+                self.store.add(chat_id, fired, due)
+                return (f"تمام يا علي، برجع ذكّرك: {fired} بعد {ar_duration(sn)} "
+                        f"({fmt_local(due)} بتوقيت دمشق).")
+            # nothing fired recently: fall through, the normal path asks what to remind
         if not self.looks_like_reminder(text):
             return None
         if bare_reminder(text):  # no model call, no invented task: ask what to remind
@@ -291,6 +354,7 @@ class Reminders:
             try:
                 repeat, ask, due = self.store.info(rid)
                 await send(chat_id, f"❓ {task}" if ask else f"⏰ تذكير: {task}")
+                self.store.note_fired(chat_id, task, self.clock())
                 if repeat:  # recurring: next slot in the future, same clock time (Damascus has no DST now)
                     mins = every_minutes(repeat)
                     step = timedelta(minutes=mins) if mins else timedelta(days=7 if repeat == "weekly" else 1)
