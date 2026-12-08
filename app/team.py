@@ -18,6 +18,19 @@ log = logging.getLogger("team")
 TRIGGER = re.compile(r"^\s*(?:فريق|team)\s*[:：]\s*(.+)$", re.I | re.S)
 MAX_JOBS, MAX_CALLS, JOBS_PER_HOUR, CONCURRENCY, MAX_TASK, DEADLINE_S = 3, 8, 2, 3, 3000, 150
 ROLES = {"researcher": "الباحث", "analyst": "المحلل"}
+# 6.3.2: what each worker may touch. reads = which inputs it sees; tools = which capabilities it may call; writes = what it may change.
+# No role writes anywhere (memory, files, accounts, messages): a worker returns text to the coordinator and nothing else.
+PERMS = {
+    "researcher": {"reads": {"task", "search_snippets"}, "tools": {"search"}, "writes": set()},
+    "analyst": {"reads": {"task"}, "tools": set(), "writes": set()},
+    "reviewer": {"reads": {"worker_outputs"}, "tools": set(), "writes": set()},
+}
+
+
+def can_use(role: str, tool: str) -> bool:
+    """Unknown roles and unlisted tools are denied (fail closed)."""
+    return tool in PERMS.get(role, {}).get("tools", set())
+
 
 PLAN = ("أنت منسّق فريق صغير. قسّم طلب المستخدم إلى مهام فرعية مستقلة (من 1 إلى 3). كل مهمة role=researcher "
         "(تحتاج بحثا على الإنترنت ومصادر) أو role=analyst (حساب أو مقارنة أو جدول من معلومات معروفة أو من نص الطلب). "
@@ -84,7 +97,7 @@ class Team:
     async def _work(self, budget: Budget, sem: asyncio.Semaphore, job: SubJob):
         async with sem:
             if job.role == "researcher":
-                srcs = await self.searcher.gather(job.task[:300]) if self.searcher is not None else []
+                srcs = await self.searcher.gather(job.task[:300]) if (self.searcher is not None and can_use(job.role, "search")) else []
                 ctx = "\n\n".join(f"[{i}] {t}\n{b}" for i, (t, _, b) in enumerate(srcs, 1))
                 res = await self._call(budget, RESEARCH if srcs else ANALYST,
                                        f"المهمة: {job.task}\n\nالمقتطفات:\n{ctx}" if srcs else job.task)
