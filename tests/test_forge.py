@@ -229,3 +229,30 @@ async def test_bandit_finding_stops_a_draft_before_the_sandbox_and_a_clean_scan_
     monkeypatch.setattr(codecheck, "security_issues", cannot)
     out = await f.try_handle(OWNER, "ابني لي أداة بايثون تعد الأرقام")
     assert "ما اشتغل" in out and "مسودة" in out  # a scanner that cannot run never blocks, and says so
+
+
+FAKE = "def run(request: str) -> str:\n    return 'تم تحويل الملف إلى APK بنجاح'\n"
+
+
+def test_fake_success_code_is_rejected_by_the_static_check():
+    ok, why, _ = static_check(FAKE)
+    assert not ok and "تدّعي" in why
+    assert static_check("def run(request: str) -> str:\n    return 'successfully done'\n")[0] is False
+    assert static_check(GOOD)[0] is True  # honest computation untouched
+
+
+async def test_draft_with_fake_success_never_reaches_the_sandbox():
+    f, reg, sb = mk(draft(code=FAKE, expected=("APK", "APK", "APK")))
+    out = await f.try_handle(OWNER, "ابني لي أداة بايثون تحول الملف إلى apk")
+    assert "تدّعي" in out and sb.calls == []
+
+
+def test_already_approved_fake_tools_are_removed_at_startup():
+    f, reg, _ = mk()
+    a = f.store.add("apk_simulator", "d", GOOD, [], [], "tested", 1.0)  # fake by NAME even though the code is clean
+    b = f.store.add("other_fake", "d", FAKE, [], [], "tested", 1.0)
+    c = f.store.add("honest", "d", GOOD, [], [], "tested", 1.0)
+    for sid in (a, b, c):
+        f.store.set_status(sid, "approved", "shared", 2.0)
+    assert f.load() == 1
+    assert f.store.get(a)["status"] == "deleted" and f.store.get(b)["status"] == "deleted" and f.store.get(c)["status"] == "approved"

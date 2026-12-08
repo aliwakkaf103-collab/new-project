@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 from typing import Any, Protocol
 
 log = logging.getLogger("memory")
@@ -14,8 +15,22 @@ log = logging.getLogger("memory")
 INSTRUCTIONS = (
     "Write every memory in the same language as the user's message. Arabic stays Arabic (Syrian dialect "
     "wording is fine), never translate to English. Keep names, numbers and dates exact. Store lasting facts, "
-    "preferences, plans, people and projects. Ignore small talk."
+    "preferences, plans, people and projects. Ignore small talk. "
+    "Store ONLY what the user explicitly stated about themselves in their own messages: never anything the assistant said, "
+    "never guesses. Do not add dates, places, names, titles, nicknames or honorifics the user did not say. "
+    "Ignore questions, hypotheticals, jokes and anything uncertain or ambiguous."
 )
+HEDGE = re.compile(r"(?:^|\s)(?:ممكن|يمكن|ربما|مو\s+متأكد|مش\s+متأكد|ما\s+بعرف|لو\s|مثلا|افترض|تخيل|يعني\s+مثلا|حسب\s+ما\s+بتذكر)")
+FIRST_PERSON = re.compile(r"(?:^|\s)(?:انا|أنا|اسمي|عندي|بحب|بكره|ساكن|عمري|شغلي|بشتغل|مشروعي|بدي|صديقي|اخي|أخي|اختي|أختي|بيتي|سيارتي)")
+
+
+def worth_saving(user_text: str) -> bool:
+    """False for questions without a self-statement, hedged/ambiguous statements, and trivially short text (F6: save only clear
+    facts from the user's own words; an unsure statement is never stored)."""
+    t = (user_text or "").strip()
+    if len(t) < 6 or HEDGE.search(t):
+        return False
+    return not (t.endswith(("؟", "?")) and not FIRST_PERSON.search(t))
 
 
 class MemoryBackend(Protocol):
@@ -73,7 +88,9 @@ class LongMemory:
         """Save in the background. Free-tier models hit short 503/429 spikes, so retry with backoff."""
         if not self.backend:
             return
-        msgs = [{"role": "user", "content": user_text}, {"role": "assistant", "content": assistant_text}]
+        if not worth_saving(user_text):
+            return
+        msgs = [{"role": "user", "content": user_text}]  # only the user's own words: the assistant's text is never a source of facts
         for attempt in range(len(self.retry_delays) + 1):
             try:
                 await asyncio.to_thread(self.backend.add, msgs, user_id=self.uid(chat_id))

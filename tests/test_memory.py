@@ -65,13 +65,13 @@ async def test_remember_retries_then_succeeds():
             super().add(messages, **kw)
 
     b = Flaky()
-    await LongMemory(b, retry_delays=(0, 0)).remember("a", "b")
+    await LongMemory(b, retry_delays=(0, 0)).remember("اسمي سامر وعندي مشروع", "b")
     assert Flaky.n == 3 and len(b.added) == 1
 
 
 async def test_remember_gives_up_quietly():
     b = FakeBackend(fail=True)
-    await LongMemory(b, retry_delays=(0, 0)).remember("a", "b")
+    await LongMemory(b, retry_delays=(0, 0)).remember("اسمي سامر وعندي مشروع", "b")
 
 
 async def test_model_not_found_is_not_retried():
@@ -82,7 +82,7 @@ async def test_model_not_found_is_not_retried():
             NotFound.n += 1
             raise RuntimeError("LLM extraction failed: 404 NOT_FOUND models/x is not found")
 
-    await LongMemory(NotFound(), retry_delays=(0, 0)).remember("a", "b")
+    await LongMemory(NotFound(), retry_delays=(0, 0)).remember("اسمي سامر وعندي مشروع", "b")
     assert NotFound.n == 1
 
 
@@ -129,3 +129,23 @@ async def test_two_users_memories_never_leak_and_owner_keeps_old_space():
     assert await m.forget_all(chat_id=222) == 0 and len(await m.list_all(chat_id=333)) == 1
     assert await m.forget_all(chat_id=333) == 1 and len(await m.list_all(chat_id=7699273772)) == 1
     assert m.uid(9_000_000_001) not in (m.uid(7699273772), m.uid(222))  # admin API chats get their own space
+
+
+async def test_only_the_users_words_are_saved_never_the_assistants():
+    from app.memory import worth_saving
+    seen = []
+
+    class B:
+        def add(self, messages, **kw):
+            seen.append(messages)
+
+        def get_all(self, **kw):
+            return []
+    m = LongMemory(B(), retry_delays=(0, 0))
+    await m.remember("أنا ساكن بحلب وبشتغل مهندس", "تشرفنا يا أبو العُلا، هاد من 2019")
+    assert seen == [[{"role": "user", "content": "أنا ساكن بحلب وبشتغل مهندس"}]]  # no assistant text, so no invented honorific or date
+    for t in ["ممكن أسافر الشهر الجاي", "شو أحسن لابتوب؟", "اه", "لو كنت غني بشتري بيت"]:
+        assert not worth_saving(t)
+    assert worth_saving("بحب القهوة بدون سكر") and worth_saving("اسمي سامر؟ لا، اسمي علي؟")
+    await m.remember("ممكن أسافر الشهر الجاي", "تمام")
+    assert len(seen) == 1  # the hedged statement was not stored

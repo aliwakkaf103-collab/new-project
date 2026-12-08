@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from app.brain.picker import describe_last
 from app.brain.picker import parse as parse_pick
-from app.brain.research import COMPARE_NOTE, critique
+from app.brain.research import COMPARE_NOTE, INSUFFICIENT, critique
 from app.brain.router import AllProvidersFailed, ModelRouter
 from app.capabilities import (
     CLARIFY,
@@ -28,6 +28,7 @@ from app.capabilities import (
 )
 from app.conversation import LENGTH_RULES, with_reply_context
 from app.digest import FWD_PREFIX
+from app.guard import NO_PROMISE, clean_script, has_promise, strip_opener, strip_promise_sentences
 from app.memory import LongMemory
 from app.persona import GENERIC_PERSONA
 from app.tools.search import links_text
@@ -115,6 +116,7 @@ class Assistant:
                 return self._pick_reply(chat_id, cmd)
         self.router.last = None
         out = await self._reply(chat_id, text, kind, force, quoted)
+        out = clean_script(text, strip_opener(out))  # F1 openers, F10 stray foreign-script runs
         if self.convlog is not None:
             self.convlog.add(chat_id, text, out)
         used = self.router.last
@@ -200,6 +202,19 @@ class Assistant:
             if self.escalator:
                 gk, _rid = await self.escalator.gap(chat_id, text, need)
             out = self._loc(chat_id, {"new": WARM_REPLY, "repeat": REPEAT_REPLY, "reopened": REOPEN_REPLY}[gk])
+        if srcs and INSUFFICIENT.search(out):  # irrelevant results: never show "snippets not enough" plus a source list
+            srcs = []
+            try:
+                out = (await self.router.complete([{"role": "system", "content": system.replace(ctx, "")}, *h], kind=kind, force=force, **self._mine(chat_id, kind))).text
+            except AllProvidersFailed:
+                out = self._loc(chat_id, CLARIFY)
+        if not wants_tool and has_promise(out):  # F1: a plain answer may not promise later work that nothing started
+            try:
+                out = (await self.router.complete([*msgs, {"role": "assistant", "content": out}, {"role": "system", "content": NO_PROMISE}], kind=kind, force=force, **self._mine(chat_id, kind))).text
+            except AllProvidersFailed:
+                pass
+            if has_promise(out):
+                out = strip_promise_sentences(out)
         if plan is not None and plan.deep_check and not wants_tool and out not in (self._loc(chat_id, CLARIFY), self._loc(chat_id, FAIL_TEXT)):
             out = await critique(self.router, text, out, ctx)
         h.append({"role": "assistant", "content": out})

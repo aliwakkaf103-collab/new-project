@@ -50,7 +50,7 @@ class SearchSkill:
         self.search_fn = search_fn or _ddg
 
     def matches(self, text: str) -> bool:
-        return bool(SEARCH_RE.search(text))
+        return bool(SEARCH_RE.search(text)) and not re.search(r"حلقة\s*(?:ال)?بحث|ورقة\s*بحث|بحث\s*(?:علمي|مدرسي|جامعي)", text)
 
     async def find(self, q: str) -> list[dict]:
         """ONE search call (a second one right after often comes back empty from rate limits); retried once after a pause."""
