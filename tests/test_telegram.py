@@ -141,3 +141,27 @@ def test_app_starts_with_lifespan_and_background_loops(tmp_path):
             assert not any(t.done() and t.exception() for t in created if t.done() and not t.cancelled())
     finally:
         asyncio.create_task = real
+
+
+def test_split_never_cuts_a_url():
+    url = "https://accounts.google.com/o/oauth2/auth?client_id=x&state=" + "s" * 200
+    text = "شرح طويل " + "كلمة " * 900 + "\n\n" + url + "\n\nملاحظة أخيرة " + "نص " * 300
+    for chunk in split_message(text):
+        assert "http" not in chunk or url in chunk, f"URL cut: ...{chunk[-80:]}"
+    assert any(url in c for c in split_message(text))  # the URL arrives whole
+
+
+def test_url_longer_than_the_limit_stands_alone():
+    url = "https://example.com/" + "x" * 5000
+    parts = split_message("مقدمة قصيرة " + url + " خاتمة قصيرة")
+    assert any(url in p for p in parts)
+
+
+def test_oauth_link_is_its_own_paragraph():
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.gcal import CalendarSkill
+    cal = SimpleNamespace(enabled=True, auth_url=lambda cid: "https://accounts.google.com/o/oauth2/auth?state=" + "s" * 40)
+    out = asyncio.run(CalendarSkill(cal).try_handle(7, "اربط التقويم"))
+    assert "\n\nhttps://accounts.google.com" in out

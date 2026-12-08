@@ -86,7 +86,7 @@ def test_selftest_endpoint_requires_token_and_runs():
     phrases = [x["phrase"] for x in j["results"]]
     assert "اربط التقويم" in phrases and "خزنتي" in phrases and "شو الحل" in phrases
     by = {x["phrase"]: x for x in j["results"]}
-    assert by["اربط التقويم"]["route"].startswith("pre_skill:CalendarSkill")
+    assert by["اربط التقويم"]["route"].startswith(("pre_skill:ConnectSkill", "pre_skill:CalendarSkill"))  # N2: ConnectSkill routes it to the calendar skill
     assert by["خزنتي"]["route"] == "pre_skill:VaultSkill"
     assert all(x["route"] for x in j["results"])
     assert j["cleanup"]["owner_flags_removed"]["allowlist"] is True
