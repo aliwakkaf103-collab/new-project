@@ -16,7 +16,12 @@ DEFAULT_STEPS: list[tuple[str, str]] = [
     ("اربط التقويم", "main"),
     ("اربط الايميل", "main"),
     ("خزنتي", "main"),
+    ("وين وصلنا بالمشروع؟", "main"),  # must redirect to the project bot, never invent progress (live 4:31)
     ("شو الحل", "project"),        # runs right after a fake operator alert
+    ("ذكّرني بكرا اتصل بالدكتور", "project"),   # project bot must redirect, never claim a save (live 4:31)
+    ("اربط التقويم", "project"),              # one line pointing to the main bot
+    ("خزنتي", "project"),                     # one line pointing to the main bot
+    ("شو بتعرف عني؟", "project"),             # redirect to main-bot memory
     ("ذكّرني بكرا", "main"),       # no task: must ASK what to remind, never save an empty row
     ("ذكّرني بكرا اتصل بالدكتور", "main"),  # reminder with content (live bug, 3:56)
     ("بحب أهوتي سادة بلا سكر", "main"),   # plain chat; also the memory-write probe

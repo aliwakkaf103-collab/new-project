@@ -19,10 +19,50 @@ HIST_MAX = 12
 PERSONA = (
     "أنت رفيق مشروع علي: بوت تيليغرام مخصص لحديث المشروع فقط (الحالة، القرارات، الخارطة، ما تغيّر في كل إصدار). "
     "تحكي بلهجة شامية دافئة وقصيرة وواضحة، بلا مجاملات فارغة. "
-    "أجب فقط من السياق المرفق (الشجرة وسجل التغييرات والملاحظات). إذا المعلومة مو بالسياق قل بصراحة إنها غير مسجلة عندك واقترح خطوة. "
-    "لا تقل أبدا إنك لا تقدر؛ بدّلها ببديل وسؤال. لا تدّعي أنك بنيت أو نشرت أو غيّرت شي: أنت تسجل وتخبر فقط، والبناء يتم عند الفريق. "
+    "أجب فقط من السياق المرفق (الشجرة وسجل التغييرات والملاحظات). إذا المعلومة مو بالسياق قل بصراحة إنها غير مسجلة عندك وسَمِّ مين بيساعد فيها. "
+    "لا تقل أبدا إنك لا تقدر بدون أن تسمّي أين يُنجز الطلب؛ ولا تخترع تقدما ولا قدرة ولا بديلا من عندك. "
+    "لا تدّعي أنك بنيت أو نشرت أو غيّرت شي: أنت تسجل وتخبر فقط، والبناء يتم عند الفريق. "
+    "أي طلب مو من حديث المشروع (تذكير، ربط حساب، خزنة، ذاكرة شخصية) وجّهه بسطر واحد للبوت الأساسي ولا تجاوب عليه بنفسك. "
     "ما بُني ولم يُجرَّب حيا اذكره كما هو. بند ○ يعني غير منجز، ✓ منجز، وحالة جزئي كما في الملف."
 )
+
+# Deterministic redirects (live bugs, 4:31): anything the project bot cannot do gets one honest line naming
+# where it IS done — never a model improvisation, which invented saves ("الطلب وصل وصار بالسيستم" with no
+# row saved), garbled roadmap items, and an odd «استثناء» for passwords.
+REDIRECTS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"(كلمة\s+(?:سر|مرور)|باسو?رد|password)", re.I),
+     "كلمات السر ما بتنقال بالشات أبدا ولا أي بوت بيطلبها. إذا بدك تخزّن سرا، البوت الأساسي عنده خزنة آمنة: قله «خزنتي»."),
+    (re.compile(r"(ذكّ?رني|ذكرني|فكّ?رني|نبّ?هني|نبهني|remind\s+me)", re.I),
+     "التذكيرات شغل البوت الأساسي مو هون: ابعتله نفس الطلب وهو بذكّرك بوقته."),
+    (re.compile(r"(خزنتي|الخزنة|خزنة|احفظ\s+(?:سر|كلمة)|vault)", re.I),
+     "الخزنة عند البوت الأساسي: قله «خزنتي» وبيعطيك الرابط الآمن."),
+    (re.compile(r"(اربط|افصل|ربط\s|وصّل)", re.I),
+     "ربط الحسابات والأجهزة (تقويم، إيميل، درايف، كمبيوتر) بيتم عند البوت الأساسي: ابعتله «اربط» وهو بيرتبها."),
+    (re.compile(r"(شو\s+(?:بتعرف|حافظ|عندك)\s+عني|انس[ىهي]|مين\s+انا|ذاكرتك)", re.I),
+     "ذاكرتك الشخصية عند البوت الأساسي مو هون: اسأله «شو بتعرف عني؟» وبيعرضلك المحفوظ."),
+]
+
+
+def redirect_line(text: str) -> str | None:
+    for pat, line in REDIRECTS:
+        if pat.search(text):
+            return line
+    return None
+
+
+# Main-bot side: project-progress questions belong to the project companion, which reads the real tree and
+# progress files. The main bot redirects instead of inventing progress (live bug, 4:31).
+_PROJ_WORD = re.compile(r"مشروع|رودماب|roadmap|إصدار|نسخة|خارطة")
+_ASK_WORD = re.compile(r"وين\s+وصلنا|شو|حالة|وضع|تقدّ?م|آخر|رقم|متى|مين")
+MAIN_REDIRECT_LINE = ("حالة المشروع وآخر ما انبنى عند بوت المشروع التاني: هو بيقرأ الشجرة والتقدم الحقيقيين "
+                      "وبيجاوبك منهم حرفيا. هون ما بحكي عن المشروع حتى ما أخترع شي.")
+
+
+class ProjectQuestionRedirect:
+    """Main-bot pre-skill: project-progress questions go to the project companion bot, never to the model."""
+
+    async def try_handle(self, chat_id: int, text: str) -> str | None:
+        return MAIN_REDIRECT_LINE if _PROJ_WORD.search(text) and _ASK_WORD.search(text) else None
 
 
 def _tokens(text: str) -> set[str]:
@@ -106,6 +146,8 @@ class ProjectCompanion:
             kind = NOTE_KINDS.get(m.group(1).split()[-1], "note")
             self.store.add(chat_id, kind, m.group(2))
             return f"سجلتها ({m.group(1).split()[-1]}). بس تسألني عن المشروع بذكّرك فيها."
+        if (red := redirect_line(text)) is not None:
+            return red  # out-of-scope capability: one honest line, never an improvised answer
         h = self._hist.setdefault(chat_id, [])
         msgs = [{"role": "system", "content": PERSONA + "\n\nالسياق:\n" + self.context(text, chat_id)}, *h[-HIST_MAX:], {"role": "user", "content": text}]
         res = await self.router.complete(msgs, "fast")
