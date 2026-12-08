@@ -226,6 +226,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
             if images is not None and images.wants_generation(merged):
                 img, note = await images.generate(merged)
                 if img:
+                    if getattr(assistant, "prefs", None) and assistant.prefs.get(m.chat.id)["saver"]:
+                        from app.images import shrink
+                        img = await asyncio.to_thread(shrink, img)
                     await m.answer_photo(BufferedInputFile(img, filename="image.jpg"), caption=note)
                     return
                 answer = note

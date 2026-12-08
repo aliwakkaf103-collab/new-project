@@ -55,12 +55,12 @@ async def test_prefs_commands_persist(tmp_path):
     sk = PrefSkill(st)
     assert "مختصرة" in await sk.try_handle(1, "جاوبني مختصر")
     assert "صوت" in await sk.try_handle(1, "لا تبعتلي صوت")
-    assert PrefStore(str(tmp_path / "p.json")).get(1) == {"length": "short", "voice": "never", "tts": None}
+    assert PrefStore(str(tmp_path / "p.json")).get(1) == {"length": "short", "voice": "never", "tts": None, "saver": False}
     await sk.try_handle(1, "فَصّل أكثر بردودك")
     assert st.get(1)["length"] == "detailed"
     await sk.try_handle(1, "رد بالصوت دايما")
     assert st.get(1)["voice"] == "always"
-    assert st.get(2) == {"length": "normal", "voice": "auto", "tts": None}
+    assert st.get(2) == {"length": "normal", "voice": "auto", "tts": None, "saver": False}
     assert await sk.try_handle(1, "شو سعر الذهب اليوم وكمان جاوبني بالتفصيل عن كل شي بالسوق العالمي وتأثير الفائدة على الاسعار كلها") is None
     assert await sk.try_handle(1, "كيفك") is None
 

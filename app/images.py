@@ -90,6 +90,19 @@ def apply_edit(data: bytes, ops: dict) -> tuple[bytes, str, str]:
     return buf.getvalue(), f"edited.{ext}", "، ".join(done) or "ما في تعديل مطلوب واضح"
 
 
+def shrink(data: bytes, side: int = 640, quality: int = 65) -> bytes:
+    """Data-saver: a smaller JPEG for slow connections. Returns the input when it cannot be read."""
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(data)).convert("RGB")
+        im.thumbnail((side, side))
+        b = io.BytesIO()
+        im.save(b, format="JPEG", quality=quality, optimize=True)
+        return b.getvalue() if len(b.getvalue()) < len(data) else data
+    except Exception:
+        return data
+
+
 class Images:
     def __init__(self, router, client: httpx.AsyncClient | None = None):
         self.router, self.client = router, client

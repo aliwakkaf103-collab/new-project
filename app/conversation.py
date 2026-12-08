@@ -73,7 +73,7 @@ class PrefStore:
             pass
 
     def get(self, chat_id: int) -> dict:
-        return {"length": "normal", "voice": "auto", "tts": None, **self._d.get(str(chat_id), {})}
+        return {"length": "normal", "voice": "auto", "tts": None, "saver": False, **self._d.get(str(chat_id), {})}
 
     def set(self, chat_id: int, **kw) -> None:
         self._d.setdefault(str(chat_id), {}).update(kw)
@@ -154,6 +154,10 @@ def pick_voice(t: str) -> tuple[str, str] | None:
     return None
 
 
+_SAVER_ON = _p(r"(وضع|شغل\w*|فعل\w*)\s*(ال)?(توفير\s*(ال)?(بيانات|داتا|نت|انترنت)|سيفر)|وفر\s*(علي|لي)?\s*(ال)?(داتا|نت|انترنت|بيانات)|النت\s*(عندي\s*)?(ضعيف|بطيء|بطيئ)|data\s*saver")
+_SAVER_OFF = _p(r"(وقف|اطفي|الغي|الغ[يى]|ايقاف|رجع)\w*\s*(وضع\s*)?(ال)?(توفير\s*(ال)?(بيانات|داتا|نت|انترنت)|سيفر)|النت\s*(رجع|صار)\s*(تمام|منيح|قوي)|data\s*saver\s*off")
+
+
 class PrefSkill:
     def __init__(self, store: PrefStore):
         self.store = store
@@ -162,6 +166,16 @@ class PrefSkill:
         t = normalize_ar(text.strip())
         if len(t) > 80:
             return None
+        if _SAVER_ON.search(t):
+            cur = self.store.get(chat_id)
+            if not cur["saver"]:  # remember what to restore
+                self.store.set(chat_id, saver=True, before={"voice": cur["voice"], "length": cur["length"]})
+            self.store.set(chat_id, voice="never", length="short")
+            return "شغلت وضع توفير البيانات: ردود نصية قصيرة بدون صوت، والصور اللي برسمها بتنضغط. قولي «وقف توفير البيانات» وبرجع كل شي متل ما كان."
+        if _SAVER_OFF.search(t) and self.store.get(chat_id)["saver"]:
+            before = self.store.get(chat_id).get("before") or {}
+            self.store.set(chat_id, saver=False, voice=before.get("voice", "auto"), length=before.get("length", "normal"))
+            return "رجعت الردود لوضعها العادي (الصوت وطول الرد متل ما كانوا)."
         for pat, change, reply in _MODE_RULES:
             if pat.search(t):
                 self.store.set(chat_id, **change)
