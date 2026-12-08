@@ -23,6 +23,26 @@ TRIGGER = re.compile(r"(ذكّ?رني|ذكرني|فكّ?رني|نبّ?هني|ن�
 CANCEL_REC = re.compile(r"(الغي|ألغي|الغ|وقف|شيل|امسح|cancel|stop)\s*.*(المتكرر|التكرار|الدورية|الأسبوعية|الاسبوعية|recurring)", re.I)
 LIST_REC = re.compile(r"(شو|وين|اعرض|عرض|show|list)\s*.*(المتكررة|الدورية|recurring)", re.I)
 
+CLARIFY_TASK = "ذكّرك بشو يا علي؟ احكيلي شو بدك ياني فكّرك فيه وبحطه فورا."
+# Time-only words: a message that is trigger + these and nothing else is a BARE reminder request.
+_TIME_ONLY = re.compile(
+    r"(?:بكرا|بكرة|بعد\s+بكرا|اليوم|هلأ|هلا|هلق|الصبح|صباحا|المسا|مساء|العشية|الليلة|الليل|الظهر|الضهر|العصر|الفجر|"
+    r"الساعة\s*[0-9٠-٩]{1,2}(?:\s*و\s*(?:نص|نصف|ربع|تله|تلت|ثلث))?(?:\s*(?:الصبح|صباحا|المسا|مساء|الظهر|العصر|الليل))?|"
+    r"بعد\s+(?:ساعة|ساعتين|ربع\s*ساعة|نص\s*ساعة|نصف\s*ساعة|شوي|شوية|دقيقة|دقيقتين|دقايق|[0-9٠-٩]+\s*(?:دقيقة|دقايق|ساعة|ساعات|يوم|يومين|أيام|ايام)))",
+    re.I)
+_DAY_ONLY = re.compile(r"(?:ال)?(?:احد|أحد|اثنين|تنين|اثنان|ثلاثاء?|اربعاء?|أربعاء?|خميس|جمعه|جمعة|سبت)(?:\s+الجاي(?:ة)?)?")
+
+
+def bare_reminder(text: str) -> bool:
+    """True when the message is trigger + time words only («ذكّرني بكرا», «فكرني الساعة ٩»): no task to
+    save and no reason to call the model — the fast model once invented a task («الساعة ٩ أتصل بماما»,
+    live 4:06) and the fuzzy suggester then echoed it. Bare requests get the plain question, deterministically."""
+    t = TRIGGER.sub(" ", text)
+    t = _TIME_ONLY.sub(" ", t)
+    t = _DAY_ONLY.sub(" ", t)
+    t = re.sub(r"[^\w]+", " ", t)  # punctuation and ؟
+    return len(t.strip()) < 3
+
 
 class ParsedReminder(BaseModel):
     is_reminder: bool = Field(description="true only if the user asks to be reminded of something at a time")
@@ -134,6 +154,8 @@ class Reminders:
             return "تذكيراتك المتكررة:\n" + "\n".join(f"- {t} ({'كل أسبوع' if rp == 'weekly' else 'كل يوم'}، الجاي {fmt_local(d)})" for _, t, d, rp in rows)
         if not self.looks_like_reminder(text):
             return None
+        if bare_reminder(text):  # no model call, no invented task: ask what to remind
+            return CLARIFY_TASK
         now = datetime.fromtimestamp(self.clock(), TZ)
         try:
             p = await self.router.complete_structured(
@@ -153,7 +175,7 @@ class Reminders:
         # Empty task ("ذكّرني بكرا" and nothing else): ask what to remind, never save an empty row (live bug, 3:56).
         # A short task that still carries the trigger words is the model echoing the request, not a task.
         if not task or (len(task) <= 25 and TRIGGER.search(task)):
-            return "ذكّرك بشو يا علي؟ احكيلي شو بدك ياني فكّرك فيه وبحطه فورا."
+            return CLARIFY_TASK
         named = mentioned_weekday(text)  # 9.1.4: if علي named a weekday, the parsed date must land on it
         if named is not None and due.weekday() != named:
             delta = (named - due.weekday()) % 7 or 7

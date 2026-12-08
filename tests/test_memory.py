@@ -91,6 +91,80 @@ def test_mem0_defaults_are_concrete_ids():
     assert "latest" not in Settings(_env_file=None).mem0_llm_model
 
 
+async def test_explicit_preference_stored_verbatim_and_verified():
+    """Live miss (3:56): an explicit «بحب …» pref went through mem0's LLM extraction, which can drop it.
+    Explicit prefs now store verbatim (infer=False) and the write is verified retrievable."""
+    class B(FakeBackend):
+        def get_all(self, **kw):
+            return {"results": [{"id": "1", "memory": "بحب أهوتي سادة بلا سكر", "created_at": "2026-12-08"}]}
+
+    b = B()
+    await LongMemory(b, retry_delays=(0, 0)).remember("بحب أهوتي سادة بلا سكر", "b", chat_id=5)
+    assert b.added and b.added[0][1].get("infer") is False and b.added[0][1]["user_id"] == "tg:5"
+
+
+async def test_non_preference_still_uses_llm_extraction():
+    b = FakeBackend()
+    await LongMemory(b, retry_delays=(0, 0)).remember("اسمي سامر وعندي مشروع", "b")
+    assert b.added and "infer" not in b.added[0][1]
+
+
+async def test_preference_verify_flags_a_missing_write(caplog):
+    import logging
+    m = LongMemory(FakeBackend(), retry_delays=(0,))  # FakeBackend has no get_all: reads fail -> []
+    with caplog.at_level(logging.ERROR, logger="memory"):
+        ok = await m._verify_stored("tg:1", "بحب أهوتي سادة", tries=2, gap=0)
+    assert ok is False and "not retrievable" in caplog.text
+
+
+async def test_drain_memory_waits_for_background_write():
+    """The self-test drains before the recall probe so the write cannot race it (live miss, 3:56)."""
+    b = FakeBackend()
+    a, _ = assistant(LongMemory(b))
+    assert await a.reply(1, "اسمي سامر وعندي مشروع") == "تمام"
+    await a.drain_memory()
+    assert b.added and not [t for t in a._tasks if not t.done()]
+
+
+class Store:
+    """Fake mem0 with real rows, so conflict behaviour is observable."""
+
+    def __init__(self):
+        self.rows, self.deleted = [], []
+
+    def add(self, messages, **kw):
+        self.rows.append({"id": str(len(self.rows) + 1), "memory": messages[0]["content"], "created_at": "2026-12-08"})
+
+    def get_all(self, **kw):
+        return {"results": list(self.rows)}
+
+    def delete(self, mid):
+        self.deleted.append(mid)
+        self.rows = [r for r in self.rows if r["id"] != mid]
+
+    def search(self, query, **kw):
+        return {"results": list(self.rows)}
+
+
+async def test_conflicting_preference_both_kept_our_layer_deletes_nothing():
+    """5.2.2: a newer conflicting pref is stored BESIDE the old one — our glue never deletes a
+    non-identical memory; precedence at recall is mem0's job (live conflict resolution stays untested)."""
+    b = Store()
+    m = LongMemory(b, retry_delays=(0,))
+    await m.remember("بحب أهوتي سادة بلا سكر", "x", chat_id=1)
+    await m.remember("بحب أهوتي بالحليب", "x", chat_id=1)
+    assert [r["memory"] for r in b.rows] == ["بحب أهوتي سادة بلا سكر", "بحب أهوتي بالحليب"]
+    assert b.deleted == []
+
+
+async def test_exact_repeat_is_deduped_keeping_the_first():
+    b = Store()
+    m = LongMemory(b, retry_delays=(0,))
+    await m.remember("بحب أهوتي سادة بلا سكر", "x", chat_id=1)
+    await m.remember("بحب أهوتي سادة بلا سكر", "x", chat_id=1)
+    assert [r["memory"] for r in b.rows] == ["بحب أهوتي سادة بلا سكر"] and b.deleted == ["2"]
+
+
 class SpaceBackend:
     """Fake mem0 that honours user_id like the real one."""
     def __init__(self):

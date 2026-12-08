@@ -58,7 +58,7 @@ async def test_recurring_is_per_user_and_daily_remind_style():
 
 async def test_one_off_reminders_unchanged_by_migration():
     r, clock = make(ParsedReminder(is_reminder=True, task="x", due_iso=(datetime.fromtimestamp(NOW + 60, TZ)).isoformat()))
-    await r.try_handle(1, "ذكرني بعد دقيقة")
+    await r.try_handle(1, "ذكرني بعد دقيقة أشرب مي")
     out, send = await collect()
     clock[0] = NOW + 120
     assert await r.deliver_due(send) == 1 and await r.deliver_due(send) == 0

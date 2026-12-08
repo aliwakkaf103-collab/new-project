@@ -55,6 +55,27 @@ async def test_empty_task_asks_instead_of_saving():
     assert "بشو" in out and r.store.pending() == []
 
 
+async def test_bare_reminder_asks_without_calling_the_model():
+    """Live bug (4:06): a bare «ذكّرني بكرا» fell through to the model, which invented a task («الساعة ٩
+    أتصل بماما») and the fuzzy suggester echoed it. Bare requests must short-circuit deterministically."""
+    class NoCall:
+        async def complete_structured(self, *a, **k):
+            raise AssertionError("the model must not be called for a bare reminder")
+
+    r = Reminders(ReminderStore(), NoCall(), clock=lambda: NOW)
+    for phrase in ("ذكّرني بكرا", "ذكرني الساعة ٩", "فكرني الصبح", "ذكّرني بكرا الساعة ٩ الصبح", "ذكّرني الجمعة"):
+        out = await r.try_handle(1, phrase)
+        assert out and "بشو" in out, phrase
+    assert r.store.pending() == []
+
+
+async def test_reminder_with_task_still_reaches_the_model():
+    """The bare short-circuit must not swallow real tasks, even ones next to time words and weekdays."""
+    r, _ = make(ParsedReminder(is_reminder=True, task="اتصل بالدكتور", due_iso="2026-12-11T09:00:00+03:00"))
+    out = await r.try_handle(1, "ذكّرني الجمعة الساعة ٩ اتصل بالدكتور")
+    assert "اتصل بالدكتور" in out and len(r.store.pending()) == 1
+
+
 async def test_echoed_trigger_task_asks_instead_of_saving():
     """The model echoing «ذكّرني بكرا» as the task is not a task either."""
     r, _ = make(ParsedReminder(is_reminder=True, task="ذكّرني بكرا", due_iso="2026-12-08T09:00:00+03:00"))
@@ -89,7 +110,7 @@ async def test_parse_failure_falls_back_to_chat():
             raise RuntimeError("x")
 
     r = Reminders(ReminderStore(), Boom(), clock=lambda: NOW)
-    assert await r.try_handle(1, "ذكرني بكرا") is None
+    assert await r.try_handle(1, "ذكرني بكرا اتصل بالدكتور") is None  # with-task: parse failure falls back
 
 
 def test_fmt_local_shows_the_weekday():
