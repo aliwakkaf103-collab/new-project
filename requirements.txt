@@ -22,3 +22,6 @@ fastmcp>=3.0
 e2b-code-interpreter>=1.0
 bandit>=1.9
 tree-sitter-language-pack>=2
+reportlab>=4
+arabic-reshaper>=3
+python-bidi>=0.6
