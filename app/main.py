@@ -80,7 +80,7 @@ from bots.telegram_bot import build_dispatcher, build_project_dispatcher, make_b
 
 log = logging.getLogger("app")
 
-APP_VERSION = "3.79"  # single source of truth: web router, admin router, and the architecture diagram
+APP_VERSION = "3.80"  # single source of truth: web router, admin router, and the architecture diagram
 
 
 def create_app(settings: Settings | None = None, router: ModelRouter | None = None, bot=None,
@@ -168,7 +168,12 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     researcher = Researcher(router, searcher)
     actionable = Actionable(router, reminders.store)
     hooks = Hooks(HookStore(f"{s.data_dir}/app.db"), router, reminders, notes_store, lambda cid: cid in allow.ids, s.public_base_url)
-    whitelist = WhitelistSkill(allow)
+    import sqlite3 as _sq
+
+    from app.approvals import Approvals, whitelist_executor
+    approvals_db = _sq.connect(f"{s.data_dir}/app.db", check_same_thread=False)
+    approvals = Approvals(approvals_db, {"whitelist": whitelist_executor(allow)})
+    whitelist = WhitelistSkill(allow, approvals)
     tools = build_tools(profiles, reminders, alerts, focus, notes_store, gold, researcher, router, whitelist)
     sandbox = E2BSandbox(s.e2b_api_key) if s.e2b_api_key else None
     forge = Forge(ForgeStore(f"{s.data_dir}/app.db"), router, tools, sandbox, profiles.is_owner)
@@ -198,7 +203,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     reaction_store = ReactionStore(f"{s.data_dir}/app.db")
     dp = build_dispatcher(assistant, allow, router.stats,
                           voice_engine,
-                          DocReader(router, s.gemini_api_key, s.stt_model, analyst=DataAnalyst(router, E2BRunner(s.e2b_api_key)) if s.e2b_api_key else None), expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks, webauth, docmaker=docmaker, devagent=devagent, lab=ImageLab(), medialab=MediaLab(), webagent=webagent, vault=vault_store, reactions=reaction_store)
+                          DocReader(router, s.gemini_api_key, s.stt_model, analyst=DataAnalyst(router, E2BRunner(s.e2b_api_key)) if s.e2b_api_key else None), expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks, webauth, docmaker=docmaker, devagent=devagent, lab=ImageLab(), medialab=MediaLab(), webagent=webagent, vault=vault_store, reactions=reaction_store, approvals=approvals)
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
     pbot = pdp = operator = companion = None
@@ -272,7 +277,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         if bot is not None and s.public_base_url:
             await bot.set_webhook(f"{s.public_base_url.rstrip('/')}/telegram/webhook",
                                   secret_token=s.telegram_webhook_secret or None,
-                                  drop_pending_updates=False, allowed_updates=["message", "message_reaction"])
+                                  drop_pending_updates=False, allowed_updates=["message", "message_reaction", "callback_query"])
             log.info("webhook set")
         if pbot is not None and s.public_base_url:
             await pbot.set_webhook(f"{s.public_base_url.rstrip('/')}/telegram/project-webhook",

@@ -70,8 +70,9 @@ _LIST = re.compile(r"^(?:اعرض|عرض|شو|وري)\s*(?:لي|ني)?\s*(?:ال
 class WhitelistSkill:
     """Chat commands to manage who may use the bot. Only the admin; anyone else gets a plain refusal."""
 
-    def __init__(self, allow: AllowList):
+    def __init__(self, allow: AllowList, approvals=None):
         self.allow = allow
+        self.approvals = approvals  # item 6: access-granting changes execute only from the inline button
 
     async def try_handle(self, chat_id: int, text: str) -> str | None:
         t = text.strip()
@@ -82,11 +83,17 @@ class WhitelistSkill:
             return "هالأمر للمالك بس يا غالي. بقدر ساعدك بغيره."
         if m_add:
             uid = int(m_add.group(1))
+            if self.approvals is not None:
+                return self.approvals.wrap(chat_id, "whitelist", f"add:{uid}",
+                    f"طلب ضمّان {uid} للقائمة المسموحة — هاد بيخليه يستخدم البوت. أكّد من الزر تحت (بيبطل بعد ربع ساعة):")
             return f"تمام، ضفت {uid} للقائمة." if self.allow.add(uid) else f"{uid} موجود من قبل بالقائمة."
         if m_del:
             uid = int(m_del.group(1))
             if self.allow.is_admin(uid):
                 return "هاد حساب المالك، ما بينشال من القائمة."
+            if self.approvals is not None:
+                return self.approvals.wrap(chat_id, "whitelist", f"del:{uid}",
+                    f"طلب شيل {uid} من القائمة المسموحة. أكّد من الزر تحت (بيبطل بعد ربع ساعة):")
             return f"تمام، شلت {uid} من القائمة." if self.allow.remove(uid) else f"{uid} مو بالقائمة أصلا."
         ids = self.allow.list()
         return "المسموح لهم هلق:\n" + "\n".join(f"- {i}" + (" (المالك)" if self.allow.is_admin(i) else "") for i in ids)

@@ -9,8 +9,17 @@ from typing import Any
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatAction
 from aiogram.filters import Command
-from aiogram.types import BufferedInputFile, Message, MessageReactionUpdated, ReactionTypeEmoji
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    MessageReactionUpdated,
+    ReactionTypeEmoji,
+)
 
+from app.approvals import Approvals
 from app.brain.assistant import Assistant
 from app.conversation import Batcher
 from app.digest import FWD_PREFIX, Collector, origin_label
@@ -82,7 +91,7 @@ async def keep_typing(bot: Any, chat_id: int, stop: asyncio.Event, interval: flo
             pass
 
 
-def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None, reactions=None) -> Router:
+def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None, reactions=None, approvals=None) -> Router:
     r = Router()
     allowed = allowed_ids.ids if hasattr(allowed_ids, "ids") else set(allowed_ids)  # live set: whitelist edits apply at once
     batcher = Batcher()
@@ -103,6 +112,20 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
         async def on_reaction(update: MessageReactionUpdated):
             emojis = [x.emoji for x in update.new_reaction if isinstance(x, ReactionTypeEmoji)]
             reactions.set(update.chat.id, update.message_id, emojis)
+
+    if approvals is not None:  # item 6: inline موافق/إلغاء buttons; one-shot, TTL'd, same-chat only
+        @r.callback_query(F.data.regexp(r"^(appr|deny):[A-Za-z0-9]{8}$"))
+        async def on_approval(cb: CallbackQuery):
+            if not cb.from_user or cb.from_user.id not in allowed or cb.message is None:
+                await cb.answer("هالطلب مو إلك.", show_alert=True)
+                return
+            decision, aid = cb.data.split(":", 1)
+            result = approvals.resolve(aid, cb.message.chat.id, approved=(decision == "appr"))
+            try:
+                await cb.message.edit_text(f"{cb.message.text.splitlines()[0] if cb.message.text else ''}\n\n{result}")
+            except Exception:
+                await cb.message.answer(result)
+            await cb.answer("تم" if decision == "appr" else "اتلغى")
 
     def tts_voice(chat_id: int):
         return assistant.prefs.get(chat_id)["tts"] if getattr(assistant, "prefs", None) else None
@@ -281,6 +304,14 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
         finally:
             stop.set()
             await task
+        if approvals is not None and answer:
+            visible, aid = Approvals.split(answer)
+            if aid is not None:  # pending approval: the decision happens from the buttons, never from text
+                kb = InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="موافق", callback_data=f"appr:{aid}"),
+                    InlineKeyboardButton(text="إلغاء", callback_data=f"deny:{aid}")]])
+                await m.answer(visible, reply_markup=kb)
+                return
         voiced = await deliver_text(m, answer)
         if ledger is not None:
             xf = ledger.take_file(m.chat.id)
@@ -415,9 +446,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     return r
 
 
-def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None, reactions=None) -> Dispatcher:
+def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None, reactions=None, approvals=None) -> Dispatcher:
     dp = Dispatcher()
-    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest, ledger, hooks, webauth, docmaker, devagent, lab, medialab, webagent, vault, reactions))
+    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest, ledger, hooks, webauth, docmaker, devagent, lab, medialab, webagent, vault, reactions, approvals))
     return dp
 
 
