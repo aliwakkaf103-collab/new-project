@@ -72,6 +72,7 @@ from app.tools.gold import GoldSkill
 from app.tools.mail import EnvMailCredentials, MailSkill
 from app.tools.search import SearchSkill
 from app.userkeys import KeyFlow, UserKeyStore
+from app.vault import VaultSkill, VaultStore, register_vault_routes
 from app.voice import Voice
 from app.web import WebAuth, WebStore, build_web_router
 from app.webagent import WebAgentSkill
@@ -127,8 +128,11 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     libwatch = LibWatchSkill(profiles.is_owner, LibWatch(Path(__file__).parent.parent / "requirements.txt"))
     gcal_skill = None
     gcal = None
-    if s.google_client_id and s.google_client_secret and s.token_enc_key:
+    vault_store = None
+    if s.token_enc_key:
         from cryptography.fernet import Fernet
+        vault_store = VaultStore(f"{s.data_dir}/app.db", Fernet(s.token_enc_key.encode()))
+    if s.google_client_id and s.google_client_secret and s.token_enc_key:
         gcal_store = TokenStore(f"{s.data_dir}/app.db", Fernet(s.token_enc_key.encode()))
         gcal = GoogleCalendar(gcal_store, s.google_client_id, s.google_client_secret,
                               f"{s.public_base_url.rstrip('/')}/oauth/google/callback" if s.public_base_url else "")
@@ -140,6 +144,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     gcal_skill = CalendarSkill(gcal)
     gmail_skill = GmailSkill(gmail_service, is_owner=profiles.is_owner)
     drive_skill = DriveSkill(drive_service)
+    vault_skill = VaultSkill(vault_store, profiles.is_owner, s.public_base_url)
     connections = ConnectionsSkill(gcal_store if gcal is not None else None, [
         ServiceEntry("calendar", ("التقويم", "كالندر"), "تقويم Google", gcal),
         ServiceEntry("gmail", ("الإيميل", "الايميل", "جيميل", "بريدي"), "Gmail", gmail_service),
@@ -164,7 +169,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         forge.autopr = AutoPR(s.github_token, s.github_repo)
     team = Team(router, searcher)
     teamnote = TeamNote(escalator)
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, forge, teamnote, team, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry, textlab, mathlab, webagent, secscan, libwatch, gcal_skill, gmail_skill, drive_skill, connections, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, forge, teamnote, team, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry, textlab, mathlab, webagent, secscan, libwatch, gcal_skill, gmail_skill, drive_skill, connections, vault_skill, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
     assistant.convlog = convlog
     longwriter.history = lambda cid: [m for m in assistant._hist[cid] if not m["content"].startswith(FWD_PREFIX)]
     assistant.suggester = textlab
@@ -178,7 +183,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     webauth = WebAuth(web_store, s.public_base_url)
     dp = build_dispatcher(assistant, allow, router.stats,
                           voice_engine,
-                          DocReader(router, s.gemini_api_key, s.stt_model, analyst=DataAnalyst(router, E2BRunner(s.e2b_api_key)) if s.e2b_api_key else None), expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks, webauth, docmaker=docmaker, devagent=devagent, lab=ImageLab(), medialab=MediaLab(), webagent=webagent)
+                          DocReader(router, s.gemini_api_key, s.stt_model, analyst=DataAnalyst(router, E2BRunner(s.e2b_api_key)) if s.e2b_api_key else None), expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks, webauth, docmaker=docmaker, devagent=devagent, lab=ImageLab(), medialab=MediaLab(), webagent=webagent, vault=vault_store)
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
     pbot = pdp = operator = None
@@ -291,6 +296,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
 
     register_desktop_routes(app, desktop_store)
     register_tasker_routes(app, tasker_store)
+    register_vault_routes(app, vault_store)
 
     @app.get("/oauth/google/callback")
     async def google_oauth_callback(code: str = "", state: str = ""):
@@ -369,10 +375,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     if bot is not None and webauth is not None:
         async def send_code(chat_id: int, code: str):
             await bot.send_message(chat_id, f"رمز دخول المتصفح: {code}\nصالح 5 دقائق. إذا مو أنت اللي طلبته تجاهله.")
-        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.54"))
+        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.55"))
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.54", convlog=convlog, allowlist=allow, profiles=profiles))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.55", convlog=convlog, allowlist=allow, profiles=profiles))
 
     return app
 

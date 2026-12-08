@@ -67,7 +67,7 @@ async def keep_typing(bot: Any, chat_id: int, stop: asyncio.Event, interval: flo
             pass
 
 
-def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None) -> Router:
+def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None) -> Router:
     r = Router()
     allowed = allowed_ids.ids if hasattr(allowed_ids, "ids") else set(allowed_ids)  # live set: whitelist edits apply at once
     batcher = Batcher()
@@ -130,6 +130,16 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     async def guard_secret(m: Message, text: str | None) -> bool:
         """Key intake and key commands. A message holding a key is deleted FIRST, before validation, before anything
         else can see it; the reply only says it was deleted if the delete worked. Returns True when handled."""
+        from app.vault import vault_intake
+        if vault is not None and text and (vi := vault_intake(text)):
+            try:
+                await m.delete()
+                vault.save(m.chat.id, vi[0], vi[1], vi[2])
+                await m.answer("حذفت رسالتك فورا وحفظت السر بالخزنة مشفر. ما بطبعه أبدا، وبنستخدم بس على موقعه وبعد موافقتك. "
+                               "المرة الجاية أأمنلك تبعته من رابط «الخزنة» الآمن بدل الشات.")
+            except Exception:
+                await m.answer("حذفت رسالتك لأنها فيها سر، بس ما قدرت أحفظه بالخزنة. ابعته من رابط «الخزنة» الآمن.")
+            return True
         if keyflow is None or not text:
             return False
         from app.userkeys import fill_deleted
@@ -375,9 +385,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     return r
 
 
-def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None) -> Dispatcher:
+def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None) -> Dispatcher:
     dp = Dispatcher()
-    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest, ledger, hooks, webauth, docmaker, devagent, lab, medialab, webagent))
+    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest, ledger, hooks, webauth, docmaker, devagent, lab, medialab, webagent, vault))
     return dp
 
 
