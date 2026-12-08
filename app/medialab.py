@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -53,6 +54,12 @@ async def run(data: bytes, filename: str, caption: str) -> tuple[list[tuple[byte
     """-> ([(bytes, filename)], note). Empty files list means the note alone is the answer."""
     if len(data) > MAX_BYTES:
         return [], "الملف أكبر من 45 ميغا، ما قدرت أعالجه. جرب ملفا أقصر."
+    if shutil.which("ffmpeg") is None:
+        if re.search(r"بيانات|معلومات|التاقات|الوسوم", caption):
+            pass  # tags come from mutagen alone
+        else:
+            return [], ("أدوات الوسائط (ffmpeg) لسا مو موجودة بالنسخة المنشورة، فما قدرت نفّذ التحويل. "
+                        "سجّلتها: أول ما تنضاف بترجع بتشتغل لحالها. هلق بقدر أعرضلك بيانات الملف إذا بدك.")
     is_video = filename.lower().endswith((".mp4", ".mkv", ".webm", ".mov", ".avi"))
     with tempfile.TemporaryDirectory() as td:
         src = str(Path(td) / ("src" + Path(filename).suffix[:8]))
