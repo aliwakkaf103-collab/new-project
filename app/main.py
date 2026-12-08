@@ -120,6 +120,13 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
     pbot = pdp = operator = None
+
+    async def self_health() -> bool:
+        if not s.public_base_url:
+            return True
+        import httpx
+        async with httpx.AsyncClient(timeout=10) as c:
+            return (await c.get(s.public_base_url.rstrip("/") + "/health")).status_code == 200
     if s.project_bot_token:  # strictly off when unset
         pbot = make_bot(s.project_bot_token)
         owners = {s.telegram_admin_user_id} if s.telegram_admin_user_id else set(allow.admins)
@@ -129,7 +136,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             err_store = ErrorStore(f"{s.data_dir}/app.db")
             logging.getLogger().addHandler(ErrorHandler(err_store))
             repairer = Repairer(router, forge.autopr, RepoSandbox(s.e2b_api_key)) if (forge.autopr and s.e2b_api_key) else None
-            operator = Operator(router, err_store, Path(__file__).parent.parent, next(iter(owners)), repairer=repairer)
+            operator = Operator(router, err_store, Path(__file__).parent.parent, next(iter(owners)), repairer=repairer, pr=forge.autopr, health=self_health)
             companion.operator = operator
 
     @asynccontextmanager
@@ -256,10 +263,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     if bot is not None and webauth is not None:
         async def send_code(chat_id: int, code: str):
             await bot.send_message(chat_id, f"رمز دخول المتصفح: {code}\nصالح 5 دقائق. إذا مو أنت اللي طلبته تجاهله.")
-        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.28"))
+        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.29"))
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.28", convlog=convlog, allowlist=allow, profiles=profiles))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.29", convlog=convlog, allowlist=allow, profiles=profiles))
 
     return app
 

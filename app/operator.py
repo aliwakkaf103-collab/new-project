@@ -56,6 +56,8 @@ class ErrorStore:
         self.db.execute("""CREATE TABLE IF NOT EXISTS op_errors(fp TEXT PRIMARY KEY, first REAL, last REAL, count INTEGER,
             exc_type TEXT, message TEXT, trace TEXT, status TEXT, diagnosis TEXT, notified INTEGER DEFAULT 0)""")
         self.db.execute("CREATE TABLE IF NOT EXISTS op_state(k TEXT PRIMARY KEY, v TEXT)")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS op_prs(fp TEXT PRIMARY KEY, number INTEGER, url TEXT, state TEXT,
+            merge_sha TEXT, merged_at REAL, watch_start REAL)""")
         self.db.commit()
 
     def record(self, exc_type: str, message: str, trace: str) -> str:
@@ -97,6 +99,30 @@ class ErrorStore:
 
     def counts_since(self, ts: float) -> int:
         return self.db.execute("SELECT COALESCE(SUM(count),0) FROM op_errors WHERE last>=?", (ts,)).fetchone()[0]
+
+    def add_pr(self, fp: str, url: str) -> None:
+        m = re.search(r"/pull/(\d+)", url)
+        if m:
+            self.db.execute("INSERT OR REPLACE INTO op_prs(fp,number,url,state) VALUES(?,?,?, 'open')", (fp, int(m.group(1)), url))
+            self.db.commit()
+
+    def prs(self, state: str) -> list[dict]:
+        rows = self.db.execute("SELECT fp,number,url,state,merge_sha,merged_at,watch_start FROM op_prs WHERE state=?", (state,)).fetchall()
+        return [dict(zip(("fp", "number", "url", "state", "merge_sha", "merged_at", "watch_start"), r)) for r in rows]
+
+    def pr(self, fp: str) -> dict | None:
+        r = self.db.execute("SELECT fp,number,url,state,merge_sha,merged_at,watch_start FROM op_prs WHERE fp=?", (fp,)).fetchone()
+        return dict(zip(("fp", "number", "url", "state", "merge_sha", "merged_at", "watch_start"), r)) if r else None
+
+    def set_pr(self, fp: str, **kw) -> None:
+        for k, v in kw.items():
+            assert k in ("state", "merge_sha", "merged_at", "watch_start")
+            self.db.execute(f"UPDATE op_prs SET {k}=? WHERE fp=?", (v, fp))
+        self.db.commit()
+
+    def first_seen_since(self, ts: float) -> list[dict]:
+        rows = self.db.execute("SELECT fp FROM op_errors WHERE first>=?", (ts,)).fetchall()
+        return [self.get(r[0]) for r in rows]
 
     def get_state(self, k: str, default: str = "") -> str:
         r = self.db.execute("SELECT v FROM op_state WHERE k=?", (k,)).fetchone()
@@ -154,8 +180,10 @@ PROMPT = ("You diagnose a Python bot's runtime error for its owner. The tracebac
 
 
 class Operator:
-    def __init__(self, router, store: ErrorStore, root: Path, owner_id: int, repairer=None):
+    def __init__(self, router, store: ErrorStore, root: Path, owner_id: int, repairer=None, pr=None, health=None, clock=time.time):
         self.router, self.store, self.root, self.owner_id = router, store, root, owner_id
+        self.pr, self.health, self.clock = pr, health, clock  # pr: AutoPR (merge/close/revert); health: async () -> bool
+        self.boot_ts = clock()
         self.repairer = repairer  # stages 3-4: sandbox-tested fix PR; None = diagnosis only
 
     @property
@@ -242,15 +270,104 @@ class Operator:
         if r.pr_url:
             self.store.set_state("prs_" + day, str(prs + 1))
             self.store.set_diag(e["fp"], d, "pr_open")
-            await send(self.owner_id, f"جهّزت إصلاح للمشكلة {e['fp']} واختبرته بصندوق معزول (محاولة {r.attempts}). الرابط: {r.pr_url}\nما انتشر شي. إذا اعتمدته ادمجه وبينزل لحاله بعد دقيقة تقريبا، وبراقب الصحة بعدها.")
+            self.store.add_pr(e["fp"], r.pr_url)
+            await send(self.owner_id, f"جهّزت إصلاح للمشكلة {e['fp']} واختبرته بصندوق معزول (محاولة {r.attempts}). الرابط: {r.pr_url}\nما انتشر شي. للدمج اكتب: اعتمد الإصلاح {e['fp']} (أو ارفض الإصلاح {e['fp']}). بعد الدمج بينزل لحاله بحوالي دقيقة وبراقب الصحة 5 دقائق، وإذا ساء الوضع برجّع آخر نسخة سليمة وبخبرك.")
         else:
             await send(self.owner_id, f"ما قدرت أنهي إصلاح آمن للمشكلة {e['fp']} بعد {r.attempts} محاولات: {r.error}\nما غيّرت شي. بحاجة قرارك: تركها أو أن نشوفها سوا.")
         return 1
+
+    FIX_CMD = re.compile(r"^\s*(اعتمد|ارفض)\s+الإصلاح\s+([0-9a-f]{12})\s*$")
+    WATCH_SECONDS = 300
+    DEPLOY_WAIT = 900
+    BAD_ERRORS = 10
+
+    async def acommand(self, text: str) -> str | None:
+        """Stage 5: Ali's approval or rejection of a fix PR, by exact command and problem id. Only PRs this Operator opened."""
+        m = self.FIX_CMD.match(text)
+        if not m:
+            return None
+        verb, fp = m.groups()
+        row = self.store.pr(fp)
+        if self.pr is None or row is None or row["state"] != "open":
+            return "ما لقيت إصلاح مفتوح بهالرقم عندي."
+        info = await self.pr.get_pr(row["number"])
+        if not info or not info["head_ref"].startswith("fix/"):
+            return "ما قدرت أتحقق من الـ PR على GitHub، فما رح ألمسه."
+        if info["state"] != "open":
+            self.store.set_pr(fp, state="merged" if info["merged"] else "closed")
+            return "هالـ PR مسكّر أو مدموج من قبل."
+        if verb == "ارفض":
+            ok = await self.pr.close_pr(row["number"])
+            if ok:
+                self.store.set_pr(fp, state="closed")
+            return "سكّرت الإصلاح ولا تغيير بالبوت." if ok else "ما قدرت أسكّره، جرب من GitHub."
+        if info["mergeable"] is False:
+            return "الإصلاح فيه تعارض مع آخر نسخة، ما رح أدمجه. بحاجة قرارك."
+        ok, sha = await self.pr.merge_pr(row["number"], f"fix {fp} (operator)")
+        if not ok:
+            return f"فشل الدمج ({sha}). ما تغيّر شي."
+        self.store.set_pr(fp, state="merged", merge_sha=sha, merged_at=self.clock())
+        return f"دمجت الإصلاح {fp}. Railway بينشره بحوالي دقيقة، وبعدها براقب 5 دقائق وبخبرك."
+
+    async def watch(self, send) -> None:
+        """Stage 6, one pass: detect merges done by hand, start the post-deploy watch when a NEW process booted after the merge,
+        pass it after WATCH_SECONDS, or revert to the previous known-good commit when the new version misbehaves."""
+        if self.pr is None:
+            return
+        now = self.clock()
+        for row in self.store.prs("open"):  # Ali may merge on GitHub himself
+            info = await self.pr.get_pr(row["number"])
+            if info and info["merged"]:
+                self.store.set_pr(row["fp"], state="merged", merge_sha=info["merge_sha"] or "", merged_at=now)
+                await send(self.owner_id, f"شفت إن الإصلاح {row['fp']} اندمج. براقب النشر والصحة.")
+            elif info and info["state"] == "closed":
+                self.store.set_pr(row["fp"], state="closed")
+        for row in self.store.prs("merged"):
+            if row["merged_at"] and row["merged_at"] < self.boot_ts:
+                self.store.set_pr(row["fp"], state="watching", watch_start=self.boot_ts)
+            elif now - (row["merged_at"] or now) > self.DEPLOY_WAIT:
+                self.store.set_pr(row["fp"], state="deploy_stalled")
+                await send(self.owner_id, f"الإصلاح {row['fp']} اندمج من أكثر من 15 دقيقة وما بان نشر جديد. غالبا Railway فشل ببناء النسخة وأبقى القديمة شغّالة. بحاجة نظرتك على Railway، ما رجّعت شي.")
+        for row in self.store.prs("watching"):
+            start = row["watch_start"] or self.boot_ts
+            bad = await self._bad_since(start)
+            if bad:
+                await self._revert(row, bad, send)
+            elif now - start >= self.WATCH_SECONDS:
+                self.store.set_pr(row["fp"], state="verified")
+                self.store.set_state("known_good", row["merge_sha"] or "")
+                await send(self.owner_id, f"الإصلاح {row['fp']} نزل وثبت: 5 دقائق بلا أخطاء جديدة والصحة سليمة.")
+
+    async def _bad_since(self, start: float) -> str:
+        if self.health is not None:
+            try:
+                if not await self.health():
+                    return "فحص الصحة فشل"
+            except Exception:
+                return "فحص الصحة فشل"
+        errs = [e for e in self.store.first_seen_since(start) if not self.classify_env(e)]
+        if any(e["count"] >= 3 for e in errs):
+            e = max(errs, key=lambda x: x["count"])
+            return f"خطأ جديد متكرر ({e['exc_type']} ×{e['count']})"
+        total = sum(e["count"] for e in errs)
+        if total >= self.BAD_ERRORS:
+            return f"{total} أخطاء جديدة بعد النشر"
+        return ""
+
+    async def _revert(self, row: dict, why: str, send) -> None:
+        ok, res = await self.pr.revert_to_parent(row["merge_sha"], f"revert fix {row['fp']}: failed post-deploy check")
+        if ok:
+            self.store.set_pr(row["fp"], state="reverted")
+            await send(self.owner_id, f"الإصلاح {row['fp']} ساء الوضع ({why}). رجّعت آخر نسخة سليمة تلقائيا (كومت {res[:8]})، وRailway بينشرها بدقيقة. الإصلاح ما انحل ومحتاج نظرتك.")
+        else:
+            self.store.set_pr(row["fp"], state="revert_failed")
+            await send(self.owner_id, f"الإصلاح {row['fp']} ساء الوضع ({why}) وما قدرت أرجّعه تلقائيا ({res}). عاجل: لازم تسوي Rollback من Railway (النشر السابق) أو ترجّع الكومت.")
 
     async def run_forever(self, send, interval: float = 300.0) -> None:
         while True:
             try:
                 await self.tick(send)
+                await self.watch(send)
             except asyncio.CancelledError:
                 raise
             except Exception as ex:

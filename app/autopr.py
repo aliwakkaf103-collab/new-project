@@ -106,3 +106,51 @@ class AutoPR:
         except Exception as e:
             log.warning("autopr change failed: %s", type(e).__name__)
             return PRResult(error=type(e).__name__)
+
+
+    async def get_pr(self, number: int) -> dict | None:
+        """{state, merged, head_ref, head_sha, merge_sha, mergeable} or None."""
+        try:
+            pr = (await self.gh.rest.pulls.async_get(self.owner, self.name, number)).parsed_data
+            return {"state": pr.state, "merged": bool(pr.merged), "head_ref": pr.head.ref, "head_sha": pr.head.sha,
+                    "merge_sha": getattr(pr, "merge_commit_sha", None), "mergeable": pr.mergeable}
+        except Exception:
+            return None
+
+    async def merge_pr(self, number: int, title: str = "") -> tuple[bool, str]:
+        """Squash-merge. Returns (ok, merge_sha or error name)."""
+        try:
+            res = (await self.gh.rest.pulls.async_merge(self.owner, self.name, number, data={"merge_method": "squash", "commit_title": title[:200]} if title else {"merge_method": "squash"})).parsed_data
+            return bool(res.merged), (res.sha or "")
+        except Exception as e:
+            return False, type(e).__name__
+
+    async def close_pr(self, number: int) -> bool:
+        try:
+            await self.gh.rest.pulls.async_update(self.owner, self.name, number, data={"state": "closed"})
+            return True
+        except Exception:
+            return False
+
+    async def head_sha(self) -> str:
+        r = self.gh.rest
+        base = self.base or (await r.repos.async_get(self.owner, self.name)).parsed_data.default_branch
+        return (await r.git.async_get_ref(self.owner, self.name, f"heads/{base}")).parsed_data.object_.sha
+
+    async def revert_to_parent(self, merge_sha: str, message: str) -> tuple[bool, str]:
+        """Restore the tree of merge_sha's first parent as ONE new commit on the base branch (fast-forward, no force).
+        Refuses when something else landed after merge_sha, so nobody's later work is silently undone."""
+        try:
+            r = self.gh.rest
+            base = self.base or (await r.repos.async_get(self.owner, self.name)).parsed_data.default_branch
+            head = await self.head_sha()
+            if head != merge_sha:
+                return False, "newer commits exist"
+            commit = (await r.git.async_get_commit(self.owner, self.name, merge_sha)).parsed_data
+            parent = commit.parents[0].sha
+            tree = (await r.git.async_get_commit(self.owner, self.name, parent)).parsed_data.tree.sha
+            new = (await r.git.async_create_commit(self.owner, self.name, data={"message": message[:200], "tree": tree, "parents": [head]})).parsed_data.sha
+            await r.git.async_update_ref(self.owner, self.name, f"heads/{base}", data={"sha": new, "force": False})
+            return True, new
+        except Exception as e:
+            return False, type(e).__name__

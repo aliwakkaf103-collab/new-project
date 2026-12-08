@@ -94,6 +94,8 @@ class ProjectCompanion:
             return "هالبوت لمشروع علي بس. إذا بدك مساعدك العادي، احكي مع البوت الأساسي."
         if self.operator is not None and (cmd := self.operator.command(text)) is not None:
             return cmd
+        if self.operator is not None and (acmd := await self.operator.acommand(text)) is not None:
+            return acmd
         m = NOTE_RE.match(text)
         if m:
             kind = NOTE_KINDS.get(m.group(1).split()[-1], "note")
