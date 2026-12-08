@@ -82,6 +82,7 @@ class Assistant:
         self.last_used: dict[int, object] = {}
         self.researcher = researcher  # plans a web search for anything current/uncertain, any phrasing
         self.convlog = None  # ConversationLog, set by main
+        self.audit = None  # ActivityLog, set by main: every skill that acts is recorded by name (6.3.3), never with message text
         self.keys = keys  # KeyFlow: per-user API keys tried before the shared chain
         self.prefs = prefs  # PrefStore or None
         self.history_len, self.compress_chunk = history_len, compress_chunk
@@ -154,10 +155,22 @@ class Assistant:
                 out += f"\n\n(النموذج «{force}» ما ردّ، جاوب {used.provider}: {used.model} بدله.)"
         return out
 
+    def _audit(self, chat_id: int, sk) -> None:
+        if self.audit is None:
+            return
+        name = type(sk).__name__
+        if name == "ActivitySkill":  # asking for the log is not an action worth logging
+            return
+        try:
+            self.audit.record("skill", f"{name} (محادثة {chat_id})")
+        except Exception:  # auditing never breaks the reply
+            pass
+
     async def _try_handlers(self, chat_id: int, text: str, fwd: bool) -> str | None:
         for sk in ([] if fwd else self.pre_skills):
             handled = await sk.try_handle(chat_id, text)
             if handled:
+                self._audit(chat_id, sk)
                 return self._loc(chat_id, handled)
         if self.reminders and not fwd:
             handled = await self.reminders.try_handle(chat_id, text)
