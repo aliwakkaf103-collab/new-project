@@ -80,7 +80,7 @@ from bots.telegram_bot import build_dispatcher, build_project_dispatcher, make_b
 
 log = logging.getLogger("app")
 
-APP_VERSION = "3.93"  # single source of truth: web router, admin router, and the architecture diagram
+APP_VERSION = "3.94"  # single source of truth: web router, admin router, and the architecture diagram
 
 
 def create_app(settings: Settings | None = None, router: ModelRouter | None = None, bot=None,
@@ -154,6 +154,9 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         drive_service = GoogleDrive(gcal_store, s.google_client_id, s.google_client_secret, gcal.redirect)
     gcal_skill = CalendarSkill(gcal)
     gmail_skill = GmailSkill(gmail_service, is_owner=profiles.is_owner)
+    from app.mailrules import MailRules, MailRuleStore
+    mail_rules = MailRules(MailRuleStore(f"{s.data_dir}/mailrules.db"),
+                           fetcher=(gmail_service.recent if gmail_service is not None else None))
     drive_skill = DriveSkill(drive_service)
     vault_skill = VaultSkill(vault_store, profiles.is_owner, s.public_base_url)
     from app.calm import CalmSkill
@@ -193,7 +196,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     teamnote = TeamNote(escalator)
     from app.activity import ActivitySkill
     activity_skill = ActivitySkill(activity, convlog, profiles.is_owner)
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[activity_skill, whitelist, CalmSkill(), ProjectQuestionRedirect(), forge, teamnote, team, deep_research, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, regen, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry, textlab, mathlab, webagent, secscan, libwatch, connect, gcal_skill, gmail_skill, drive_skill, connections, vault_skill, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[activity_skill, whitelist, CalmSkill(), ProjectQuestionRedirect(), forge, teamnote, team, deep_research, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, regen, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, mail_rules, alerts, brief, expiry, textlab, mathlab, webagent, secscan, libwatch, connect, gcal_skill, gmail_skill, drive_skill, connections, vault_skill, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
     assistant.convlog = convlog
     longwriter.history = lambda cid: [m for m in assistant._hist[cid] if not m["content"].startswith(FWD_PREFIX)]
     assistant.suggester = textlab
@@ -267,7 +270,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
                 logging.getLogger("main").info("cloudflare memory active: %d turns restored", restored)
             except Exception as e:
                 logging.getLogger("main").error("cloudflare memory init failed, local mirror still works: %s", type(e).__name__)
-        loop_task = alert_task = brief_task = expiry_task = health_task = focus_task = feeds_task = libwatch_task = None
+        loop_task = alert_task = brief_task = expiry_task = health_task = focus_task = feeds_task = libwatch_task = mailrules_task = None
         if bot is not None:
             async def send(chat_id: int, text: str):
                 await bot.send_message(chat_id, text)
@@ -284,6 +287,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             health_task = asyncio.create_task(health.run_forever(send))
             feeds_task = asyncio.create_task(FeedLoop(feed_store).run_forever(focus.gate(send, "brief")))
             libwatch_task = asyncio.create_task(LibWatchLoop(LibWatch(Path(__file__).parent.parent / "requirements.txt"), f"{s.data_dir}/libwatch.txt", owner_id=s.telegram_admin_user_id or (next(iter(allow.admins)) if allow.admins else None)).run_forever(focus.gate(send, "brief")))
+            mailrules_task = asyncio.create_task(mail_rules.run_forever(focus.gate(send, "alerts")))
         if bot is not None and s.public_base_url:
             await bot.set_webhook(f"{s.public_base_url.rstrip('/')}/telegram/webhook",
                                   secret_token=s.telegram_webhook_secret or None,
@@ -308,6 +312,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             loop_task.cancel()
         if alert_task:
             alert_task.cancel()
+        if mailrules_task:
+            mailrules_task.cancel()
         if brief_task:
             brief_task.cancel()
         if expiry_task:

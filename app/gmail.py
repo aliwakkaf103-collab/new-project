@@ -120,6 +120,29 @@ class GoogleMail(GoogleService):
         head = f"نتائج البحث عن «{query[:60]}»" if query else "آخر إيميلاتك"
         return head + " (قراءة بس، العناوين نص مُقتبس):\n" + "\n".join(lines)
 
+    async def recent(self, chat_id: int, after_epoch: float, n: int = 20) -> list[dict]:
+        """7.2.1: structured newest messages after a timestamp, for the spoken mail alert rules.
+        [{id, from, subject, ts}] — headers only, bodies never fetched. [] when unlinked or revoked."""
+        access = await self._fresh_access(chat_id)
+        if not access:
+            return []
+        status, body = await _get(LIST_URL, access, {"maxResults": str(n), "q": f"after:{int(after_epoch)}"})
+        if status in (401, 403):
+            self.store.drop(chat_id, self.SERVICE)
+            return []
+        if status != 200:
+            raise RuntimeError(f"gmail list {status}")
+        out = []
+        for m in (body.get("messages") or [])[:n]:
+            st, msg = await _get(f"{LIST_URL}/{m['id']}", access,
+                                 {"format": "metadata", "metadataHeaders": ["From", "Subject"]})
+            if st != 200:
+                continue
+            hdrs = {h["name"]: h["value"] for h in (msg.get("payload", {}).get("headers") or [])}
+            out.append({"id": m["id"], "from": _clean(hdrs.get("From")), "subject": _clean(hdrs.get("Subject")),
+                        "ts": float(msg.get("internalDate", 0)) / 1000})
+        return out
+
 
 class GmailSkill:
     def __init__(self, mail: GoogleMail | None, is_owner=None):
