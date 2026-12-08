@@ -35,10 +35,17 @@ def build_admin_router(token: str, assistant, health, router, escalator, version
     if token:
         register_secret(token)
 
+    fails: list[float] = []  # item 10: repeated bad tokens close the door for everyone for a cooldown
+
     def auth(authorization: str | None, x_admin_token: str | None) -> None:
         if not token:
             raise HTTPException(503, "admin api disabled")
+        now = time.monotonic()
+        fails[:] = [t for t in fails if now - t < 60]
+        if len(fails) >= 10:
+            raise HTTPException(status_code=429, detail="too many failed attempts")
         if not secrets.compare_digest(extract_token(authorization, x_admin_token).encode(), token.encode()):
+            fails.append(now)
             raise HTTPException(401, "unauthorized")
 
     @r.get("/status")

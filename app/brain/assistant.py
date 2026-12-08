@@ -52,6 +52,11 @@ _AFFIRM = re.compile(r"^(اي|أي|اه|آه|نعم|أكيد|اكيد|تمام|�
 _REF = re.compile(r"المشكلة|المشكله|هالموضوع|هاد الموضوع|الموضوع\b|هالحكي|هاد الحكي|نفس الشي|شو الحل|كيف احلها|كيف حلها")
 # N6: stale hallucinated fragments (e.g. a truncated Latin draft like "Wor…") never reach the prompt.
 _FRAGMENT = re.compile(r"^[\x00-\x7F]+$")  # pure ASCII/Latin; Arabic facts always pass
+# Item 9: time-sensitive asks must never hit the answer cache (stale prices/inbox/dates read as truth).
+_VOLATILE = re.compile(
+    r"ذهب|دهب|سعر|أسعار|اسعار|دولار|يورو|ليرة|صرف|بورصة|سوق|إيميل|ايميل|بريد|رسائل|تقويم|موعد|مواعيد|"
+    r"طقس|حرارة|اليوم|هلق|هلأ|الآن|الان|الساعة|التاريخ|أخبار|اخبار|خبر|جديد|آخر|اخر|"
+    r"price|gold|usd|weather|today|now|news|mail|inbox|calendar", re.I)
 
 log = logging.getLogger("assistant")
 
@@ -225,7 +230,7 @@ class Assistant:
         system += ref_hint
         msgs = [{"role": "system", "content": system}, *h]
         try:
-            res = await self.router.complete(msgs, kind=kind, force=force, use_cache=not srcs, **self._mine(chat_id, kind))  # cache plain answers; answers with fresh web sources never cached
+            res = await self.router.complete(msgs, kind=kind, force=force, use_cache=not srcs and not _VOLATILE.search(text), **self._mine(chat_id, kind))  # cache plain answers; fresh-source and volatile asks never cached
         except AllProvidersFailed:
             h.pop()  # do not keep a turn that got no answer
             return self._loc(chat_id, FAIL_TEXT)
@@ -284,7 +289,7 @@ class Assistant:
         canned = {self._loc(chat_id, r) for r in KNOWN_REPLIES} | {self._loc(chat_id, CLARIFY), self._loc(chat_id, FAIL_TEXT)}
         if srcs and out not in canned:  # N5: a clarification/fallback never carries a sources block
             out += "\n\nالمصادر:\n" + links_text(srcs)
-        if self.memory and out not in {self._loc(chat_id, r) for r in KNOWN_REPLIES}:
+        if self.memory and not fwd and out not in {self._loc(chat_id, r) for r in KNOWN_REPLIES}:  # item 5: owner-typed only
             t = asyncio.create_task(self.memory.remember(text, out, chat_id=chat_id))  # background, never delays the reply
             self._tasks.add(t)
             t.add_done_callback(self._tasks.discard)

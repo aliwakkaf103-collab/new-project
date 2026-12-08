@@ -66,6 +66,8 @@ def restore_backup(backup: str | Path, data_dir: str | Path) -> list[str]:
     out = []
     for name in DBS:
         if (b / name).exists():
+            for side in (data / f"{name}-wal", data / f"{name}-shm"):  # WAL: a stale sidecar would replay onto the restored file
+                side.unlink(missing_ok=True)
             shutil.copy2(b / name, data / name)
             out.append(name)
     if (b / "qdrant.tar.gz").exists():

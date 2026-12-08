@@ -36,6 +36,9 @@ def durable_connect(path) -> "sqlite3.Connection":
     Many stores share app.db from separate connections: without WAL one writer blocks every reader,
     and without busy_timeout a brief overlap raised 'database is locked' (crash loops on restart)."""
     import sqlite3 as _s
+    from pathlib import Path as _P
+    if str(path) != ":memory:":
+        _P(str(path)).parent.mkdir(parents=True, exist_ok=True)
     c = _s.connect(str(path), check_same_thread=False)
     if str(path) != ":memory:":
         c.execute("PRAGMA journal_mode=WAL")

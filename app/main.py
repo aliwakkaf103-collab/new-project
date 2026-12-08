@@ -80,7 +80,7 @@ from bots.telegram_bot import build_dispatcher, build_project_dispatcher, make_b
 
 log = logging.getLogger("app")
 
-APP_VERSION = "3.82"  # single source of truth: web router, admin router, and the architecture diagram
+APP_VERSION = "3.83"  # single source of truth: web router, admin router, and the architecture diagram
 
 
 def create_app(settings: Settings | None = None, router: ModelRouter | None = None, bot=None,
@@ -282,6 +282,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             await pbot.set_webhook(f"{s.public_base_url.rstrip('/')}/telegram/project-webhook",
                                    secret_token=s.project_webhook_secret or None,
                                    drop_pending_updates=False, allowed_updates=["message", "message_reaction"])
+            # project bot: no callback_query — approvals live on the main bot only; the companion never sends buttons
             log.info("project webhook set")
         if pbot is not None and operator is not None:
             async def psend(chat_id: int, text: str):
