@@ -25,10 +25,20 @@ log = logging.getLogger("router")
 KINDS = ("fast", "deep", "code", "vision")
 
 
+from app.dataclass import PRIVATE, PUBLIC, prepare  # noqa: E402
+
+
 class AllProvidersFailed(Exception):
     def __init__(self, errors: dict[str, str]):
         self.errors = errors
         super().__init__("all providers failed: " + "; ".join(f"{k}: {v}" for k, v in errors.items()))
+
+
+class PrivateUnavailable(AllProvidersFailed):
+    """Item 9: no allowed provider can take a non-public call. Nothing was sent; callers say so honestly."""
+
+    def __init__(self, why: str = "no allowed provider"):
+        super().__init__({"privacy": why})
 
 
 @dataclass
@@ -165,9 +175,12 @@ class ModelRouter:
 
     async def complete(self, messages: list[dict], kind: str = "fast", *, use_cache: bool = False,
                        force: str | None = None, prepend: list[Candidate] | None = None,
-                       exclude: set[str] | None = None, **params: Any) -> Result:
+                       exclude: set[str] | None = None, data_class: str = PRIVATE, **params: Any) -> Result:
         if kind not in KINDS:
             raise ValueError(f"unknown kind {kind}")
+        messages = prepare(messages, data_class)  # item 9: redact always, cap private excerpts, SECRET raises
+        if data_class != PUBLIC:
+            use_cache = False  # private/unclassified text never enters the shared answer cache
         ck = self._cache_key(kind, messages) if use_cache else ""
         if use_cache and ck in self._cache:
             r = self._cache[ck]
@@ -187,6 +200,8 @@ class ModelRouter:
             chain = [c for c in chain if c.provider not in exclude]
             use_cache = False
         if not chain:
+            if data_class != PUBLIC:
+                raise PrivateUnavailable("no allowed provider configured for " + kind)
             raise AllProvidersFailed({"config": "no provider configured for " + kind})
         now = self._clock()
         live = [c for c in chain if self._cooldown_until.get(c.key, 0) <= now]
@@ -223,16 +238,19 @@ class ModelRouter:
         raise AllProvidersFailed(errors)
 
     async def complete_structured(self, messages: list[dict], response_model: type, kind: str = "fast",
-                                  use_cache: bool = False, **params: Any):
+                                  use_cache: bool = False, data_class: str = PRIVATE, **params: Any):
         """Standard structured-output call: Instructor on top of the same fallback chain.
         use_cache caches the parsed object by (kind, model, messages): for classifiers/planners with static prompts."""
+        messages = prepare(messages, data_class)  # item 9: same door for structured calls
         ck = ""
-        if use_cache:
+        if use_cache:  # structured caches hold derived plans/intents keyed by the exact input, not answer text
             ck = self._cache_key(kind + ":" + response_model.__name__, messages)
             if ck in self._scache:
                 return self._scache[ck]
         chain = self.chains.get(kind, [])
         if not chain:
+            if data_class != PUBLIC:
+                raise PrivateUnavailable("no allowed provider configured for " + kind)
             raise AllProvidersFailed({"config": "no provider configured for " + kind})
         now = self._clock()
         order = [c for c in chain if self._cooldown_until.get(c.key, 0) <= now] or chain
