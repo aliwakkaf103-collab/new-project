@@ -113,6 +113,9 @@ class GoogleService:
     LINKED_MSG = "تم الربط للقراءة بس. ارجع لتيليغرام."
 
     def __init__(self, store: TokenStore, client_id: str, client_secret: str, redirect_uri: str):
+        # Structural read-only (external review 5:43): every Google integration is readonly-scoped,
+        # enforced here so a future subclass cannot quietly widen it. Widening = Ali merges a change.
+        assert self.SCOPE.endswith(".readonly"), f"non-readonly Google scope refused: {self.SCOPE}"
         self.store, self.cid, self.secret, self.redirect = store, client_id, client_secret, redirect_uri
 
     @property

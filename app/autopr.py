@@ -11,6 +11,8 @@ import logging
 import re
 from dataclasses import dataclass
 
+from app import freeze
+
 log = logging.getLogger("autopr")
 DIR = "app/forged"
 NAME_OK = re.compile(r"^[a-z0-9_]{3,30}$")
@@ -78,9 +80,12 @@ class AutoPR:
             return None
 
     async def propose_change(self, slug: str, title: str, body: str, files: dict[str, str], prefix: str = "fix") -> PRResult:
-        """Open a PR with the given full-file contents on a new branch <prefix>/<slug>. Never pushes to the base branch."""
+        """Open a PR with the given full-file contents on a new branch <prefix>/<slug>. Never pushes to the base branch.
+        Protected paths (CI, auth, vault, this machinery) can never appear in an automated PR."""
         if not re.match(r"^[a-z0-9_\-]{3,50}$", slug) or not files:
             return PRResult(error="bad slug or no files")
+        if any(freeze.protected(p) for p in files):
+            return PRResult(error="protected path")
         try:
             r = self.gh.rest
             base = self.base or (await r.repos.async_get(self.owner, self.name)).parsed_data.default_branch
@@ -119,7 +124,10 @@ class AutoPR:
             return None
 
     async def merge_pr(self, number: int, title: str = "") -> tuple[bool, str]:
-        """Squash-merge. Returns (ok, merge_sha or error name)."""
+        """Squash-merge. Returns (ok, merge_sha or error name). A merge writes the base branch (= deploys),
+        so it is frozen by default (external review 5:43): Ali merges on GitHub, the bot never does."""
+        if freeze.frozen("merge"):
+            return False, "frozen: self-merge is off, merge on GitHub"
         try:
             res = (await self.gh.rest.pulls.async_merge(self.owner, self.name, number, data={"merge_method": "squash", "commit_title": title[:200]} if title else {"merge_method": "squash"})).parsed_data
             return bool(res.merged), (res.sha or "")
@@ -140,7 +148,11 @@ class AutoPR:
 
     async def revert_to_parent(self, merge_sha: str, message: str) -> tuple[bool, str]:
         """Restore the tree of merge_sha's first parent as ONE new commit on the base branch (fast-forward, no force).
-        Refuses when something else landed after merge_sha, so nobody's later work is silently undone."""
+        Refuses when something else landed after merge_sha, so nobody's later work is silently undone.
+        This is the brake Ali explicitly pre-authorized (11:13: auto-revert of a bad deploy to the previous
+        known-good); it stays live unless SELF_DEPLOY is flipped to False."""
+        if freeze.frozen("deploy"):
+            return False, "frozen: auto-revert is off"
         try:
             r = self.gh.rest
             base = self.base or (await r.repos.async_get(self.owner, self.name)).parsed_data.default_branch

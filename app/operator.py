@@ -292,10 +292,14 @@ class Operator:
         return sent
 
     async def try_repair(self, e: dict, d: Diagnosis, send) -> int:
-        """Stages 3-4 for a code problem of low or medium risk: at most 2 attempts per problem per day, 5 PRs per day."""
+        """Stages 3-4 for a code problem of low or medium risk: at most 2 attempts per problem per day, 5 PRs per day.
+        Frozen by default (external review 5:43): diagnosis and alerts stay read-only; Ali re-enables by merging a change."""
+        from app import freeze
+        if freeze.frozen("fix") and freeze.frozen("merge"):
+            return 0  # read-only diagnosis: no fix PRs, no library auto-adds
         if d.kind != "code" or d.risk == "high":
             return 0
-        if self.libadd is not None:
+        if self.libadd is not None and not freeze.frozen("merge"):
             from app.libadd import missing_module
             mod = missing_module(e["trace"])
             if mod:
@@ -311,7 +315,7 @@ class Operator:
                         self.store.set_pr(e["fp"], state="merged", merge_sha=row.get("merge_sha", ""), merged_at=self.clock())
                 await send(self.owner_id, note)
                 return 1
-        if self.repairer is None or not d.fix:
+        if self.repairer is None or not d.fix or freeze.frozen("fix"):
             return 0
         day = time.strftime("%Y-%m-%d")
         tries, prs = int(self.store.get_state(f"rep_{e['fp']}_{day}", "0")), int(self.store.get_state("prs_" + day, "0"))
@@ -363,6 +367,8 @@ class Operator:
             return "الإصلاح فيه تعارض مع آخر نسخة، ما رح أدمجه. بحاجة قرارك."
         ok, sha = await self.pr.merge_pr(row["number"], f"fix {fp} (operator)")
         if not ok:
+            if "frozen" in sha:
+                return "الدمج من البوت مقفل حاليا (مراجعة خارجية). ادمجه من GitHub مباشرة، وبعد النشر براقب كالعادة."
             return f"فشل الدمج ({sha}). ما تغيّر شي."
         self.store.set_pr(fp, state="merged", merge_sha=sha, merged_at=self.clock())
         return f"دمجت الإصلاح {fp}. Railway بينشره بحوالي دقيقة، وبعدها براقب 5 دقائق وبخبرك."
