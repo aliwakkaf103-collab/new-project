@@ -102,7 +102,9 @@ async def test_failed_send_retries():
             raise RuntimeError("net")
 
     assert await r.deliver_due(flaky) == 0
-    assert await r.deliver_due(flaky) == 1
+    assert await r.deliver_due(flaky) == 0  # the claim hold (5 min) blocks a tight-loop retry (item 7)
+    clock[0] += 301
+    assert await r.deliver_due(flaky) == 1  # retried after the hold
 
 
 async def test_parse_failure_falls_back_to_chat():
