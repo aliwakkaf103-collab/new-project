@@ -255,6 +255,17 @@ class Assistant:
                 out = strip_promise_sentences(out)
         if plan is not None and plan.deep_check and not wants_tool and out not in (self._loc(chat_id, CLARIFY), self._loc(chat_id, FAIL_TEXT)):
             out = await critique(self.router, text, out, ctx)
+        if (out == self._loc(chat_id, CLARIFY) and len(h) >= 2 and h[-1]["role"] == "user"
+                and h[-2]["role"] == "assistant" and h[-2]["content"] == self._loc(chat_id, CLARIFY)):
+            # N7 loop guard: a second identical clarification never ships. Commit to the best guess, said openly.
+            try:
+                out = (await self.router.complete(
+                    [*msgs, {"role": "system", "content": self._loc(chat_id,
+                        "علي وضّح مرتين ولسا السؤال مو واضح: ممنوع سؤال توضيح تالت. اختر أفضل تفسير عندك لقصده، "
+                        "ابدأ الرد بـ«حاسب قصدك …» بصراحة، وجاوب على هالتفسير كاملا.")}],
+                    kind=kind, force=force, **self._mine(chat_id, kind))).text
+            except AllProvidersFailed:
+                pass
         h.append({"role": "assistant", "content": out})
         canned = {self._loc(chat_id, r) for r in KNOWN_REPLIES} | {self._loc(chat_id, CLARIFY), self._loc(chat_id, FAIL_TEXT)}
         if srcs and out not in canned:  # N5: a clarification/fallback never carries a sources block
