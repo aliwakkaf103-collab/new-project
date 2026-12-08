@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from pydantic import BaseModel, Field
 
+from app.migrate import migrate, sql_step
 from app.tools.gold import OZ_G, fx_rate, gold_quotes, pick_price
 
 log = logging.getLogger("alerts")
@@ -46,13 +47,12 @@ class AlertStore:
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path), check_same_thread=False)
-        self.db.executescript("""
+        migrate(self.db, "alerts", [(1, sql_step("""
         CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, kind TEXT, unit TEXT,
             threshold REAL, window_h REAL, hhmm TEXT, active INTEGER DEFAULT 1, armed INTEGER DEFAULT 1, last_fired REAL DEFAULT 0, last_day TEXT DEFAULT '');
         CREATE TABLE IF NOT EXISTS alert_voice(alert_id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS samples(ts REAL, unit TEXT, price REAL);
-        CREATE INDEX IF NOT EXISTS ix_samples ON samples(unit, ts);""")
-        self.db.commit()
+        CREATE INDEX IF NOT EXISTS ix_samples ON samples(unit, ts);"""))])
 
     def add(self, chat_id, kind, unit, threshold, window_h, hhmm) -> int:
         c = self.db.execute("INSERT INTO alerts(chat_id,kind,unit,threshold,window_h,hhmm) VALUES(?,?,?,?,?,?)",

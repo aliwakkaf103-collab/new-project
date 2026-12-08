@@ -15,6 +15,8 @@ from pathlib import Path
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
+from app.migrate import migrate, sql_step
+
 PAIR_TTL = 600
 MAX_OUTPUT = 1500
 
@@ -28,12 +30,11 @@ class TaskerStore:
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db, self.lock = sqlite3.connect(str(path), check_same_thread=False), threading.Lock()
-        self.db.executescript(
+        migrate(self.db, "tasker", [(1, sql_step(
             "CREATE TABLE IF NOT EXISTS pair_codes(code TEXT PRIMARY KEY, chat_id INTEGER, expires REAL);"
             "CREATE TABLE IF NOT EXISTS phones(phone_id TEXT PRIMARY KEY, chat_id INTEGER, name TEXT, token_hash TEXT);"
             "CREATE TABLE IF NOT EXISTS tasks(phone_id TEXT, name TEXT, sensitive INTEGER, PRIMARY KEY(phone_id, name));"
-            "CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, phone_id TEXT, task TEXT, status TEXT, result TEXT, ts REAL)")
-        self.db.commit()
+            "CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, phone_id TEXT, task TEXT, status TEXT, result TEXT, ts REAL)"))])
 
     def new_pair_code(self, chat_id: int, now: float) -> str:
         code = f"{secrets.randbelow(900000) + 100000}"

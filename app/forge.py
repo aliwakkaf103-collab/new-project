@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 
 from app import codecheck
 from app.digest import FWD_PREFIX
+from app.migrate import migrate, sql_step
 from app.toolreg import Tool
 
 log = logging.getLogger("forge")
@@ -166,12 +167,11 @@ class ForgeStore:
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db, self.lock = sqlite3.connect(str(path), check_same_thread=False), threading.Lock()
-        self.db.executescript("""
+        migrate(self.db, "forge", [(1, sql_step("""
         CREATE TABLE IF NOT EXISTS forge_skills(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, description TEXT, code TEXT, h TEXT,
             tests TEXT, report TEXT, status TEXT, scope TEXT DEFAULT '', created REAL, approved REAL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS forge_meta(k TEXT PRIMARY KEY, v TEXT);
-        CREATE TABLE IF NOT EXISTS forge_log(ts REAL, chat_id INTEGER, name TEXT, ok INTEGER);""")
-        self.db.commit()
+        CREATE TABLE IF NOT EXISTS forge_log(ts REAL, chat_id INTEGER, name TEXT, ok INTEGER);"""))])
 
     def add(self, name, description, code, tests, report, status, now) -> int:
         with self.lock:

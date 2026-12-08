@@ -54,7 +54,7 @@ def fingerprint(exc_type: str, trace: str, message: str) -> str:
 class ErrorStore:
     def __init__(self, path: str | Path = ":memory:"):
         self.db = sqlite3.connect(str(path), check_same_thread=False)
-        migrate(self.db, [(1, sql_step("""CREATE TABLE IF NOT EXISTS op_errors(fp TEXT PRIMARY KEY, first REAL, last REAL, count INTEGER,
+        migrate(self.db, "op_errors", [(1, sql_step("""CREATE TABLE IF NOT EXISTS op_errors(fp TEXT PRIMARY KEY, first REAL, last REAL, count INTEGER,
             exc_type TEXT, message TEXT, trace TEXT, status TEXT, diagnosis TEXT, notified INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS op_state(k TEXT PRIMARY KEY, v TEXT);
         CREATE TABLE IF NOT EXISTS op_prs(fp TEXT PRIMARY KEY, number INTEGER, url TEXT, state TEXT,

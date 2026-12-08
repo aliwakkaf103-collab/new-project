@@ -20,6 +20,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from app.format import tidy
+from app.migrate import add_column_step, migrate, sql_step
 from app.web_page import PAGE
 
 log = logging.getLogger("web")
@@ -38,16 +39,14 @@ class WebStore:
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db, self.lock = sqlite3.connect(str(path), check_same_thread=False), threading.Lock()
-        self.db.executescript("""
+        migrate(self.db, "web", [
+            (1, sql_step("""
         CREATE TABLE IF NOT EXISTS web_sessions(h TEXT PRIMARY KEY, chat_id INTEGER, exp REAL);
         CREATE TABLE IF NOT EXISTS web_codes(chat_id INTEGER PRIMARY KEY, h TEXT, exp REAL, tries INTEGER DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS web_links(h TEXT PRIMARY KEY, chat_id INTEGER, exp REAL);""")
-        for col in ("created REAL DEFAULT 0", "ua TEXT DEFAULT ''"):  # older deployments: add the columns in place
-            try:
-                self.db.execute(f"ALTER TABLE web_sessions ADD COLUMN {col}")
-            except sqlite3.OperationalError:
-                pass
-        self.db.commit()
+        CREATE TABLE IF NOT EXISTS web_links(h TEXT PRIMARY KEY, chat_id INTEGER, exp REAL);""")),
+            (2, add_column_step("web_sessions", "created REAL DEFAULT 0")),  # older deployments: added in place
+            (3, add_column_step("web_sessions", "ua TEXT DEFAULT ''")),
+        ])
 
     def add_session(self, chat_id: int, now: float, ua: str = "") -> str:
         tok = secrets.token_urlsafe(32)

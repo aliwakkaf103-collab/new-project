@@ -76,7 +76,7 @@ def _tokens(text: str) -> set[str]:
 class ProjectStore:
     def __init__(self, path: str | Path = ":memory:"):
         self.db = sqlite3.connect(str(path), check_same_thread=False)
-        migrate(self.db, [(1, sql_step(
+        migrate(self.db, "project", [(1, sql_step(
             "CREATE TABLE IF NOT EXISTS project_notes(id INTEGER PRIMARY KEY, chat_id INTEGER, ts REAL, kind TEXT, text TEXT)"))])
 
     def add(self, chat_id: int, kind: str, text: str) -> int:

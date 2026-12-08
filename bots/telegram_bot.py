@@ -8,7 +8,7 @@ from typing import Any
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatAction
 from aiogram.filters import Command
-from aiogram.types import BufferedInputFile, Message
+from aiogram.types import BufferedInputFile, Message, MessageReactionUpdated, ReactionTypeEmoji
 
 from app.brain.assistant import Assistant
 from app.conversation import Batcher
@@ -67,7 +67,7 @@ async def keep_typing(bot: Any, chat_id: int, stop: asyncio.Event, interval: flo
             pass
 
 
-def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None) -> Router:
+def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None, reactions=None) -> Router:
     r = Router()
     allowed = allowed_ids.ids if hasattr(allowed_ids, "ids") else set(allowed_ids)  # live set: whitelist edits apply at once
     batcher = Batcher()
@@ -82,6 +82,12 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
 
     # Only Ali gets any reply. Everyone else is ignored silently.
     r.message.filter(lambda m: bool(m.from_user) and m.from_user.id in allowed)
+
+    if reactions is not None:  # 14.1.4: record the CURRENT emoji set per message; never reply to a reaction
+        @r.message_reaction(lambda u: bool(u.user) and u.user.id in allowed)
+        async def on_reaction(update: MessageReactionUpdated):
+            emojis = [x.emoji for x in update.new_reaction if isinstance(x, ReactionTypeEmoji)]
+            reactions.set(update.chat.id, update.message_id, emojis)
 
     def tts_voice(chat_id: int):
         return assistant.prefs.get(chat_id)["tts"] if getattr(assistant, "prefs", None) else None
@@ -394,9 +400,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     return r
 
 
-def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None) -> Dispatcher:
+def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None, reactions=None) -> Dispatcher:
     dp = Dispatcher()
-    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest, ledger, hooks, webauth, docmaker, devagent, lab, medialab, webagent, vault))
+    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest, ledger, hooks, webauth, docmaker, devagent, lab, medialab, webagent, vault, reactions))
     return dp
 
 

@@ -80,6 +80,8 @@ from bots.telegram_bot import build_dispatcher, build_project_dispatcher, make_b
 
 log = logging.getLogger("app")
 
+APP_VERSION = "3.70"  # single source of truth: web router, admin router, and the architecture diagram
+
 
 def create_app(settings: Settings | None = None, router: ModelRouter | None = None, bot=None,
                escalator: Escalator | None = None, memory: LongMemory | None = None, reminders: Reminders | None = None) -> FastAPI:
@@ -183,9 +185,11 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     voice_engine = Voice(s.data_dir, s.gemini_api_key, s.stt_model, groq_api_key=s.groq_api_key)
     web_store = WebStore(f"{s.data_dir}/app.db")
     webauth = WebAuth(web_store, s.public_base_url)
+    from app.reactions import ReactionStore
+    reaction_store = ReactionStore(f"{s.data_dir}/app.db")
     dp = build_dispatcher(assistant, allow, router.stats,
                           voice_engine,
-                          DocReader(router, s.gemini_api_key, s.stt_model, analyst=DataAnalyst(router, E2BRunner(s.e2b_api_key)) if s.e2b_api_key else None), expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks, webauth, docmaker=docmaker, devagent=devagent, lab=ImageLab(), medialab=MediaLab(), webagent=webagent, vault=vault_store)
+                          DocReader(router, s.gemini_api_key, s.stt_model, analyst=DataAnalyst(router, E2BRunner(s.e2b_api_key)) if s.e2b_api_key else None), expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks, webauth, docmaker=docmaker, devagent=devagent, lab=ImageLab(), medialab=MediaLab(), webagent=webagent, vault=vault_store, reactions=reaction_store)
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
     pbot = pdp = operator = companion = None
@@ -377,10 +381,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     if bot is not None and webauth is not None:
         async def send_code(chat_id: int, code: str):
             await bot.send_message(chat_id, f"رمز دخول المتصفح: {code}\nصالح 5 دقائق. إذا مو أنت اللي طلبته تجاهله.")
-        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.66"))
+        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version=APP_VERSION))
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.66", convlog=convlog, allowlist=allow, profiles=profiles,
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version=APP_VERSION, convlog=convlog, allowlist=allow, profiles=profiles,
                                           companion=companion, operator=operator, memory=memory, reminders_store=reminders.store, prefs=prefs))
 
     return app

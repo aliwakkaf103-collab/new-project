@@ -16,6 +16,7 @@ from typing import Awaitable, Callable
 from zoneinfo import ZoneInfo
 
 from app.alerts import describe, parse_daily
+from app.migrate import migrate, sql_step
 from app.reminders import fmt_local
 
 log = logging.getLogger("brief")
@@ -31,8 +32,7 @@ class BriefStore:
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path), check_same_thread=False)
-        self.db.execute("CREATE TABLE IF NOT EXISTS brief(chat_id INTEGER PRIMARY KEY, hhmm TEXT, last_day TEXT DEFAULT '')")
-        self.db.commit()
+        migrate(self.db, "brief", [(1, sql_step("CREATE TABLE IF NOT EXISTS brief(chat_id INTEGER PRIMARY KEY, hhmm TEXT, last_day TEXT DEFAULT '')"))])
 
     def set(self, chat_id: int, hhmm: str) -> None:
         self.db.execute("INSERT INTO brief(chat_id,hhmm,last_day) VALUES(?,?, '') ON CONFLICT(chat_id) DO UPDATE SET hhmm=?, last_day=''",

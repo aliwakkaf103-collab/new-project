@@ -32,6 +32,14 @@ _TIME_ONLY = re.compile(
     r"بعد\s+(?:ساعة|ساعتين|ربع\s*ساعة|نص\s*ساعة|نصف\s*ساعة|شوي|شوية|دقيقة|دقيقتين|دقايق|[0-9٠-٩]+\s*(?:دقيقة|دقايق|ساعة|ساعات|يوم|يومين|أيام|ايام)))",
     re.I)
 _DAY_ONLY = re.compile(r"(?:ال)?(?:احد|أحد|اثنين|تنين|اثنان|ثلاثاء?|اربعاء?|أربعاء?|خميس|جمعه|جمعة|سبت)(?:\s+الجاي(?:ة)?)?")
+# A clock time in the text: «الساعة ٩», a daypart (الصبح/المسا/الظهر...), or a relative «بعد ساعة/دقايق».
+# Date words alone (بكرا، الجمعة) are NOT a time: a midnight parse then means "no time given".
+_EXPLICIT_TIME = re.compile(
+    r"الساعة\s*[0-9٠-٩]|"
+    r"(?:الصبح|صباحا|المسا|مساء|العشية|الليلة|الليل|الظهر|الضهر|العصر|الفجر)|"
+    r"بعد\s+(?:ساعة|ساعتين|ربع\s*ساعة|نص\s*ساعة|نصف\s*ساعة|شوي|شوية|دقيقة|دقيقتين|دقايق|[0-9٠-٩]+\s*(?:دقيقة|دقايق|ساعة|ساعات))",
+    re.I)
+DEFAULT_HOUR_NOTE = " (حطيتها الساعة ٩ الصبح — إذا بدك وقت تاني قلي)"
 
 
 def bare_reminder(text: str) -> bool:
@@ -49,7 +57,7 @@ class ParsedReminder(BaseModel):
     is_reminder: bool = Field(description="true only if the user asks to be reminded of something at a time")
     task: str = Field(default="", description="what to remind, in the user's language, short")
     due_iso: str = Field(default="", description="local datetime ISO 8601 with offset, e.g. 2026-12-08T09:00:00+03:00; for a recurring one, its NEXT occurrence")
-    repeat: str = Field(default="", description="'' for once, 'daily' for every day, 'weekly' for every week on the same weekday")
+    repeat: str = Field(default="", description="'' for once, 'daily' for every day, 'weekly' for every week on the same weekday, 'every:N' for every N minutes («كل ساعتين» -> every:120، «كل نص ساعة» -> every:30)")
     ask: bool = Field(default=False, description="true if the user wants the bot to ASK them something at that time (e.g. 'ask me my weekend plan') rather than remind them of a task")
 
 
@@ -57,7 +65,9 @@ def parse_prompt(now: datetime) -> str:
     return (f"الوقت الحالي بدمشق: {now.strftime('%Y-%m-%dT%H:%M:%S%z')} ({now.strftime('%A')}). "
             "استخرج التذكير من رسالة علي. حوّل الأوقات النسبية (بكرا، بعد ساعة، الجمعة) إلى وقت مطلق بتوقيت دمشق "
             "(+03:00). إذا ما في وقت واضح خلّي is_reminder=false. إذا طلب تكرارا («كل خميس»، «كل يوم»، «كل أسبوع») حط repeat=weekly أو daily "
-            "وحط due_iso أول موعد قادم. إذا طلب أن تسأله أنت عن شي («اسألني عن خطة الويكند») حط ask=true والـ task هو السؤال نفسه.")
+            "وإذا طلب فاصلا زمنيا («كل ساعتين»، «كل نص ساعة»، «كل ١٥ دقيقة») حط repeat=every:N حيث N الدقايق. "
+            "وحط due_iso أول موعد قادم. إذا ذكر تاريخا بلا وقت (مثلا «بكرا» بس) حط الساعة 09:00 مو 00:00. "
+            "إذا طلب أن تسأله أنت عن شي («اسألني عن خطة الويكند») حط ask=true والـ task هو السؤال نفسه.")
 
 
 class ReminderStore:
@@ -65,7 +75,7 @@ class ReminderStore:
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path), check_same_thread=False)
-        migrate(self.db, [
+        migrate(self.db, "reminders", [
             (1, sql_step("""CREATE TABLE IF NOT EXISTS reminders(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, task TEXT, due REAL, sent INTEGER DEFAULT 0)""")),
             (2, add_column_step("reminders", "repeat TEXT DEFAULT ''")),
@@ -134,6 +144,27 @@ def fmt_local(ts: float) -> str:
     return f"{AR_DAYS[d.weekday()]} {d:%Y-%m-%d %H:%M}"
 
 
+def every_minutes(repeat: str) -> int | None:
+    """«كل ساعتين» is stored as every:120 (minutes). Valid range 5..1440; anything else is dropped."""
+    m = re.fullmatch(r"every:(\d+)", repeat or "")
+    n = int(m.group(1)) if m else 0
+    return n if 5 <= n <= 1440 else None
+
+
+def every_ar(minutes: int) -> str:
+    if minutes == 15:
+        return "كل ربع ساعة"
+    if minutes == 30:
+        return "كل نص ساعة"
+    if minutes == 60:
+        return "كل ساعة"
+    if minutes == 120:
+        return "كل ساعتين"
+    if minutes % 60 == 0:
+        return f"كل {minutes // 60} ساعات"
+    return f"كل {minutes} دقيقة"
+
+
 class Reminders:
     def __init__(self, store: ReminderStore, router, clock: Callable[[], float] = time.time):
         self.store, self.router, self.clock = store, router, clock
@@ -165,6 +196,11 @@ class Reminders:
             due = datetime.fromisoformat(p.due_iso)
             if due.tzinfo is None:
                 due = due.replace(tzinfo=TZ)
+            # No clock time in the text but the model returned midnight: that is "no time given", not
+            # midnight (live 5:28: «ذكّرني بكرا اتصل بالدكتور» was saved for 00:00). Default 09:00, say it.
+            defaulted = (due.hour, due.minute) == (0, 0) and not _EXPLICIT_TIME.search(text)
+            if defaulted:
+                due = due.replace(hour=9)
         except Exception as e:  # parse failure falls back to normal chat
             log.warning("reminder parse failed: %s", type(e).__name__)
             return None
@@ -181,15 +217,16 @@ class Reminders:
             right = due + timedelta(days=delta)
             return (f"انت قلت «{AR_DAYS[named]}» بس التاريخ اللي فهمته ({fmt_local(due.timestamp())}) مو {AR_DAYS[named]}. "
                     f"تقصد {fmt_local(right.timestamp())}؟ إذا اي كرر الطلب بـ«{AR_DAYS[named]} الجاي» وبحطه.")
-        rep = p.repeat if p.repeat in ("daily", "weekly") else ""
+        rep = p.repeat if p.repeat in ("daily", "weekly") or every_minutes(p.repeat) else ""
         self.store.add(chat_id, task, due.timestamp(), rep, p.ask)
         if rep:
-            every = "كل أسبوع" if rep == "weekly" else "كل يوم"
+            mins = every_minutes(rep)
+            every = every_ar(mins) if mins else ("كل أسبوع" if rep == "weekly" else "كل يوم")
             what = f"بسألك: {task}" if p.ask else f"رح ذكّرك: {task}"
-            return f"تمام يا علي، {what} {every}، أول مرة {fmt_local(due.timestamp())} بتوقيت دمشق. لإلغائها قلي «الغي التذكيرات المتكررة»."
+            return f"تمام يا علي، {what} {every}، أول مرة {fmt_local(due.timestamp())} بتوقيت دمشق.{DEFAULT_HOUR_NOTE if defaulted else ''} لإلغائها قلي «الغي التذكيرات المتكررة»."
         if p.ask:
-            return f"تمام يا علي، رح أسألك: {task} ({fmt_local(due.timestamp())} بتوقيت دمشق)."
-        return f"تمام يا علي، رح ذكّرك: {task} ({fmt_local(due.timestamp())} بتوقيت دمشق)."
+            return f"تمام يا علي، رح أسألك: {task} ({fmt_local(due.timestamp())} بتوقيت دمشق).{DEFAULT_HOUR_NOTE if defaulted else ''}"
+        return f"تمام يا علي، رح ذكّرك: {task} ({fmt_local(due.timestamp())} بتوقيت دمشق).{DEFAULT_HOUR_NOTE if defaulted else ''}"
 
     async def deliver_due(self, send: Callable[[int, str], Awaitable[None]]) -> int:
         n = 0
@@ -197,11 +234,12 @@ class Reminders:
             try:
                 repeat, ask, due = self.store.info(rid)
                 await send(chat_id, f"❓ {task}" if ask else f"⏰ تذكير: {task}")
-                if repeat:  # recurring: next slot in the future, same weekday/clock time (Damascus has no DST now)
-                    step = 7 if repeat == "weekly" else 1
+                if repeat:  # recurring: next slot in the future, same clock time (Damascus has no DST now)
+                    mins = every_minutes(repeat)
+                    step = timedelta(minutes=mins) if mins else timedelta(days=7 if repeat == "weekly" else 1)
                     nxt = datetime.fromtimestamp(due, TZ)
                     while nxt.timestamp() <= self.clock():
-                        nxt = nxt + timedelta(days=step)
+                        nxt = nxt + step
                     self.store.reschedule(rid, nxt.timestamp())
                 else:
                     self.store.mark_sent(rid)

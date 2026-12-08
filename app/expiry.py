@@ -19,6 +19,8 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
+from app.migrate import migrate, sql_step
+
 log = logging.getLogger("expiry")
 TZ = ZoneInfo("Asia/Damascus")
 STAGES = (30, 7, 1, 0)
@@ -40,10 +42,9 @@ class ExpiryStore:
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path), check_same_thread=False)
-        self.db.execute("""CREATE TABLE IF NOT EXISTS expiries(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER,
-            label TEXT, due TEXT, warned TEXT DEFAULT '[]')""")
-        self.db.execute("CREATE TABLE IF NOT EXISTS expiry_meta(k TEXT PRIMARY KEY, v TEXT)")
-        self.db.commit()
+        migrate(self.db, "expiry", [(1, sql_step("""CREATE TABLE IF NOT EXISTS expiries(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER,
+            label TEXT, due TEXT, warned TEXT DEFAULT '[]');
+        CREATE TABLE IF NOT EXISTS expiry_meta(k TEXT PRIMARY KEY, v TEXT);"""))])
 
     def add(self, chat_id: int, label: str, due: str) -> int:
         self.db.execute("DELETE FROM expiries WHERE chat_id=? AND label=?", (chat_id, label))  # same item: replace date

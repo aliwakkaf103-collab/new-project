@@ -6,6 +6,8 @@ import sqlite3
 import threading
 from pathlib import Path
 
+from app.migrate import migrate, sql_step
+
 OWNER_NAME = "علي"
 _AR = r"\u0621-\u064A"  # Arabic letters only (not the Arabic comma)
 _TOKEN = re.compile(rf"(?<![\w{_AR}])علي(?![\w{_AR}])")
@@ -25,9 +27,8 @@ class Profiles:
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db, self.lock = sqlite3.connect(str(path), check_same_thread=False), threading.Lock()
-        self.db.execute("CREATE TABLE IF NOT EXISTS profiles(chat_id INTEGER PRIMARY KEY, name TEXT)")
-        self.db.execute("CREATE TABLE IF NOT EXISTS bot_names(chat_id INTEGER PRIMARY KEY, name TEXT)")
-        self.db.commit()
+        migrate(self.db, "profiles", [(1, sql_step("""CREATE TABLE IF NOT EXISTS profiles(chat_id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE IF NOT EXISTS bot_names(chat_id INTEGER PRIMARY KEY, name TEXT);"""))])
         self.owners = owners  # live set (AllowList.admins)
         self._cache: dict[int, str | None] = {}
 
