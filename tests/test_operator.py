@@ -1,0 +1,127 @@
+import asyncio
+import logging
+from pathlib import Path
+
+from app.operator import Diagnosis, ErrorHandler, ErrorStore, Operator, fingerprint, source_excerpts
+
+
+def boom(n):
+    raise ValueError(f"bad value {n}")
+
+
+class R:
+    def __init__(self, d):
+        self.d, self.calls = d, 0
+
+    async def complete_structured(self, messages, model, kind="fast", **kw):
+        self.calls += 1
+        self.last = messages
+        return self.d
+
+
+def raise_logged(store, n=1, exc=boom):
+    lg = logging.getLogger("t.operator.case")
+    h = ErrorHandler(store)
+    lg.addHandler(h)
+    try:
+        for i in range(n):
+            try:
+                exc(i)
+            except Exception:
+                lg.exception("failed with key gsk_abcdefghijklmnopqrstuv")
+    finally:
+        lg.removeHandler(h)
+
+
+def test_fingerprint_stable_across_numbers():
+    s = ErrorStore()
+    raise_logged(s, 3)
+    assert len(s.recent()) == 1 and s.recent()[0]["count"] == 3
+
+
+def test_secrets_scrubbed_in_store():
+    s = ErrorStore()
+    raise_logged(s)
+    e = s.recent()[0]
+    assert "gsk_abcdefghijkl" not in e["message"] + e["trace"]
+
+
+def test_operator_own_logs_ignored():
+    s = ErrorStore()
+    lg = logging.getLogger("operator")
+    h = ErrorHandler(s)
+    lg.addHandler(h)
+    lg.error("x")
+    lg.removeHandler(h)
+    assert s.recent() == []
+
+
+def test_tick_diagnoses_once_and_notifies_once(tmp_path):
+    s = ErrorStore()
+    raise_logged(s)
+    r = R(Diagnosis(kind="code", cause="قيمة سيئة", files=["app/x.py"], fix="تحقق من القيمة", risk="low"))
+    op = Operator(r, s, Path("."), 7)
+    sent = []
+
+    async def send(cid, text):
+        sent.append((cid, text))
+
+    assert asyncio.run(op.tick(send)) == 1 and sent[0][0] == 7
+    assert "ما غيّرت شي" in sent[0][1] and "قيمة سيئة" in sent[0][1]
+    assert asyncio.run(op.tick(send)) == 0 and r.calls == 1
+
+
+def test_environment_error_gets_no_fix():
+    s = ErrorStore()
+
+    def rl(_):
+        raise RuntimeError("429 quota exceeded")
+    raise_logged(s, 1, rl)
+    op = Operator(R(Diagnosis(kind="code", cause="c", fix="patch it")), s, Path("."), 1)
+    d = asyncio.run(op.diagnose(s.recent()[0]))
+    assert d.kind == "environment" and d.fix == ""
+
+
+def test_recurrence_renotifies_at_threshold():
+    s = ErrorStore()
+    raise_logged(s)
+    op = Operator(R(Diagnosis(kind="code", cause="c")), s, Path("."), 1)
+    sent = []
+
+    async def send(cid, t):
+        sent.append(t)
+    asyncio.run(op.tick(send))
+    raise_logged(s, 6)
+    asyncio.run(op.tick(send))
+    assert len(sent) == 2 and "ما زال يتكرر" in sent[1]
+
+
+def test_pause_and_status_commands():
+    s = ErrorStore()
+    op = Operator(R(None), s, Path("."), 1)
+    assert "أوقفت" in op.command("أوقف المشغّل") and op.paused
+    assert asyncio.run(op.tick(lambda *a: None)) == 0
+    assert "شغّلت" in op.command("شغّل المشغّل") and not op.paused
+    assert "المشغّل" in op.command("المشغّل") and op.command("شو الأخبار") is None
+
+
+def test_daily_cap(monkeypatch):
+    import app.operator as m
+    monkeypatch.setattr(m, "MAX_DIAG_PER_DAY", 1)
+    s = ErrorStore()
+    raise_logged(s)
+    raise_logged(s, 1, lambda _: (_ for _ in ()).throw(KeyError("other")))
+    r = R(Diagnosis(kind="code", cause="c"))
+    op = Operator(r, s, Path("."), 1)
+
+    async def send(*a):
+        pass
+    asyncio.run(op.tick(send))
+    assert r.calls == 1
+
+
+def test_source_excerpt_reads_app_files():
+    root = Path(__file__).parent.parent
+    tb = 'File "/x/app/projectbot.py", line 10, in f\n'
+    assert "projectbot.py" in source_excerpts(tb, root)
+    assert fingerprint("E", tb, "m 1") == fingerprint("E", tb, "m 2")

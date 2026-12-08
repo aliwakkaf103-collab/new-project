@@ -37,6 +37,7 @@ from app.longwrite import LongWriter
 from app.memory import LongMemory, build_mem0
 from app.memory_cmds import MemoryCommands
 from app.memory_quality import make_summarizer
+from app.operator import ErrorHandler, ErrorStore, Operator
 from app.ops import Health
 from app.profiles import Profiles
 from app.projectbot import ProjectCompanion, ProjectStore
@@ -117,14 +118,21 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
                           DocReader(router, s.gemini_api_key, s.stt_model, analyst=DataAnalyst(router, E2BRunner(s.e2b_api_key)) if s.e2b_api_key else None), expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks, webauth, docmaker=docmaker)
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
-    pbot = pdp = None
+    pbot = pdp = operator = None
     if s.project_bot_token:  # strictly off when unset
         pbot = make_bot(s.project_bot_token)
         owners = {s.telegram_admin_user_id} if s.telegram_admin_user_id else set(allow.admins)
-        pdp = build_project_dispatcher(ProjectCompanion(router, ProjectStore(f"{s.data_dir}/app.db"), owners, requests=escalator.store))
+        companion = ProjectCompanion(router, ProjectStore(f"{s.data_dir}/app.db"), owners, requests=escalator.store)
+        pdp = build_project_dispatcher(companion)
+        if owners:
+            err_store = ErrorStore(f"{s.data_dir}/app.db")
+            logging.getLogger().addHandler(ErrorHandler(err_store))
+            operator = Operator(router, err_store, Path(__file__).parent.parent, next(iter(owners)))
+            companion.operator = operator
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        op_task = None
         loop_task = alert_task = brief_task = expiry_task = health_task = focus_task = None
         if bot is not None:
             async def send(chat_id: int, text: str):
@@ -150,7 +158,13 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
                                    secret_token=s.project_webhook_secret or None,
                                    drop_pending_updates=False, allowed_updates=["message"])
             log.info("project webhook set")
+        if pbot is not None and operator is not None:
+            async def psend(chat_id: int, text: str):
+                await pbot.send_message(chat_id, text)
+            op_task = asyncio.create_task(operator.run_forever(psend))
         yield
+        if op_task:
+            op_task.cancel()
         if pbot is not None:
             await pbot.session.close()
         if loop_task:
@@ -240,10 +254,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     if bot is not None and webauth is not None:
         async def send_code(chat_id: int, code: str):
             await bot.send_message(chat_id, f"رمز دخول المتصفح: {code}\nصالح 5 دقائق. إذا مو أنت اللي طلبته تجاهله.")
-        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.26"))
+        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.27"))
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.26", convlog=convlog, allowlist=allow, profiles=profiles))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.27", convlog=convlog, allowlist=allow, profiles=profiles))
 
     return app
 

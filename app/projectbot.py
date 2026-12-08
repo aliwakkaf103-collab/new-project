@@ -50,6 +50,7 @@ class ProjectCompanion:
         self.router, self.store, self.owners, self.requests = router, store, owners, requests
         self.assets = assets
         self._hist: dict[int, list[dict]] = {}
+        self.operator = None  # set by main when the Operator runs
 
     def is_owner(self, chat_id: int) -> bool:
         return chat_id in self.owners
@@ -91,6 +92,8 @@ class ProjectCompanion:
     async def reply(self, chat_id: int, text: str) -> str:
         if not self.is_owner(chat_id):
             return "هالبوت لمشروع علي بس. إذا بدك مساعدك العادي، احكي مع البوت الأساسي."
+        if self.operator is not None and (cmd := self.operator.command(text)) is not None:
+            return cmd
         m = NOTE_RE.match(text)
         if m:
             kind = NOTE_KINDS.get(m.group(1).split()[-1], "note")
