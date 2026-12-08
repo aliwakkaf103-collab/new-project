@@ -406,7 +406,10 @@ def build_project_dispatcher(companion) -> Dispatcher:
         stop = asyncio.Event()
         task = asyncio.create_task(keep_typing(message.bot, cid, stop))
         try:
-            out = await companion.reply(cid, message.text or "")
+            quoted = ""
+            if message.reply_to_message is not None:
+                quoted = (message.reply_to_message.text or message.reply_to_message.caption or "")[:500]
+            out = await companion.reply(cid, message.text or "", reply_to=quoted or None)
         finally:
             stop.set()
             await task

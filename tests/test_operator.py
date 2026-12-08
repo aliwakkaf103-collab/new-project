@@ -154,3 +154,39 @@ def test_missing_module_goes_to_libadd_and_records_merged_pr():
     assert any("أضفتها بنفسي" in x for x in sent)
     row = s.pr(la.calls[0][0])
     assert row["state"] == "merged" and row["merge_sha"] == "sha9" and row["merged_at"]
+
+
+
+def _mk_op(tmp_path):
+    return Operator(R(None), ErrorStore(tmp_path / "e.db"), Path("."), 7)
+
+
+def test_alert_answer_explains_and_maps_fix(tmp_path):
+    op = _mk_op(tmp_path)
+    fp = op.store.record("ServiceUnavailableError", "llm 503 unavailable", "trace")
+    quoted = f"لقيت مشكلة بالبوت: ServiceUnavailableError. رقم المشكلة: {fp}. ما غيّرت شي بالبوت."
+    ans = op.alert_answer(quoted, "فيك تصلحو؟")
+    assert ans and fp in ans and "ServiceUnavailableError" in ans
+
+
+def test_alert_answer_environment_nothing_to_fix(tmp_path):
+    op = _mk_op(tmp_path)
+    fp = op.store.record("ServiceUnavailableError", "llm 503", "trace")
+    d = Diagnosis(kind="environment", cause="المزود معطل", files=[], fix="", risk="low")
+    op.store.set_diag(fp, d, "diagnosed")
+    ans = op.alert_answer(f"رقم المشكلة: {fp}", "فيك تصلحو")
+    assert "مش خلل بالكود" in ans and "بخبرك" in ans
+
+
+def test_alert_answer_open_pr_points_to_approve(tmp_path):
+    op = _mk_op(tmp_path)
+    fp = op.store.record("TypeError", "bad sig", "trace")
+    op.store.db.execute("INSERT INTO op_prs(fp,number,url,state) VALUES(?,7,'https://x/pr/7','open')", (fp,))
+    op.store.db.commit()
+    ans = op.alert_answer(f"رقم المشكلة: {fp}", "فيك تصلحو")
+    assert f"اعتمد الإصلاح {fp}" in ans
+
+
+def test_alert_answer_no_match_returns_none(tmp_path):
+    op = _mk_op(tmp_path)
+    assert op.alert_answer("مرحبا كيفك", "شو الأخبار") is None

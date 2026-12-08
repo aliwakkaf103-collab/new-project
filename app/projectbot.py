@@ -89,9 +89,12 @@ class ProjectCompanion:
                 parts.append("طلبات قدرة مفتوحة:\n" + "\n".join(f"- {r.get('message', '')[:120]}" for r in op))
         return "\n\n".join(parts)
 
-    async def reply(self, chat_id: int, text: str) -> str:
+    async def reply(self, chat_id: int, text: str, reply_to: str | None = None) -> str:
         if not self.is_owner(chat_id):
             return "هالبوت لمشروع علي بس. إذا بدك مساعدك العادي، احكي مع البوت الأساسي."
+        if reply_to and self.operator is not None:
+            if (ans := self.operator.alert_answer(reply_to, text)) is not None:
+                return ans
         if self.operator is not None and (cmd := self.operator.command(text)) is not None:
             return cmd
         if self.operator is not None and (acmd := await self.operator.acommand(text)) is not None:

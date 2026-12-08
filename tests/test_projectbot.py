@@ -53,3 +53,17 @@ def test_feature_off_when_unset():
     from app.main import create_app
     c = TestClient(create_app(Settings(app_env="test", data_dir="/tmp/pb_off")))
     assert c.post("/telegram/project-webhook", json={}).status_code == 503
+
+
+
+def test_reply_to_operator_alert_gets_alert_context(tmp_path):
+    c, r = mk(tmp_path)
+
+    class FakeOp:
+        def command(self, t): return None
+        async def acommand(self, t): return None
+        def alert_answer(self, quoted, question):
+            return "شرح التنبيه" if "abc123def456" in quoted else None
+    c.operator = FakeOp()
+    out = asyncio.run(c.reply(1, "فيك تصلحو", reply_to="رقم المشكلة: abc123def456"))
+    assert out == "شرح التنبيه" and not r.calls

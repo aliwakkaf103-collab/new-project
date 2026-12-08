@@ -91,10 +91,11 @@ class LibWatchSkill:
 
 
 class LibWatchLoop:
-    """Sends the owner one note when updates are found, at most once per 28 days."""
+    """Sends the owner one note when updates are found, at most once per 28 days.
+    send is the gated sender: send(chat_id, text)."""
 
-    def __init__(self, watch: LibWatch, state_path: str | Path, now=time.time):
-        self.watch, self.state_path, self.now = watch, Path(state_path), now
+    def __init__(self, watch: LibWatch, state_path: str | Path, owner_id: int | None = None, now=time.time):
+        self.watch, self.state_path, self.owner_id, self.now = watch, Path(state_path), owner_id, now
 
     def _due(self) -> bool:
         try:
@@ -106,12 +107,12 @@ class LibWatchLoop:
     async def run_forever(self, send) -> None:
         while True:
             try:
-                if self._due():
+                if self.owner_id is not None and self._due():
                     self.state_path.parent.mkdir(parents=True, exist_ok=True)
                     self.state_path.write_text(str(self.now()))
                     out = await self.watch.outdated()
                     if out:
-                        await send(await self.watch.report())
+                        await send(self.owner_id, await self.watch.report())
             except asyncio.CancelledError:
                 raise
             except Exception as e:

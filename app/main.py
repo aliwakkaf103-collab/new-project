@@ -253,7 +253,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             focus_task = asyncio.create_task(focus.run_forever(send))
             health_task = asyncio.create_task(health.run_forever(send))
             feeds_task = asyncio.create_task(FeedLoop(feed_store).run_forever(focus.gate(send, "brief")))
-            libwatch_task = asyncio.create_task(LibWatchLoop(LibWatch(Path(__file__).parent.parent / "requirements.txt"), f"{s.data_dir}/libwatch.txt").run_forever(focus.gate(send, "brief")))
+            libwatch_task = asyncio.create_task(LibWatchLoop(LibWatch(Path(__file__).parent.parent / "requirements.txt"), f"{s.data_dir}/libwatch.txt", owner_id=s.telegram_admin_user_id or (next(iter(allow.admins)) if allow.admins else None)).run_forever(focus.gate(send, "brief")))
         if bot is not None and s.public_base_url:
             await bot.set_webhook(f"{s.public_base_url.rstrip('/')}/telegram/webhook",
                                   secret_token=s.telegram_webhook_secret or None,
@@ -375,10 +375,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     if bot is not None and webauth is not None:
         async def send_code(chat_id: int, code: str):
             await bot.send_message(chat_id, f"رمز دخول المتصفح: {code}\nصالح 5 دقائق. إذا مو أنت اللي طلبته تجاهله.")
-        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.55"))
+        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.56"))
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.55", convlog=convlog, allowlist=allow, profiles=profiles))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.56", convlog=convlog, allowlist=allow, profiles=profiles))
 
     return app
 

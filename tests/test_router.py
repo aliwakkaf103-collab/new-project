@@ -30,11 +30,14 @@ async def test_primary_answers():
     assert res.text == "hi" and calls == ["a"]
 
 
-async def test_fallback_on_429_and_cooldown():
+async def test_fallback_on_429_and_cooldown(monkeypatch):
     t = [0.0]
     r, calls = make({"a": RuntimeError("429 rate limited"), "b": "ok"}, clock=lambda: t[0])
+    async def no_sleep(_s):
+        return None
+    monkeypatch.setattr("asyncio.sleep", no_sleep)
     assert (await r.complete([{"role": "user", "content": "q"}])).text == "ok"
-    assert calls == ["a", "b"]
+    assert calls == ["a", "a", "a", "b"]  # transient 429: 2 jittered retries, then fallback
     calls.clear()
     await r.complete([{"role": "user", "content": "q2"}])
     assert calls == ["b"]  # a is cooling down
@@ -103,3 +106,64 @@ def test_new_free_providers_join_chain_only_with_credentials_and_in_order():
     # half-configured Cloudflare (token without account id) must not be added
     half = build_chains(Settings(cloudflare_api_token="cf", _env_file=None))
     assert not half["fast"]
+
+
+
+async def test_transient_503_retries_same_provider_before_fallback(monkeypatch):
+    r, calls = make({"a": "ok"})
+    orig = r._completion
+    attempts = {"n": 0}
+
+    class Boom(Exception):
+        pass
+    Boom.__name__ = "ServiceUnavailableError"
+
+    async def flaky(model, messages, **kw):
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise Boom("503 Service Unavailable")
+        return await orig(model, messages, **kw)
+
+    async def no_sleep(_s):
+        return None
+    monkeypatch.setattr("asyncio.sleep", no_sleep)
+    r._completion = flaky
+    res = await r.complete([{"role": "user", "content": "q"}])
+    assert res.text == "ok" and attempts["n"] == 3
+
+
+async def test_transient_exhausted_then_falls_back(monkeypatch):
+    r, calls = make({"a": "x", "b": "ok"})
+    async def no_sleep(_s):
+        return None
+    monkeypatch.setattr("asyncio.sleep", no_sleep)
+    r._completion = _transient_bomb_then_ok(r._completion)
+    res = await r.complete([{"role": "user", "content": "q"}])
+    assert res.text == "ok" and "b" in calls
+
+
+def _transient_bomb_then_ok(orig):
+    class Boom(Exception):
+        pass
+    Boom.__name__ = "ServiceUnavailableError"
+
+    async def comp(model, messages, **kw):
+        if model == "a":
+            raise Boom("503")
+        return await orig(model, messages, **kw)
+    return comp
+
+
+async def test_permanent_error_no_retries(monkeypatch):
+    r, calls = make({"a": "x", "b": "ok"})
+    n = {"c": 0}
+    orig = r._completion
+
+    async def comp(model, messages, **kw):
+        if model == "a":
+            n["c"] += 1
+            raise ValueError("bad config")
+        return await orig(model, messages, **kw)
+    r._completion = comp
+    res = await r.complete([{"role": "user", "content": "q"}])
+    assert res.text == "ok" and n["c"] == 1

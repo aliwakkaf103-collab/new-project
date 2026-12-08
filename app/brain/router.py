@@ -5,6 +5,7 @@ On 429 / outage a candidate is put on cooldown and the next one answers.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -136,6 +137,28 @@ class ModelRouter:
     def _cache_key(self, kind: str, messages: list[dict]) -> str:
         return hashlib.sha256(json.dumps([kind, messages], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
+    @staticmethod
+    def _transient(e: Exception) -> bool:
+        """503/429/5xx and connection wobbles deserve a jittered retry before falling back."""
+        name = type(e).__name__.lower()
+        text = str(e)[:300].lower()
+        return any(k in name for k in ("ratelimit", "serviceunavailable", "internalserver", "apiconnection", "timeout", "apitimeout")) \
+            or any(k in text for k in ("429", "500", "502", "503", "504", "overloaded", "unavailable"))
+
+    async def _call(self, c: Candidate, messages: list[dict], params: dict):
+        """One provider call with up to 2 jittered retries on transient errors before we give up on it."""
+        import random
+        attempt = 0
+        while True:
+            try:
+                return await self._completion(model=c.model, messages=messages, timeout=self.timeout_s,
+                                              **c.kwargs, **params)
+            except Exception as e:
+                if attempt >= 2 or not self._transient(e):
+                    raise
+                attempt += 1
+                await asyncio.sleep(random.uniform(0.4, 1.2) * attempt)  # jitter: no thundering herd on a sick provider
+
     async def complete(self, messages: list[dict], kind: str = "fast", *, use_cache: bool = False,
                        force: str | None = None, prepend: list[Candidate] | None = None,
                        exclude: set[str] | None = None, **params: Any) -> Result:
@@ -168,9 +191,8 @@ class ModelRouter:
         errors: dict[str, str] = {}
         for c in order:
             try:
-                resp = await self._completion(model=c.model, messages=messages, timeout=self.timeout_s,
-                                              **c.kwargs, **params)
-            except Exception as e:  # any provider failure -> next
+                resp = await self._call(c, messages, params)
+            except Exception as e:  # retries exhausted -> next provider; the owner hears only if ALL fail
                 errors[c.key] = _hide_key(f"{type(e).__name__}: {str(e)[:200]}", c)
                 self.failures[c.key] += 1
                 self._cooldown_until[c.key] = self._clock() + self.cooldown_s

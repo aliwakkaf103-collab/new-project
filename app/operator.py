@@ -90,6 +90,10 @@ class ErrorStore:
         self.db.execute("UPDATE op_errors SET status=?,diagnosis=? WHERE fp=?", (status, d.model_dump_json() if d else None, fp))
         self.db.commit()
 
+    def pr_for(self, fp: str) -> dict | None:
+        r = self.db.execute("SELECT fp,number,url,state FROM op_prs WHERE fp=?", (fp,)).fetchone()
+        return dict(zip(("fp", "number", "url", "state"), r)) if r else None
+
     def bump_notified(self, fp: str) -> None:
         self.db.execute("UPDATE op_errors SET notified=notified+1 WHERE fp=?", (fp,))
         self.db.commit()
@@ -381,6 +385,34 @@ class Operator:
         else:
             self.store.set_pr(row["fp"], state="revert_failed")
             await send(self.owner_id, f"الإصلاح {row['fp']} ساء الوضع ({why}) وما قدرت أرجّعه تلقائيا ({res}). عاجل: لازم تسوي Rollback من Railway (النشر السابق) أو ترجّع الكومت.")
+
+    def alert_answer(self, quoted: str, question: str) -> str | None:
+        """Owner replied to an operator alert (e.g. «فيك تصلحو»). Answer what it is and its status. None if no alert matched."""
+        m = re.search(r"\b[0-9a-f]{12}\b", quoted or "")
+        e = self.store.get(m.group(0)) if m else None
+        if e is None:
+            return None
+        d = None
+        if e.get("diagnosis"):
+            try:
+                d = Diagnosis.model_validate_json(e["diagnosis"])
+            except Exception:
+                d = None
+        wants_fix = any(k in question for k in ("صلح", "تصلحو", "تصلحها", "تصليح"))
+        lines = [f"هاد التنبيه عن {e['exc_type']}: {e['message'][:160]}. انكرر {e['count']} مرة، رقمه {e['fp']}."]
+        pr = self.store.pr_for(e["fp"])
+        if pr and pr.get("state") == "open":
+            lines.append("جهّزت إصلاح وبانتظار قرارك. لتنزيله اكتب: اعتمد الإصلاح " + e["fp"])
+        elif d and d.kind == "environment":
+            lines.append("سببه بيئة أو مزوّد، مش خلل بالكود، فما في شي «تصلحو» إلنا. براقبه لحالي وبخبرك إذا استمر.")
+        elif d and d.kind == "code":
+            lines.append(f"السبب: {d.cause}")
+            lines.append("بشتغل على إصلاح وبجهّزلك رابط المراجعة لما يخلص. ما في شي عليك هلأ." if wants_fix else "الإصلاح قيد التجهيز.")
+        elif e["status"] == "new":
+            lines.append("لسا ما شخّصته. بشخّصه تلقائيا بأول جولة للمشغّل وبخبرك بالنتيجة.")
+        else:
+            lines.append("تحت المراقبة حاليا. ما غيّرت شي بالبوت.")
+        return "\n".join(lines)
 
     async def run_forever(self, send, interval: float = 300.0) -> None:
         while True:

@@ -50,12 +50,13 @@ async def test_monthly_loop_sends_once_when_due(tmp_path):
         async def outdated(self): return [("fastapi", "0.1", "0.2")]
         async def report(self): return "في تحديثات"
     sent = []
-    loop = LibWatchLoop(W(), tmp_path / "last.txt")
-    task = asyncio.create_task(loop.run_forever(lambda m: sent.append(m)))
+    loop = LibWatchLoop(W(), tmp_path / "last.txt", owner_id=7)
+    async def send(chat_id, text): sent.append((chat_id, text))
+    task = asyncio.create_task(loop.run_forever(send))
     await asyncio.sleep(0.05)
     task.cancel()
     try:
         await task
     except asyncio.CancelledError:
         pass
-    assert sent == ["في تحديثات"] and not loop._due()
+    assert sent == [(7, "في تحديثات")] and not loop._due()
