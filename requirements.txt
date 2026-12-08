@@ -26,3 +26,4 @@ reportlab>=4
 arabic-reshaper>=3
 python-bidi>=0.6
 githubkit>=0.17
+opencv-python-headless>=4.10

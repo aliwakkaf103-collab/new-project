@@ -67,7 +67,7 @@ async def keep_typing(bot: Any, chat_id: int, stop: asyncio.Event, interval: flo
             pass
 
 
-def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None) -> Router:
+def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, lab=None) -> Router:
     r = Router()
     allowed = allowed_ids.ids if hasattr(allowed_ids, "ids") else set(allowed_ids)  # live set: whitelist edits apply at once
     batcher = Batcher()
@@ -296,7 +296,14 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
                 answer = "الملف أكبر من 19 ميغا، ما قدرت أحمّله. ابعته مضغوط أكتر وبقرأه."
             else:
                 buf = await m.bot.download(f)
-                if images is not None and images.wants_edit(m.caption) and (mime or "").startswith("image/"):
+                if lab is not None and (mime or "").startswith("image/") and lab.wants(m.caption):
+                    files, note = await lab.run(buf.read(), m.caption)
+                    for i, (blob, fname) in enumerate(files):
+                        await m.answer_document(BufferedInputFile(blob, filename=fname), caption=note if i == 0 else None)
+                    if files:
+                        return
+                    answer = note
+                elif images is not None and images.wants_edit(m.caption) and (mime or "").startswith("image/"):
                     out, fname, desc = await images.edit(buf.read(), m.caption)
                     if out:
                         await m.answer_document(BufferedInputFile(out, filename=fname), caption=desc)
@@ -327,9 +334,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     return r
 
 
-def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None) -> Dispatcher:
+def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, lab=None) -> Dispatcher:
     dp = Dispatcher()
-    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest, ledger, hooks, webauth, docmaker))
+    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest, ledger, hooks, webauth, docmaker, lab))
     return dp
 
 
