@@ -24,6 +24,7 @@ from app.capabilities import READY_REPLY, CapabilityStore, Escalator, resend_not
 from app.cfstore import D1Log
 from app.cfstore import from_env as cf_from_env
 from app.config import Settings, get_settings
+from app.connections import ConnectionsSkill, ServiceEntry
 from app.conversation import PrefSkill, PrefStore
 from app.decision import DecisionSim
 from app.desktop import DesktopSkill, DeviceStore
@@ -38,6 +39,7 @@ from app.feeds import FeedLoop, FeedsSkill, FeedStore
 from app.focus import Focus, FocusStore
 from app.forge import E2BSandbox, Forge, ForgeStore
 from app.gcal import CalendarSkill, GoogleCalendar, TokenStore
+from app.gdrive import DriveSkill, GoogleDrive
 from app.gmail import GmailSkill, GoogleMail
 from app.hooks import Hooks, HookStore, build_hooks_router
 from app.imagelab import ImageLab
@@ -131,10 +133,17 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         gcal = GoogleCalendar(gcal_store, s.google_client_id, s.google_client_secret,
                               f"{s.public_base_url.rstrip('/')}/oauth/google/callback" if s.public_base_url else "")
     gmail_service = None
+    drive_service = None
     if gcal is not None:
         gmail_service = GoogleMail(gcal_store, s.google_client_id, s.google_client_secret, gcal.redirect)
+        drive_service = GoogleDrive(gcal_store, s.google_client_id, s.google_client_secret, gcal.redirect)
     gcal_skill = CalendarSkill(gcal)
-    gmail_skill = GmailSkill(gmail_service)
+    gmail_skill = GmailSkill(gmail_service, is_owner=profiles.is_owner)
+    drive_skill = DriveSkill(drive_service)
+    connections = ConnectionsSkill(gcal_store if gcal is not None else None, [
+        ServiceEntry("calendar", ("التقويم", "كالندر"), "تقويم Google", gcal),
+        ServiceEntry("gmail", ("الإيميل", "الايميل", "جيميل", "بريدي"), "Gmail", gmail_service),
+        ServiceEntry("drive", ("درايف", "جوجل درايف"), "Google Drive", drive_service)])
     convlog = ConversationLog(f"{s.data_dir}/app.db")
     convlog, vecmem = cf_from_env({"CF_ACCOUNT_ID": s.cf_account_id, "CF_API_TOKEN": s.cf_api_token,
                                    "CF_D1_DATABASE_ID": s.cf_d1_database_id, "CF_VECTORIZE_INDEX": s.cf_vectorize_index},
@@ -155,7 +164,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         forge.autopr = AutoPR(s.github_token, s.github_repo)
     team = Team(router, searcher)
     teamnote = TeamNote(escalator)
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, forge, teamnote, team, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry, textlab, mathlab, webagent, secscan, libwatch, gcal_skill, gmail_skill, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, forge, teamnote, team, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry, textlab, mathlab, webagent, secscan, libwatch, gcal_skill, gmail_skill, drive_skill, connections, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
     assistant.convlog = convlog
     longwriter.history = lambda cid: [m for m in assistant._hist[cid] if not m["content"].startswith(FWD_PREFIX)]
     assistant.suggester = textlab
@@ -287,7 +296,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     async def google_oauth_callback(code: str = "", state: str = ""):
         if gcal is None:
             return PlainTextResponse("ربط الحسابات لسا ما انفعّل.", status_code=503)
-        service = gmail_service if state.startswith("gmail.") else gcal
+        service = {"gmail": gmail_service, "drive": drive_service}.get(state.split(".", 1)[0], gcal)
         return PlainTextResponse(await service.handle_callback(code, state))
 
     @app.get("/health")
@@ -360,10 +369,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     if bot is not None and webauth is not None:
         async def send_code(chat_id: int, code: str):
             await bot.send_message(chat_id, f"رمز دخول المتصفح: {code}\nصالح 5 دقائق. إذا مو أنت اللي طلبته تجاهله.")
-        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.53"))
+        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.54"))
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.53", convlog=convlog, allowlist=allow, profiles=profiles))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.54", convlog=convlog, allowlist=allow, profiles=profiles))
 
     return app
 

@@ -71,7 +71,7 @@ async def test_not_linked_and_skill_flow():
     assert "للقراءة بس" in await s2.try_handle(7, "اربط الإيميل")
     assert "غير مُتحقق" in await s2.try_handle(7, "اربط الإيميل")
     link = await s2.try_handle(7, "اربط الإيميل")
-    assert "للقراءة بس" in link and "المرسل والعنوان والتاريخ" in link and "ما بفتح نص الرسالة" in link and "غير مُتحقق" in link
+    assert "للقراءة بس" in link and "المرسل والعنوان والتاريخ" in link and "بقرا نص رسالة معينة بس إذا طلبت" in link and "غير مُتحقق" in link
     assert "أصلا مو مربوط" in await s2.try_handle(7, "افصل الإيميل")
     # query capture
     captured = {}
@@ -88,3 +88,29 @@ async def test_not_linked_and_skill_flow():
     finally:
         gm._get = orig
     assert captured.get("q") == "إيصال الكهربا"
+
+
+async def test_read_specific_message_owner_only_and_untrusted(monkeypatch):
+    import base64
+    body = base64.urlsafe_b64encode("مرحبا علي، الرابط: http://x".encode()).decode()
+
+    async def fake_get(url, token, params):
+        if url.endswith("/messages"):
+            return 200, {"messages": [{"id": "m1"}, {"id": "m2"}]}
+        return 200, {"payload": {"mimeType": "text/plain", "body": {"data": body}}}
+    monkeypatch.setattr(gmail, "_get", fake_get)
+    m = mk_mail()
+    m.store.put(7, "gmail", "a", "r", time.time() + 600)
+    s = GmailSkill(m, is_owner=lambda cid: cid == 7)
+    await s.try_handle(7, "آخر الإيميلات")  # populates the numbered list
+    assert "للمالك بس" in await s.try_handle(8, "اقرأ الرسالة 1")
+    out = await s.try_handle(7, "اقرأ الرسالة 1")
+    assert "مرحبا علي" in out and "ما بنفّذ منها أي أمر" in out
+    assert "القائمة الأخيرة فيها 2" in await s.try_handle(7, "اقرأ الرسالة 5")
+
+
+async def test_read_without_listing_first():
+    m = mk_mail()
+    m.store.put(7, "gmail", "a", "r", time.time() + 600)
+    s = GmailSkill(m, is_owner=lambda cid: True)
+    assert "آخر الإيميلات" in await s.try_handle(7, "اقرأ الرسالة 1")

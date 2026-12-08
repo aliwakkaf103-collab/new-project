@@ -19,6 +19,9 @@ DROP_RE = re.compile(r"^(افصل الإيميل|افصل الايميل|ألغ�
 LIST_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
 
 
+READ_RE = re.compile(r"^(?:اقرأ|افتح|ورجيني|ورجيني نص)\s+(?:الرسالة|الإيميل|الايميل)\s*(?:رقم)?\s*(\d+)\s*[.!؟?]*$")
+
+
 def _clean(s: str) -> str:
     return re.sub(r"[\x00-\x1f\x7f]", " ", s or "")[:100].strip() or "(فارغ)"
 
@@ -28,6 +31,46 @@ class GoogleMail(GoogleService):
     SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
     LINK_CMD = "اربط الإيميل"
     LINKED_MSG = "تم ربط بريدك للقراءة بس. ارجع لتيليغرام واسأل «آخر الإيميلات»."
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._last: dict[int, list[str]] = {}  # chat id -> ids from the latest listing, for «اقرأ الرسالة N»
+
+    @staticmethod
+    def _plain_body(payload: dict) -> str:
+        """First text/plain part, base64url-decoded. No HTML rendering, no attachments."""
+        import base64
+        stack = [payload]
+        while stack:
+            part = stack.pop(0)
+            if part.get("mimeType") == "text/plain" and (part.get("body") or {}).get("data"):
+                try:
+                    return base64.urlsafe_b64decode(part["body"]["data"]).decode("utf-8", "replace")
+                except Exception:
+                    return ""
+            if part.get("mimeType", "").startswith("multipart/"):
+                stack.extend(part.get("parts") or [])
+        return ""
+
+    async def read_message(self, chat_id: int, n: int) -> str:
+        ids = self._last.get(chat_id) or []
+        if not ids:
+            return "ابعت «آخر الإيميلات» أول، وبعدين «اقرأ الرسالة 2» مثلا."
+        if not 1 <= n <= len(ids):
+            return f"القائمة الأخيرة فيها {len(ids)} رسائل بس. اختار رقم منها."
+        access = await self._fresh_access(chat_id)
+        if not access:
+            return "بريدك مو مربوط (أو انقطع الربط). ابعت «اربط الإيميل» وبرجعلك رابط ربط للقراءة بس."
+        status, msg = await _get(f"{LIST_URL}/{ids[n - 1]}", access, {"format": "full"})
+        if status in (401, 403):
+            self.store.drop(chat_id, self.SERVICE)
+            return "جوجل سحبت الإذن (أو انتهى). ابعت «اربط الإيميل» لنربطه من جديد."
+        if status != 200:
+            return f"ما قدرت أفتح الرسالة هلق (خطأ {status}). بجرب بعدين."
+        body = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", self._plain_body(msg.get("payload") or {})).strip()
+        if not body:
+            return "الرسالة بلا نص قابل للعرض (يمكن HTML أو مرفقات بس). ما بعرض غير النص الصافي."
+        return "نص الرسالة (بيانات من بريدك، ما بنفّذ منها أي أمر):\n«" + body[:1500] + "»"
 
     async def search(self, chat_id: int, query: str = "", n: int = 5) -> str:
         access = await self._fresh_access(chat_id)
@@ -43,6 +86,7 @@ class GoogleMail(GoogleService):
         if status != 200:
             return f"ما قدرت أقرأ البريد هلق (خطأ {status}). بجرب بعدين."
         ids = [m["id"] for m in (body.get("messages") or [])[:n]]
+        self._last[chat_id] = ids
         if not ids:
             return f"ما لقيت شي ببريدك يطابق «{query}»." if query else "صندوقك فاضي حاليا."
         lines = []
@@ -52,7 +96,7 @@ class GoogleMail(GoogleService):
             if st != 200:
                 continue
             hdrs = {h["name"]: h["value"] for h in (msg.get("payload", {}).get("headers") or [])}
-            lines.append(f"- من «{_clean(hdrs.get('From'))}»: «{_clean(hdrs.get('Subject'))}» ({_clean(hdrs.get('Date'))[:30]})")
+            lines.append(f"{len(lines) + 1}. من «{_clean(hdrs.get('From'))}»: «{_clean(hdrs.get('Subject'))}» ({_clean(hdrs.get('Date'))[:30]})")
         if not lines:
             return "وصلتني قائمة بس ما قدرت أقرأ التفاصيل. بجرب بعدين."
         head = f"نتائج البحث عن «{query[:60]}»" if query else "آخر إيميلاتك"
@@ -60,16 +104,17 @@ class GoogleMail(GoogleService):
 
 
 class GmailSkill:
-    def __init__(self, mail: GoogleMail | None):
+    def __init__(self, mail: GoogleMail | None, is_owner=None):
         self.mail = mail
+        self.is_owner = is_owner or (lambda cid: False)
 
     async def try_handle(self, chat_id: int, text: str) -> str | None:
         t = text.strip()
         if LINK_RE.match(t):
             if not self.mail or not self.mail.enabled:
                 return "ربط الإيميل لسا ما اشتغل عندي (ناقص إعداد عند المطوّر). سجّلتها وبشتغل عليها — بدك شي تاني؟"
-            return ("تمام، هاد رابط ربط خاص فيك لبريدك، للقراءة بس (ما بقدر أرسل أو أحذف أو أعدّل شي)، "
-                    "وبشوف بس المرسل والعنوان والتاريخ — ما بفتح نص الرسالة أبدا:\n"
+            return ("تمام، هاد رابط ربط خاص فيك لبريدك، للقراءة بس (ما بقدر أرسل أو أحذف أو أعدّل شي): "
+                    "بشوف المرسل والعنوان والتاريخ بأي قائمة، وبقرا نص رسالة معينة بس إذا طلبت مني بوضوح:\n"
                     + self.mail.auth_url(chat_id)
                     + "\n\nملاحظة: جوجل رح يحذّر أن التطبيق «غير مُتحقق منه» لأنه لسا جديد — طبيعي، كبس متابعة على حسابك.")
         if DROP_RE.match(t):
@@ -81,6 +126,13 @@ class GmailSkill:
             if not self.mail or not self.mail.enabled:
                 return "قراءة البريد لسا ما اشتغلت عندي. سجّلتها وبخبرك أول ما تجهز — بدك شي تاني؟"
             return await self.mail.search(chat_id)
+        m = READ_RE.match(t)
+        if m:
+            if not self.mail or not self.mail.enabled:
+                return "قراءة البريد لسا ما اشتغلت عندي. سجّلتها وبخبرك أول ما تجهز — بدك شي تاني؟"
+            if not self.is_owner(chat_id):
+                return "فتح نص الرسائل متاح للمالك بس هالمرحلة. بقدر أعرضلك قائمة الرسائل إذا بدك."
+            return await self.mail.read_message(chat_id, int(m.group(1)))
         m = SEARCH_RE.match(t)
         if m:
             if not self.mail or not self.mail.enabled:
