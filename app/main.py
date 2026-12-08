@@ -55,6 +55,7 @@ from app.tasker import TaskerSkill, TaskerStore
 from app.tasker import register_routes as register_tasker_routes
 from app.team import Team
 from app.teamnote import TeamNote
+from app.textlab import TextLab
 from app.toolreg import build_tools
 from app.tools.gold import GoldSkill
 from app.tools.mail import EnvMailCredentials, MailSkill
@@ -101,6 +102,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     tasker = TaskerSkill(tasker_store)
     feed_store = FeedStore(f"{s.data_dir}/feeds.db")
     feeds = FeedsSkill(feed_store)
+    textlab = TextLab()
     devagent = DevAgent(router, s.e2b_api_key)
     longwriter = LongWriter(router)
     ledger = Ledger(LedgerStore(f"{s.data_dir}/app.db"), router, f"{s.data_dir}/exports")
@@ -122,9 +124,11 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         forge.autopr = AutoPR(s.github_token, s.github_repo)
     team = Team(router, searcher)
     teamnote = TeamNote(escalator)
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, forge, teamnote, team, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, forge, teamnote, team, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry, textlab, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
     assistant.convlog = convlog
     longwriter.history = lambda cid: [m for m in assistant._hist[cid] if not m["content"].startswith(FWD_PREFIX)]
+    assistant.suggester = textlab
+    textlab.set_rerun(lambda cid, t_: assistant.reply(cid, t_))
     for _sk in assistant.pre_skills:
         if isinstance(_sk, IntentRouter):  # F3: the classifier sees the user's last messages (never forwarded content) to resolve "ابنيها"
             _sk.history = lambda cid: [m["content"] for m in assistant._hist[cid] if m["role"] == "user" and not m["content"].startswith(FWD_PREFIX)]
@@ -287,10 +291,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     if bot is not None and webauth is not None:
         async def send_code(chat_id: int, code: str):
             await bot.send_message(chat_id, f"رمز دخول المتصفح: {code}\nصالح 5 دقائق. إذا مو أنت اللي طلبته تجاهله.")
-        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.41"))
+        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.42"))
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.41", convlog=convlog, allowlist=allow, profiles=profiles))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.42", convlog=convlog, allowlist=allow, profiles=profiles))
 
     return app
 

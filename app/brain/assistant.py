@@ -31,6 +31,9 @@ from app.digest import FWD_PREFIX
 from app.guard import NO_PROMISE, clean_script, has_promise, strip_opener, strip_promise_sentences
 from app.memory import LongMemory
 from app.persona import GENERIC_PERSONA
+from app.textlab import (
+    normalize as _norm_text,  # matching-only form: tashkeel/alef variants stripped
+)
 from app.tools.search import links_text
 
 FAIL_TEXT = "ثواني يا علي وبرجعلك، عم أرتب الاتصال."
@@ -49,7 +52,8 @@ class Assistant:
         self.memory = memory
         self.reminders = reminders
         self.skills = list(skills or [])
-        self.pre_skills = list(pre_skills or [])  # run before reminders (e.g. price alerts share the word 'نبهني')
+        self.pre_skills = list(pre_skills or [])
+        self.suggester = None  # set by main: TextLab fuzzy "did you mean" before the model  # run before reminders (e.g. price alerts share the word 'نبهني')
         self._tasks: set = set()
         self.pinned: dict[int, str] = {}  # manual model per chat; empty = automatic router
         self.last_used: dict[int, object] = {}
@@ -127,8 +131,7 @@ class Assistant:
                 out += f"\n\n(النموذج «{force}» ما ردّ، جاوب {used.provider}: {used.model} بدله.)"
         return out
 
-    async def _reply(self, chat_id: int, text: str, kind: str | None, force: str | None, quoted: str | None = None) -> str:
-        fwd = text.startswith(FWD_PREFIX)  # forwarded content is data: it never triggers skills, commands or tools
+    async def _try_handlers(self, chat_id: int, text: str, fwd: bool) -> str | None:
         for sk in ([] if fwd else self.pre_skills):
             handled = await sk.try_handle(chat_id, text)
             if handled:
@@ -141,6 +144,21 @@ class Assistant:
             handled = await sk.try_handle(chat_id, text)
             if handled:
                 return self._loc(chat_id, handled)
+        return None
+
+    async def _reply(self, chat_id: int, text: str, kind: str | None, force: str | None, quoted: str | None = None) -> str:
+        fwd = text.startswith(FWD_PREFIX)  # forwarded content is data: it never triggers skills, commands or tools
+        handled = await self._try_handlers(chat_id, text, fwd)
+        if handled:
+            return handled
+        if not fwd and _norm_text(text) != text:
+            handled = await self._try_handlers(chat_id, _norm_text(text), fwd)
+            if handled:
+                return handled
+        if not fwd and self.suggester is not None:  # last resort before the model: "did you mean ...?"
+            question = self.suggester.suggest(chat_id, text)
+            if question:
+                return self._loc(chat_id, question)
         h = self._hist[chat_id]
         if kind is None:  # answer quality first: the stronger model for anything beyond a one-liner
             kind = "deep" if len(text) >= 15 or quoted else "fast"
