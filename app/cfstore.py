@@ -16,6 +16,7 @@ import time
 log = logging.getLogger("cfstore")
 API = "https://api.cloudflare.com/client/v4/accounts/{acc}"
 EMBED_MODEL = "gemini-embedding-001"
+EMBED_DIMS = 768  # must match the Vectorize index width
 
 
 class CfHttp:
@@ -41,6 +42,7 @@ class D1Log:
     def __init__(self, http: CfHttp, db_id: str, local, max_len: int = 4000):
         self.http, self.db, self.local, self.max_len = http, db_id, local, max_len
         self._ready = False
+        self.writes_ok, self.writes_fail, self.last_write_ts = 0, 0, None
 
     async def _exec(self, sql: str, params: list) -> list[dict]:
         r = await self.http.post(f"/d1/database/{self.db}/query", {"sql": sql, "params": params})
@@ -62,7 +64,19 @@ class D1Log:
         task = loop.create_task(self._exec(
             "INSERT INTO conversations(ts,chat_id,user_text,bot_text) VALUES(?,?,?,?)",
             [time.time(), chat_id, redact(user_text)[: self.max_len], redact(bot_text)[: self.max_len]]))
-        task.add_done_callback(lambda t: (t.exception() and log.error("d1 add failed: %s", t.exception())) if not t.cancelled() else None)
+        task.add_done_callback(self._after_write)
+
+    def _after_write(self, task) -> None:
+        if task.cancelled():
+            return
+        err = task.exception()
+        if err is None:
+            self.writes_ok += 1
+            self.last_write_ts = time.time()
+            log.info("d1 write ok (total %d)", self.writes_ok)
+        else:
+            self.writes_fail += 1
+            log.error("d1 write failed (total %d): %s", self.writes_fail, type(err).__name__)
 
     def recent(self, limit: int = 50, chat_id: int | None = None, exclude_chat: int | None = None) -> list[dict]:
         """Synchronous interface kept for callers; reads the local mirror (kept fresh by add()) unless a
@@ -91,12 +105,15 @@ class VectorMemory:
 
     def __init__(self, http: CfHttp, index: str, gemini_key: str, top_k: int = 3):
         self.http, self.index, self.key, self.top_k = http, index, gemini_key, top_k
+        self.upserts_ok, self.upserts_fail, self.last_upsert_ts = 0, 0, None
 
     async def _embed(self, text: str) -> list[float] | None:
         try:
             from google import genai
+            from google.genai import types
             cl = genai.Client(api_key=self.key)
-            r = await asyncio.to_thread(cl.models.embed_content, model=EMBED_MODEL, contents=text[:1000])
+            cfg = types.EmbedContentConfig(output_dimensionality=EMBED_DIMS)  # index is EMBED_DIMS-wide; the model default (3072) would be rejected
+            r = await asyncio.to_thread(cl.models.embed_content, model=EMBED_MODEL, contents=text[:1000], config=cfg)
             return list(r.embeddings[0].values)
         except Exception as e:
             log.error("embed failed: %s", type(e).__name__)
@@ -111,18 +128,31 @@ class VectorMemory:
                "metadata": {"chat_id": chat_id, "text": text[:300], "ts": time.time()}}
         try:
             await self.http.post(f"/vectorize/v2/indexes/{self.index}/insert", {}, ndjson=_json.dumps(row) + "\n")
+            self.upserts_ok += 1
+            self.last_upsert_ts = time.time()
+            log.info("vectorize upsert ok (total %d)", self.upserts_ok)
         except Exception as e:
-            log.error("vectorize insert failed: %s", type(e).__name__)
+            self.upserts_fail += 1
+            log.error("vectorize upsert failed (total %d): %s", self.upserts_fail, type(e).__name__)
 
     async def recall(self, chat_id: int, query: str) -> list[str]:
         vec = await self._embed(query)
         if vec is None:
             return []
         try:
-            r = await self.http.post(f"/vectorize/v2/indexes/{self.index}/query",
-                                     {"vector": vec, "topK": self.top_k, "returnMetadata": "all",
-                                      "filter": {"chat_id": chat_id}})
-            matches = (r.get("result") or {}).get("matches") or []
+            try:
+                r = await self.http.post(f"/vectorize/v2/indexes/{self.index}/query",
+                                         {"vector": vec, "topK": self.top_k, "returnMetadata": "all",
+                                          "filter": {"chat_id": chat_id}})
+                matches = (r.get("result") or {}).get("matches") or []
+            except Exception:
+                # a missing metadata index makes filtered queries fail: fall back to an unfiltered
+                # query and keep only this user's rows client-side (never leak another user's text)
+                log.error("filtered vectorize query failed; retrying unfiltered", exc_info=False)
+                r = await self.http.post(f"/vectorize/v2/indexes/{self.index}/query",
+                                         {"vector": vec, "topK": self.top_k * 4, "returnMetadata": "all"})
+                matches = [m for m in (r.get("result") or {}).get("matches") or []
+                           if m.get("metadata", {}).get("chat_id") == chat_id][: self.top_k]
             return [f"من محادثة سابقة (شبه دلالي): «{m.get('metadata', {}).get('text', '')[:160]}»" for m in matches]
         except Exception as e:
             log.error("vectorize query failed: %s", type(e).__name__)

@@ -42,6 +42,7 @@ from app.images import Images
 from app.intent import IntentRouter
 from app.ledger import Ledger, LedgerStore
 from app.libadd import LibAdder
+from app.libwatch import LibWatch, LibWatchLoop, LibWatchSkill
 from app.logging_setup import setup_logging
 from app.longwrite import LongWriter
 from app.mathlab import MathLabSkill
@@ -118,6 +119,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     profiles = Profiles(f"{s.data_dir}/app.db", allow.admins)
     webagent = WebAgentSkill(router, s.e2b_api_key, profiles.is_owner)
     secscan = SecurityScanSkill(profiles.is_owner, root=Path(__file__).parent.parent)
+    libwatch = LibWatchSkill(profiles.is_owner, LibWatch(Path(__file__).parent.parent / "requirements.txt"))
     convlog = ConversationLog(f"{s.data_dir}/app.db")
     convlog, vecmem = cf_from_env({"CF_ACCOUNT_ID": s.cf_account_id, "CF_API_TOKEN": s.cf_api_token,
                                    "CF_D1_DATABASE_ID": s.cf_d1_database_id, "CF_VECTORIZE_INDEX": s.cf_vectorize_index},
@@ -138,7 +140,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         forge.autopr = AutoPR(s.github_token, s.github_repo)
     team = Team(router, searcher)
     teamnote = TeamNote(escalator)
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, forge, teamnote, team, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry, textlab, mathlab, webagent, secscan, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, forge, teamnote, team, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry, textlab, mathlab, webagent, secscan, libwatch, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
     assistant.convlog = convlog
     longwriter.history = lambda cid: [m for m in assistant._hist[cid] if not m["content"].startswith(FWD_PREFIX)]
     assistant.suggester = textlab
@@ -178,8 +180,18 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             def _version():
                 import json as _json
                 return _json.loads((Path(__file__).parent / "assets" / "project" / "progress.json").read_text(encoding="utf-8")).get("version", "?")
+            def _ago(ts):
+                import time as _time
+                if not ts:
+                    return "لسا"
+                m = int((_time.time() - ts) // 60)
+                return f"قبل {m} دقيقة" if m < 120 else f"قبل {m // 60} ساعة"
             def _mem_mode():
-                return "Cloudflare D1 + Vectorize (دائمة)" if isinstance(convlog, D1Log) else "محلية مؤقتة (تصفَر بإعادة النشر)"
+                if not isinstance(convlog, D1Log):
+                    return "محلية مؤقتة (تصفَر بإعادة النشر)"
+                d1 = f"D1: {convlog.writes_ok} كتابة ناجحة و{convlog.writes_fail} فاشلة، آخر كتابة {_ago(convlog.last_write_ts)}"
+                vm = f"Vectorize: {vecmem.upserts_ok} تضمين ناجح و{vecmem.upserts_fail} فاشل، آخر تضمين {_ago(vecmem.last_upsert_ts)}" if vecmem is not None else "Vectorize: غير مفعّل"
+                return f"دائمة (Cloudflare). {d1}. {vm}"
             def _turns_today():
                 import time as _time
                 return str(convlog.count_since(_time.time() - 86400)) + " محادثة بآخر ٢٤ ساعة"
@@ -196,7 +208,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
                 logging.getLogger("main").info("cloudflare memory active: %d turns restored", restored)
             except Exception as e:
                 logging.getLogger("main").error("cloudflare memory init failed, local mirror still works: %s", type(e).__name__)
-        loop_task = alert_task = brief_task = expiry_task = health_task = focus_task = None
+        loop_task = alert_task = brief_task = expiry_task = health_task = focus_task = feeds_task = libwatch_task = None
         if bot is not None:
             async def send(chat_id: int, text: str):
                 await bot.send_message(chat_id, text)
@@ -212,6 +224,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             focus_task = asyncio.create_task(focus.run_forever(send))
             health_task = asyncio.create_task(health.run_forever(send))
             feeds_task = asyncio.create_task(FeedLoop(feed_store).run_forever(focus.gate(send, "brief")))
+            libwatch_task = asyncio.create_task(LibWatchLoop(LibWatch(Path(__file__).parent.parent / "requirements.txt"), f"{s.data_dir}/libwatch.txt").run_forever(focus.gate(send, "brief")))
         if bot is not None and s.public_base_url:
             await bot.set_webhook(f"{s.public_base_url.rstrip('/')}/telegram/webhook",
                                   secret_token=s.telegram_webhook_secret or None,
@@ -245,6 +258,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             focus_task.cancel()
         if feeds_task:
             feeds_task.cancel()
+        if libwatch_task:
+            libwatch_task.cancel()
         if bot is not None:
             await bot.session.close()
 
@@ -323,10 +338,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     if bot is not None and webauth is not None:
         async def send_code(chat_id: int, code: str):
             await bot.send_message(chat_id, f"رمز دخول المتصفح: {code}\nصالح 5 دقائق. إذا مو أنت اللي طلبته تجاهله.")
-        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.48"))
+        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.49"))
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.48", convlog=convlog, allowlist=allow, profiles=profiles))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.49", convlog=convlog, allowlist=allow, profiles=profiles))
 
     return app
 

@@ -73,3 +73,49 @@ def test_from_env_flag_and_memory_integration(tmp_path):
     vm.http = FakeHttp()
     facts = asyncio.run(m.recall("شو اشتريت", chat_id=7))
     assert any("اشتريت سيارة حمرا" in f for f in facts)
+
+
+def test_embed_requests_768_dims():
+    import sys
+    import types as _t
+    captured = {}
+
+    class FakeModels:
+        def embed_content(self, model, contents, config=None):
+            captured["config"] = config
+            return _t.SimpleNamespace(embeddings=[_t.SimpleNamespace(values=[0.1] * 768)])
+
+    class FakeClient:
+        def __init__(self, api_key=None): self.models = FakeModels()
+
+    mod = _t.ModuleType("google.genai")
+    mod.Client = FakeClient
+    mod.types = _t.SimpleNamespace(EmbedContentConfig=lambda **kw: kw)
+    old = sys.modules.get("google.genai")
+    sys.modules["google.genai"] = mod
+    try:
+        vm = VectorMemory(FakeHttp(), "idx", "key")
+        vec = asyncio.run(vm._embed("مرحبا"))
+    finally:
+        if old is not None:
+            sys.modules["google.genai"] = old
+        else:
+            del sys.modules["google.genai"]
+    assert len(vec) == 768 and captured["config"]["output_dimensionality"] == 768
+
+
+def test_recall_falls_back_unfiltered_but_keeps_own_rows():
+    class FilterFails(FakeHttp):
+        async def post(self, path, payload, ndjson=None):
+            if "vectorize" in path and "query" in path and payload.get("filter"):
+                raise RuntimeError("no metadata index")
+            if "vectorize" in path and "query" in path:
+                return {"result": {"matches": [
+                    {"metadata": {"chat_id": 8, "text": "سر شخص ثاني"}},
+                    {"metadata": {"chat_id": 7, "text": "اشتريت سيارة حمرا"}}]}}
+            return {"ok": True}
+
+    vm = VectorMemory(FilterFails(), "idx", "key")
+    vm._embed = lambda text: asyncio.sleep(0, [0.1] * 768)  # noqa: ARG
+    out = asyncio.run(vm.recall(7, "سيارتي"))
+    assert len(out) == 1 and "سيارة حمرا" in out[0] and "سر شخص ثاني" not in str(out)

@@ -323,3 +323,7 @@
 | 48 | [Qwen/Qwen3-Coder-30B-A3B-Instruct](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct)  | برمجة | نموذج/بيانات | نموذج برمجة مفتوح (يحتاج GPU، عبر API فقط) | 30.5B معامل | apache-2.0 | 1830k تنزيل | 10 |
 | 49 | [google-research-datasets/mbpp](https://huggingface.co/datasets/google-research-datasets/mbpp)  | برمجة | نموذج/بيانات | بيانات تقييم الكود (MBPP) | - | cc-by-4.0 | 442k تنزيل | 10 |
 | 50 | [openai/openai_humaneval](https://huggingface.co/datasets/openai/openai_humaneval)  | برمجة | نموذج/بيانات | بيانات تقييم الكود (HumanEval) | - | mit | 334k تنزيل | 10 |
+
+## قراران مؤجلان (حُسما في 3.49)
+- **moviepy**: مرفوض. مختبر الوسائط (app/medialab.py) يعمل على ffmpeg مباشرة وهو أخف وأوسع؛ moviepy غلاف فوق ffmpeg نفسه بلا مكسب.
+- **yt-dlp**: مؤجل بسبب المخاطرة لا التقنية. تنزيل الفيديو من المواقع يخالف شروط خدمة كثير منها (يوتيوب أبرزها)، وإتاحته بشكل عام تعرض الحساب للحظر. نعيد النظر فقط إذا طلب علي استخداما محددا مشروعا (مواده الخاصة، أو مواقع تسمح بالتنزيل صراحة).
