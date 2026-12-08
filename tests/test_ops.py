@@ -102,3 +102,32 @@ async def test_router_fail_streak_counts():
         except AllProvidersFailed:
             pass
     assert r.fail_streak == 2
+
+
+class _Cand:
+    def __init__(self, key): self.key = key
+
+
+class QuotaRouter(FakeRouter):
+    def __init__(self, calls):
+        super().__init__()
+        self.usage_calls = calls
+        self.chains = {"fast": [_Cand("openrouter:m"), _Cand("gemini:m")], "deep": []}
+
+
+def test_provider_quota_alert_fires_once_and_recovers(tmp_path):
+    """2.2.4: crossing the warn threshold alerts the owner once, recovery (after restart) alerts once."""
+    d = mkdata(tmp_path)
+    h = Health(QuotaRouter({"openrouter:m": 10}), str(d), [1],
+               clock=lambda: datetime(2026, 12, 8, 12, tzinfo=TZ), disk_fn=lambda p: 50)
+    assert h.transitions() == []  # 10 < 40, all quiet
+    h.router.usage_calls = {"openrouter:m": 41, "gemini:m": 3}
+    msgs = h.transitions()
+    assert len(msgs) == 1 and "حصة openrouter" in msgs[0] and "بتتحول تلقائيا" in msgs[0]
+    assert h.transitions() == []  # no repeat noise while still over
+    h.router.usage_calls = {"openrouter:m": 0, "gemini:m": 3}  # restart reset the counter
+    back = h.transitions()
+    assert len(back) == 1 and "رجع طبيعي" in back[0] and "حصة openrouter" in back[0]
+    h2 = Health(QuotaRouter({"gemini:m": 1001}), str(d), [1],
+                clock=lambda: datetime(2026, 12, 8, 12, tzinfo=TZ), disk_fn=lambda p: 50)
+    assert "حصة gemini" in h2.transitions()[0]
