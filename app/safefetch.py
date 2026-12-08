@@ -60,3 +60,15 @@ def guarded_get(url: str, *, timeout: float = 15, headers: dict | None = None) -
             r.raise_for_status()
             return r.content[:MAX_BYTES]
     raise UnsafeUrl("redirects")
+
+async def guarded_post(url: str, data: dict, *, timeout: float = 10) -> tuple[int, dict | None]:
+    """POST form data to a public URL with the same SSRF checks as guarded_get.
+    Returns (status, parsed-json-or-None). Raises UnsafeUrl / httpx.HTTPError."""
+    import httpx
+    current = check_url(url)
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as c:
+        r = await c.post(current, data=data)
+        try:
+            return r.status_code, r.json()
+        except ValueError:
+            return r.status_code, None

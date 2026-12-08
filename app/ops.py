@@ -93,9 +93,14 @@ class Health:
     """checks() -> list[(name, ok, detail)]. Alerts only on transitions."""
 
     def __init__(self, router, data_dir: str, chat_ids: list[int], backup_hour: int = 3,
-                 clock=lambda: datetime.now(TZ), disk_fn=disk_free_pct, backup_fn=backup_data):
+                 clock=lambda: datetime.now(TZ), disk_fn=disk_free_pct, backup_fn=backup_data, list_fn=None):
         self.router, self.data_dir, self.chat_ids = router, data_dir, chat_ids
         self.backup_hour, self.clock, self.disk_fn, self.backup_fn = backup_hour, clock, disk_fn, backup_fn
+        if list_fn is None:
+            from app.linkguard import refresh_blocklist
+            list_fn = refresh_blocklist
+        self.list_fn = list_fn  # 7.2.3: phishing-host list, refreshed on the same daily tick
+        self.last_list_error = ""
         self._bad: dict[str, str] = {}
         self.last_backup_error = ""
 
@@ -112,6 +117,15 @@ class Health:
             out.append(("التخزين", False, "ما قدرت أقرأ مساحة التخزين"))
         lb = latest_backup(self.data_dir)
         age_ok = bool(lb) and (self.clock().date() - datetime.strptime(lb.name, "%Y-%m-%d").date()) <= timedelta(days=1)
+        from app.linkguard import BLOCKLIST_MAX_AGE_DAYS, blocklist_age_days
+        bpath = Path(self.data_dir) / "link_blocklist.txt"
+        age = blocklist_age_days(bpath, self.clock().timestamp())
+        if age is None:
+            out.append(("قائمة التصيّد", True, "لسا ما نزّلت أول قائمة"))  # fine until the first daily run
+        else:
+            fresh = age <= BLOCKLIST_MAX_AGE_DAYS and not self.last_list_error
+            out.append(("قائمة التصيّد", fresh,
+                        f"عمرها {int(age)} يوم" if fresh else f"قديمة ({int(age)} يوم) أو فشل التحديث: {self.last_list_error or 'غير معروف'}"))
         used_by: dict[str, int] = {}
         for k, v in (getattr(self.router, "usage_calls", {}) or {}).items():
             used_by[k.split(":", 1)[0]] = used_by.get(k.split(":", 1)[0], 0) + v
@@ -164,6 +178,12 @@ class Health:
             except Exception as e:
                 self.last_backup_error = type(e).__name__
                 log.error("backup failed: %s", type(e).__name__)
+            try:  # 7.2.3: refresh the phishing-host list; a failure keeps yesterday's file
+                await asyncio.to_thread(self.list_fn, Path(self.data_dir) / "link_blocklist.txt")
+                self.last_list_error = ""
+            except Exception as e:
+                self.last_list_error = type(e).__name__
+                log.error("blocklist refresh failed: %s", type(e).__name__)
 
     async def run_forever(self, send, interval: float = 300.0) -> None:
         last_day = [""]

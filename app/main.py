@@ -80,7 +80,7 @@ from bots.telegram_bot import build_dispatcher, build_project_dispatcher, make_b
 
 log = logging.getLogger("app")
 
-APP_VERSION = "3.90"  # single source of truth: web router, admin router, and the architecture diagram
+APP_VERSION = "3.91"  # single source of truth: web router, admin router, and the architecture diagram
 
 
 def create_app(settings: Settings | None = None, router: ModelRouter | None = None, bot=None,
@@ -149,7 +149,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     gmail_service = None
     drive_service = None
     if gcal is not None:
-        gmail_service = GoogleMail(gcal_store, s.google_client_id, s.google_client_secret, gcal.redirect)
+        gmail_service = GoogleMail(gcal_store, s.google_client_id, s.google_client_secret, gcal.redirect,
+                                   blocklist_path=f"{s.data_dir}/link_blocklist.txt")
         drive_service = GoogleDrive(gcal_store, s.google_client_id, s.google_client_secret, gcal.redirect)
     gcal_skill = CalendarSkill(gcal)
     gmail_skill = GmailSkill(gmail_service, is_owner=profiles.is_owner)

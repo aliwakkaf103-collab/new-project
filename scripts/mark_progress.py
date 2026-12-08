@@ -10,16 +10,18 @@ prog = json.loads((Path(__file__).parent.parent / "docs" / "progress.json").read
 done, partial = set(prog["done"]), prog["partial"]
 lines = path.read_text(encoding="utf-8").split("\n")
 out, total = [], 0
-item = re.compile(r"^- (?:✓ |◐ )?(\d+\.\d+\.\d+) (.*?)(?: \(جزئي: .*\))?$")
+item = re.compile(r"^- (✓ |◐ |○ |✗ )?(\d+\.\d+\.\d+) (.*?)(?: \(جزئي: .*\))?$")
 for ln in lines:
     m = item.match(ln)
     if m:
         total += 1
-        i, text = m.group(1), m.group(2)
+        mark, i, text = m.group(1), m.group(2), m.group(3)
         if i in done:
             ln = f"- ✓ {i} {text}"
         elif i in partial:
             ln = f"- ◐ {i} {text} (جزئي: {partial[i]})"
+        elif mark in ("○ ", "✗ "):
+            pass  # untracked extra/duplicate items keep their marker
         else:
             ln = f"- {i} {text}"
     out.append(ln)

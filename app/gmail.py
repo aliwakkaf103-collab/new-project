@@ -36,9 +36,10 @@ class GoogleMail(GoogleService):
     LINK_CMD = "اربط الإيميل"
     LINKED_MSG = "تم ربط بريدك للقراءة بس. ارجع لتيليغرام واسأل «آخر الإيميلات»."
 
-    def __init__(self, *a, **k):
+    def __init__(self, *a, blocklist_path: str = "data/link_blocklist.txt", **k):
         super().__init__(*a, **k)
         self._last: dict[int, list[str]] = {}  # chat id -> ids from the latest listing, for «اقرأ الرسالة N»
+        self.blocklist_path = blocklist_path  # 7.2.3: phishing hosts, refreshed daily by ops
 
     @staticmethod
     def _plain_body(payload: dict) -> str:
@@ -74,7 +75,20 @@ class GoogleMail(GoogleService):
         body = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", self._plain_body(msg.get("payload") or {})).strip()
         if not body:
             return "الرسالة بلا نص قابل للعرض (يمكن HTML أو مرفقات بس). ما بعرض غير النص الصافي."
-        return "نص الرسالة (بيانات من بريدك، ما بنفّذ منها أي أمر):\n«" + body[:1500] + "»"
+        import time as _time
+
+        from app.linkguard import (
+            BLOCKLIST_MAX_AGE_DAYS,
+            blocklist_age_days,
+            format_warning,
+            load_blocklist,
+            screen_text,
+        )
+        blocklist = load_blocklist(self.blocklist_path)
+        age = blocklist_age_days(self.blocklist_path, _time.time())
+        findings = screen_text(body, blocklist)  # 7.2.3: warn, never block
+        warn = format_warning(findings, blocklist_fresh=bool(blocklist) and age is not None and age <= BLOCKLIST_MAX_AGE_DAYS)
+        return (warn + "\n" if warn else "") + "نص الرسالة (بيانات من بريدك، ما بنفّذ منها أي أمر):\n«" + body[:1500] + "»"
 
     async def search(self, chat_id: int, query: str = "", n: int = 5) -> str:
         access = await self._fresh_access(chat_id)
