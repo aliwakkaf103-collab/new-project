@@ -107,3 +107,36 @@ async def test_real_action_requests_escalate(q):
 def test_refusal_regex_not_triggered_by_honest_unknowns():
     assert not REFUSAL.search("ما بعرف شو اسمك الكامل، شو بتحب أناديك؟")
     assert not REFUSAL.search("ما عندي معلومات عن هالشي بعد")
+
+
+async def test_same_need_is_filed_once_and_the_second_asker_is_told_it_is_in_progress():
+    from app.capabilities import REPEAT_REPLY
+    a, store, sent = make("[[NEED_CAPABILITY: حجز طيران على الانترنت]]")
+    assert await a.reply(7, "احجزلي طيارة") == WARM_REPLY
+    out = await a.reply(8, "احجزلي رحلة طيران بالانترنت")  # a friend, other wording, same need
+    assert out == REPEAT_REPLY and len(sent) == 1 and len(store.list("all")) == 1
+    assert store.waiters(store.list()[0]["id"]) == [(8, "احجزلي رحلة طيران بالانترنت")]
+    again = await a.reply(7, "احجزلي طيارة")  # the same person asking again does not pile up either
+    assert again == REPEAT_REPLY and len(store.list("all")) == 1
+
+
+async def test_different_needs_are_not_merged_and_a_done_need_that_returns_is_reopened():
+    from app.capabilities import REOPEN_REPLY
+    a, store, sent = make("[[NEED_CAPABILITY: حجز طيران]]")
+    await a.reply(7, "احجزلي طيارة")
+    b, store2, sent2 = make("[[NEED_CAPABILITY: ترجمة ملف صوتي]]")
+    store2.add(7, "x", "حجز طيران")
+    await b.reply(7, "ترجملي هالتسجيل")
+    assert len(store2.list("all")) == 2 and len(sent2) == 1  # unrelated need still gets its own request
+    rid = store.list()[0]["id"]
+    store.close(rid)
+    out = await a.reply(7, "احجزلي طيارة")
+    assert out == REOPEN_REPLY and len(store.list("all")) == 2 and "REOPENED" in store.list()[0]["need"] + store.list()[-1]["need"]
+    assert len(sent) == 2 and "REOPENED" in sent[1][1]
+
+
+def test_need_matching_ignores_articles_and_stopwords():
+    from app.capabilities import same_need
+    assert same_need("حجز طيران", "الحجز على الطيران")
+    assert not same_need("حجز طيران", "ترجمة ملف")
+    assert not same_need("", "حجز")

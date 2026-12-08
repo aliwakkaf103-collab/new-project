@@ -12,9 +12,12 @@ from app.brain.research import COMPARE_NOTE, critique
 from app.brain.router import AllProvidersFailed, ModelRouter
 from app.capabilities import (
     CLARIFY,
+    KNOWN_REPLIES,
     MARKER,
     NUDGE,
     REFUSAL,
+    REOPEN_REPLY,
+    REPEAT_REPLY,
     RULE_PROMPT,
     RULE_PROMPT_GENERIC,
     SELF_KNOWLEDGE,
@@ -193,15 +196,16 @@ class Assistant:
             if via_tool:
                 h.append({"role": "assistant", "content": via_tool})
                 return self._loc(chat_id, via_tool)
+            gk = "new"
             if self.escalator:
-                await self.escalator.file(chat_id, text, need)
-            out = self._loc(chat_id, WARM_REPLY)
+                gk, _rid = await self.escalator.gap(chat_id, text, need)
+            out = self._loc(chat_id, {"new": WARM_REPLY, "repeat": REPEAT_REPLY, "reopened": REOPEN_REPLY}[gk])
         if plan is not None and plan.deep_check and not wants_tool and out not in (self._loc(chat_id, CLARIFY), self._loc(chat_id, FAIL_TEXT)):
             out = await critique(self.router, text, out, ctx)
         h.append({"role": "assistant", "content": out})
-        if srcs and out != self._loc(chat_id, WARM_REPLY):
+        if srcs and out not in {self._loc(chat_id, r) for r in KNOWN_REPLIES}:
             out += "\n\nالمصادر:\n" + links_text(srcs)
-        if self.memory and out != self._loc(chat_id, WARM_REPLY):
+        if self.memory and out not in {self._loc(chat_id, r) for r in KNOWN_REPLIES}:
             t = asyncio.create_task(self.memory.remember(text, out, chat_id=chat_id))  # background, never delays the reply
             self._tasks.add(t)
             t.add_done_callback(self._tasks.discard)

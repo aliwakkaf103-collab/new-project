@@ -194,15 +194,18 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             raise HTTPException(404, "unknown id")
         if bot is not None:
             await bot.send_message(info["chat_id"], profiles.localize(info["chat_id"], READY_REPLY.format(request=info["message"])))
+            for cid, msg in store.waiters(rid):  # everyone who asked for the same thing meanwhile hears too
+                if cid != info["chat_id"]:
+                    await bot.send_message(cid, profiles.localize(cid, READY_REPLY.format(request=msg)))
         return {"id": rid, "status": "done"}
 
     if bot is not None and webauth is not None:
         async def send_code(chat_id: int, code: str):
             await bot.send_message(chat_id, f"رمز دخول المتصفح: {code}\nصالح 5 دقائق. إذا مو أنت اللي طلبته تجاهله.")
-        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.19"))
+        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.20"))
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.19", convlog=convlog))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.20", convlog=convlog))
 
     return app
 

@@ -91,8 +91,9 @@ async def test_assistant_uses_a_tool_instead_of_escalating_and_still_escalates_w
     esc = []
 
     class E:
-        async def file(self, cid, text, need):
+        async def gap(self, cid, text, need):
             esc.append(cid)
+            return "new", "cr-x"
 
     router = CR("[[NEED_CAPABILITY: do it]]", ToolChoice(tool="echo", request="سجل شي"))
     p = Profiles(":memory:", {OWNER})

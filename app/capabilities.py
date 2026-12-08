@@ -14,6 +14,8 @@ from typing import Awaitable, Callable
 
 import httpx
 
+from app.conversation import normalize_ar
+
 log = logging.getLogger("capabilities")
 
 MARKER = re.compile(r"\[\[NEED_CAPABILITY:\s*(.*?)\]\]", re.S)
@@ -29,6 +31,30 @@ REFUSAL = re.compile(
 
 WARM_REPLY = "على راسي يا علي، هالشغلة عندي وبلشت فيها هلق، وأول ما تجهز برجعلك فيها."
 READY_REPLY = "جاهز يا علي، جرّبه هلق: {request}"
+# The same need must never get a cold "I can't" twice: a repeat gets a different, informed answer.
+REPEAT_REPLY = "هالشغلة مسجّلة عندي من قبل وعم اشتغل عليها يا علي، وضفتك على قائمة اللي بخبرهم أول ما تجهز. ما لازم تعيد الطلب."
+REOPEN_REPLY = "هاي كنت علّمتها جاهزة قبل، ويبدو ما اشتغلت معك صح. فتحتها من جديد وبعتّها للفريق مع ملاحظة إنها رجعت."
+KNOWN_REPLIES = (WARM_REPLY, REPEAT_REPLY, REOPEN_REPLY)
+
+_STOP = frozenset("انا ان انت هو هي علي لي لك يا من في على عن الى مع هاد هاي هيك شو بدي بدك فيني فيك ممكن لو اذا او و ثم كمان كل شي شيء the a an to of for and or me my please".split())
+
+
+def need_tokens(text: str) -> frozenset[str]:
+    """Words that carry the meaning of a need: normalized, leading «ال» and punctuation dropped, small stop list removed."""
+    out = set()
+    for w in re.findall(r"[\u0621-\u064Aa-zA-Z0-9]+", normalize_ar(text).lower()):
+        w = w[2:] if w.startswith("ال") and len(w) > 4 else w
+        if len(w) > 2 and w not in _STOP:
+            out.add(w)
+    return frozenset(out)
+
+
+def same_need(a: str, b: str) -> bool:
+    x, y = need_tokens(a), need_tokens(b)
+    if not x or not y:
+        return False
+    inter = len(x & y)
+    return inter / len(x | y) >= 0.5 or (min(len(x), len(y)) >= 2 and inter / min(len(x), len(y)) >= 0.8)
 
 RULE_PROMPT = (
     "قاعدة ثابتة: ممنوع تقول إنك ما بتقدر أو ما فيك. الأسئلة والدردشة والتعريف والشرح والرأي والمعلومات العامة "
@@ -81,7 +107,24 @@ class CapabilityStore:
         self.db.execute("""CREATE TABLE IF NOT EXISTS capability_requests(
             id TEXT PRIMARY KEY, ts REAL, chat_id INTEGER, message TEXT, need TEXT,
             status TEXT DEFAULT 'open', notified INTEGER DEFAULT 0)""")
+        self.db.execute("CREATE TABLE IF NOT EXISTS capability_waiters(rid TEXT, chat_id INTEGER, message TEXT, PRIMARY KEY(rid, chat_id))")
         self.db.commit()
+
+    def find_same(self, need: str) -> dict | None:
+        """The newest request (open, acked or done) whose need means the same thing, or None."""
+        rows = self.db.execute("SELECT id,chat_id,message,need,status FROM capability_requests WHERE status IN ('open','acked','done') ORDER BY ts DESC LIMIT 300").fetchall()
+        for r in rows:
+            if same_need(need, r[3]):
+                return {"id": r[0], "chat_id": r[1], "message": r[2], "need": r[3], "status": r[4]}
+        return None
+
+    def add_waiter(self, rid: str, chat_id: int, message: str) -> bool:
+        cur = self.db.execute("INSERT OR IGNORE INTO capability_waiters VALUES(?,?,?)", (rid, chat_id, message[:500]))
+        self.db.commit()
+        return cur.rowcount > 0
+
+    def waiters(self, rid: str) -> list[tuple[int, str]]:
+        return [(r[0], r[1]) for r in self.db.execute("SELECT chat_id,message FROM capability_waiters WHERE rid=?", (rid,))]
 
     def add(self, chat_id: int, message: str, need: str) -> str:
         rid = "cr-" + time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
@@ -149,6 +192,20 @@ class Escalator:
             except Exception as e:  # never break the reply; the row stays notified=0 for retry
                 log.error("capability email failed for %s: %s", rid, type(e).__name__)
         return rid
+
+    async def gap(self, chat_id: int, message: str, need: str) -> tuple[str, str]:
+        """File a capability gap once. Returns (kind, request id): new | repeat (already being built: the asker joins the waiters)
+        | reopened (it was marked done but the same need came back, so it is filed again, linked to the earlier one)."""
+        old = self.store.find_same(need)
+        if old and old["status"] in ("open", "acked"):
+            if (old["chat_id"], ) != (chat_id, ):
+                self.store.add_waiter(old["id"], chat_id, message)
+            log.info("CAPABILITY-REPEAT %s chat=%s", old["id"], chat_id)
+            return "repeat", old["id"]
+        if old:  # done before, asked again: the fix did not hold or did not cover this wording
+            rid = await self.file(chat_id, message, f"{need}\n(REOPENED: {old['id']} was marked done, but this need came back)")
+            return "reopened", rid
+        return "new", await self.file(chat_id, message, need)
 
     async def retry_unsent(self) -> int:
         n = 0
