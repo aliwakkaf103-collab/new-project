@@ -67,7 +67,7 @@ async def keep_typing(bot: Any, chat_id: int, stop: asyncio.Event, interval: flo
             pass
 
 
-def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None) -> Router:
+def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None) -> Router:
     r = Router()
     allowed = allowed_ids.ids if hasattr(allowed_ids, "ids") else set(allowed_ids)  # live set: whitelist edits apply at once
     batcher = Batcher()
@@ -311,7 +311,15 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
                 buf = await m.bot.download(f)
                 if (mime or "").startswith("image/"):
                     snap.set(m.chat.id, buf.getvalue())
-                if lab is not None and (mime or "").startswith("image/") and lab.wants(m.caption):
+                is_media = (mime or "").startswith(("audio/", "video/")) or (m.document and (m.document.file_name or "").lower().endswith((".mp3", ".ogg", ".wav", ".m4a", ".mp4", ".mkv", ".webm", ".mov")))
+                if medialab is not None and is_media and medialab.wants(m.caption):
+                    files, note = await medialab.run(buf.read(), name, m.caption)
+                    for i, (blob, fname) in enumerate(files):
+                        await m.answer_document(BufferedInputFile(blob, filename=fname), caption=note if i == 0 else None)
+                    if files:
+                        return
+                    answer = note
+                elif lab is not None and (mime or "").startswith("image/") and lab.wants(m.caption):
                     files, note = await lab.run(buf.read(), m.caption)
                     for i, (blob, fname) in enumerate(files):
                         await m.answer_document(BufferedInputFile(blob, filename=fname), caption=note if i == 0 else None)
@@ -351,9 +359,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     return r
 
 
-def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None) -> Dispatcher:
+def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None) -> Dispatcher:
     dp = Dispatcher()
-    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest, ledger, hooks, webauth, docmaker, devagent, lab))
+    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest, ledger, hooks, webauth, docmaker, devagent, lab, medialab))
     return dp
 
 

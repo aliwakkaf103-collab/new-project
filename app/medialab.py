@@ -1,0 +1,88 @@
+"""Media lab (library catalog batch 5, tree 18.3.7): real activation of the media layer. An audio or video file
+with a caption: convert voice notes to MP3, trim («قص من 0:10 لـ 1:00»), extract audio from video, or read the
+tags. ffmpeg does the work (already in the image); mutagen reads tags. All local, no models, no network, so it
+runs on the free tier. Output comes back as Telegram documents."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import tempfile
+from pathlib import Path
+
+log = logging.getLogger("medialab")
+WANTS = re.compile(r"(حول|حوّل)\w*\s*(لـ?|الى|إلى)?\s*(ام\s*بي\s*3|mp3|صوت)|قص|اقصى|اقطع|جزء\s*من|"
+                   r"استخرج\s*(ال)?صوت|طلع\s*(ال)?صوت\s*من|بيانات\s*(ال)?(صوت|فيديو|ملف)|معلومات\s*(ال)?(صوت|فيديو)|التاقات|الوسوم", re.I)
+TRIM = re.compile(r"من\s+(\d{1,2}:\d{2}(?::\d{2})?)\s*(ل|الى|إلى|لـ)\s*(\d{1,2}:\d{2}(?::\d{2})?)")
+MAX_BYTES = 45 * 1024 * 1024
+
+
+def wants(caption: str | None) -> bool:
+    return bool(caption) and bool(WANTS.search(caption))
+
+
+async def _ff(args: list[str]) -> tuple[bool, str]:
+    try:
+        p = await asyncio.create_subprocess_exec("ffmpeg", "-y", *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        _, err = await asyncio.wait_for(p.communicate(), timeout=180)
+        return p.returncode == 0, (err or b"").decode(errors="replace")[-400:]
+    except Exception as e:
+        return False, type(e).__name__
+
+
+def _tags(path: str) -> str:
+    try:
+        import mutagen
+        f = mutagen.File(path)
+        if f is None:
+            return "ما قدرت أقرا الوسوم."
+        info = f.info
+        lines = [f"المدة: {int(getattr(info, 'length', 0) // 60)}:{int(getattr(info, 'length', 0) % 60):02d}"]
+        if getattr(info, "bitrate", None):
+            lines.append(f"البث: {info.bitrate // 1000} كيلوبت")
+        for k in ("title", "artist", "album"):
+            v = f.tags.get(k) if f.tags else None
+            if v:
+                lines.append(f"{k}: {v[0] if isinstance(v, list) else v}")
+        return "\n".join(lines)
+    except Exception:
+        return "ما قدرت أقرا الوسوم."
+
+
+async def run(data: bytes, filename: str, caption: str) -> tuple[list[tuple[bytes, str]], str]:
+    """-> ([(bytes, filename)], note). Empty files list means the note alone is the answer."""
+    if len(data) > MAX_BYTES:
+        return [], "الملف أكبر من 45 ميغا، ما قدرت أعالجه. جرب ملفا أقصر."
+    is_video = filename.lower().endswith((".mp4", ".mkv", ".webm", ".mov", ".avi"))
+    with tempfile.TemporaryDirectory() as td:
+        src = str(Path(td) / ("src" + Path(filename).suffix[:8]))
+        Path(src).write_bytes(data)
+        if re.search(r"بيانات|معلومات|التاقات|الوسوم", caption):
+            return [], "معلومات الملف:\n" + _tags(src)
+        m = TRIM.search(caption)
+        if re.search(r"قص|اقصى|اقطع|جزء\s*من", caption) and m:
+            out = str(Path(td) / "cut.mp3")
+            ok, err = await _ff(["-i", src, "-ss", m.group(1), "-to", m.group(3), "-vn", "-q:a", "4", out])
+            if ok and Path(out).stat().st_size > 100:
+                return [(Path(out).read_bytes(), "cut.mp3")], f"قصيت الجزء من {m.group(1)} لـ {m.group(3)} وبعتته MP3."
+            return [], f"ما قدرت أقص ({err.splitlines()[-1] if err else 'خطأ ffmpeg'}). تأكد من الأوقات بصيغة د:ث مثل «من 0:10 لـ 1:00»."
+        if is_video and re.search(r"استخرج|طلع", caption):
+            out = str(Path(td) / "audio.mp3")
+            ok, err = await _ff(["-i", src, "-vn", "-q:a", "4", out])
+            if ok and Path(out).stat().st_size > 100:
+                return [(Path(out).read_bytes(), "audio.mp3")], "استخرجت الصوت من الفيديو وبعتته MP3."
+            return [], f"ما قدرت أستخرج الصوت ({err.splitlines()[-1] if err else 'خطأ ffmpeg'})."
+        if re.search(r"(حول|حوّل)\w*\s*(لـ?|الى|إلى)?\s*(ام\s*بي\s*3|mp3|صوت)", caption):
+            out = str(Path(td) / "converted.mp3")
+            ok, err = await _ff(["-i", src, "-vn", "-q:a", "4", out])
+            if ok and Path(out).stat().st_size > 100:
+                return [(Path(out).read_bytes(), "converted.mp3")], "حولته لـ MP3."
+            return [], f"ما قدرت أحوله ({err.splitlines()[-1] if err else 'خطأ ffmpeg'})."
+    return [], "بقدر أحول لـ MP3، أقص جزءا («قص من 0:10 لـ 1:00»)، أستخرج الصوت من فيديو، أو أعرض البيانات. قولي شو بدك بالضبط."
+
+
+class MediaLab:
+    """Facade so telegram_bot can hold one object."""
+
+    wants = staticmethod(wants)
+    run = staticmethod(run)
