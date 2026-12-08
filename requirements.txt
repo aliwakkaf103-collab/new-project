@@ -29,3 +29,4 @@ githubkit>=0.17
 opencv-python-headless>=4.10
 smolagents>=1.26
 mutagen>=1.47
+feedparser>=6.0

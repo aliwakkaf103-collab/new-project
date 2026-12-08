@@ -82,8 +82,13 @@ def test_missing_ffmpeg_is_a_clear_message_not_a_crash(monkeypatch):
 
 
 def test_no_mp3_encoder_gives_a_clear_note(monkeypatch):
+    # Runner-independent: ffmpeg lookup is faked present (the missing-ffmpeg branch
+    # has its own test above) and the encoder cache is faked to a probe that found none.
+    import shutil
+
     import app.medialab as ml
-    monkeypatch.setattr(ml, "_encoders", "")  # probe found no encoders
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None)
+    monkeypatch.setattr(ml, "_encoders", "")  # probe ran and found no encoders
     files, note = asyncio.run(MediaLab.run(make_wav(), "a.wav", "حوله لـ mp3"))
     assert files == [] and "مرمّز MP3" in note and "سجّلتها" in note
     monkeypatch.setattr(ml, "_encoders", None)

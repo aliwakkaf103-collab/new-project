@@ -30,6 +30,7 @@ from app.docmaker import DocMaker
 from app.docs import DocReader, gemini_native
 from app.expiry import Expiry, ExpiryStore
 from app.extras import Actionable, CouncilSkill, NotesSkill, NotesStore, SkillsSkill, SkillStore
+from app.feeds import FeedLoop, FeedsSkill, FeedStore
 from app.focus import Focus, FocusStore
 from app.forge import E2BSandbox, Forge, ForgeStore
 from app.hooks import Hooks, HookStore, build_hooks_router
@@ -98,6 +99,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     desktop = DesktopSkill(desktop_store)
     tasker_store = TaskerStore(f"{s.data_dir}/tasker.db")
     tasker = TaskerSkill(tasker_store)
+    feed_store = FeedStore(f"{s.data_dir}/feeds.db")
+    feeds = FeedsSkill(feed_store)
     devagent = DevAgent(router, s.e2b_api_key)
     longwriter = LongWriter(router)
     ledger = Ledger(LedgerStore(f"{s.data_dir}/app.db"), router, f"{s.data_dir}/exports")
@@ -119,7 +122,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         forge.autopr = AutoPR(s.github_token, s.github_repo)
     team = Team(router, searcher)
     teamnote = TeamNote(escalator)
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, forge, teamnote, team, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, tasker, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[whitelist, forge, teamnote, team, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, alerts, brief, expiry, IntentRouter(router, forge, team, teamnote, profiles.is_owner)])
     assistant.convlog = convlog
     longwriter.history = lambda cid: [m for m in assistant._hist[cid] if not m["content"].startswith(FWD_PREFIX)]
     for _sk in assistant.pre_skills:
@@ -172,6 +175,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             expiry_task = asyncio.create_task(expiry.run_forever(focus.gate(send, "expiry")))
             focus_task = asyncio.create_task(focus.run_forever(send))
             health_task = asyncio.create_task(health.run_forever(send))
+            feeds_task = asyncio.create_task(FeedLoop(feed_store).run_forever(focus.gate(send, "brief")))
         if bot is not None and s.public_base_url:
             await bot.set_webhook(f"{s.public_base_url.rstrip('/')}/telegram/webhook",
                                   secret_token=s.telegram_webhook_secret or None,
@@ -203,6 +207,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             health_task.cancel()
         if focus_task:
             focus_task.cancel()
+        if feeds_task:
+            feeds_task.cancel()
         if bot is not None:
             await bot.session.close()
 
@@ -281,10 +287,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     if bot is not None and webauth is not None:
         async def send_code(chat_id: int, code: str):
             await bot.send_message(chat_id, f"رمز دخول المتصفح: {code}\nصالح 5 دقائق. إذا مو أنت اللي طلبته تجاهله.")
-        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.40"))
+        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.41"))
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.40", convlog=convlog, allowlist=allow, profiles=profiles))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.41", convlog=convlog, allowlist=allow, profiles=profiles))
 
     return app
 
