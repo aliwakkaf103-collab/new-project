@@ -77,9 +77,8 @@ async def fetch_feed(url: str) -> tuple[str, list[dict]]:
     import feedparser
 
     def _get():
-        import httpx
-        r = httpx.get(url, timeout=FETCH_TIMEOUT, follow_redirects=True, headers={"User-Agent": "korona-feeds/1.0"})
-        return feedparser.parse(r.content)
+        from app.safefetch import guarded_get  # item 8: user-supplied feed URLs pass the SSRF guard
+        return feedparser.parse(guarded_get(url, timeout=FETCH_TIMEOUT, headers={"User-Agent": "korona-feeds/1.0"}))
 
     d = await asyncio.to_thread(_get)
     title = str(getattr(d.feed, "title", "") or url)[:120]
