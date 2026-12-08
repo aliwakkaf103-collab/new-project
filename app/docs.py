@@ -11,6 +11,8 @@ import io
 import logging
 import mimetypes
 
+from app.analyst import is_tabular
+
 log = logging.getLogger("docs")
 MAX_BYTES = 19 * 1024 * 1024  # Telegram bot download limit is 20 MB
 CHUNK = 60_000
@@ -91,14 +93,17 @@ async def gemini_native(data: bytes, mime: str, prompt: str, api_key: str, model
 
 
 class DocReader:
-    def __init__(self, router, api_key: str = "", model: str = "gemini-3.5-flash", native_fn=None):
+    def __init__(self, router, api_key: str = "", model: str = "gemini-3.5-flash", native_fn=None, analyst=None):
         self.router, self.api_key, self.model = router, api_key, model
+        self.analyst = analyst  # DataAnalyst: real pandas analysis for tables
         self.native_fn = native_fn or gemini_native
 
     async def read(self, data: bytes, filename: str, mime: str | None, instruction: str = "") -> str:
         if len(data) > MAX_BYTES:
             return "الملف أكبر من 19 ميغا، ما قدرت أقرأه. إذا بتبعته مقسّم أو مضغوط أكتر بقرأه."
         mime = detect_mime(filename, mime)
+        if self.analyst is not None and is_tabular(filename):
+            return await self.analyst.analyze(data, filename, instruction)
         ask = instruction.strip() or "لخّص هالملف."
         try:
             if mime in GEMINI_NATIVE:

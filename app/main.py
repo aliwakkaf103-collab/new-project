@@ -10,6 +10,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 
 from app.access import AllowList, ConversationLog, WhitelistSkill
 from app.alerts import Alerts, AlertStore
+from app.analyst import DataAnalyst, E2BRunner
 from app.botname import BotNameSkill
 from app.brain.assistant import Assistant
 from app.brain.research import Researcher
@@ -99,7 +100,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     webauth = WebAuth(web_store, s.public_base_url)
     dp = build_dispatcher(assistant, allow, router.stats,
                           voice_engine,
-                          DocReader(router, s.gemini_api_key, s.stt_model), expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks, webauth)
+                          DocReader(router, s.gemini_api_key, s.stt_model, analyst=DataAnalyst(router, E2BRunner(s.e2b_api_key)) if s.e2b_api_key else None), expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks, webauth)
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
 
@@ -202,10 +203,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     if bot is not None and webauth is not None:
         async def send_code(chat_id: int, code: str):
             await bot.send_message(chat_id, f"رمز دخول المتصفح: {code}\nصالح 5 دقائق. إذا مو أنت اللي طلبته تجاهله.")
-        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.20.2"))
+        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.21"))
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.20.2", convlog=convlog, allowlist=allow, profiles=profiles))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.21", convlog=convlog, allowlist=allow, profiles=profiles))
 
     return app
 
