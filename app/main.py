@@ -80,7 +80,7 @@ from bots.telegram_bot import build_dispatcher, build_project_dispatcher, make_b
 
 log = logging.getLogger("app")
 
-APP_VERSION = "3.96"  # single source of truth: web router, admin router, and the architecture diagram
+APP_VERSION = "3.97"  # single source of truth: web router, admin router, and the architecture diagram
 
 
 def create_app(settings: Settings | None = None, router: ModelRouter | None = None, bot=None,
@@ -194,7 +194,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     from app.deepresearch import DeepResearch
     deep_research = DeepResearch(router, searcher)
     from app.longtask import LongTaskRunner
-    longtask = LongTaskRunner(team)
+    longtask = LongTaskRunner(team, f"{s.data_dir}/longtasks.db")
+    longtask.resume()  # 6.1.2: tasks from before a redeploy are marked interrupted, never silently lost
     teamnote = TeamNote(escalator)
     from app.activity import ActivitySkill
     activity_skill = ActivitySkill(activity, convlog, profiles.is_owner)
@@ -281,6 +282,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
                 await bot.send_message(chat_id, text)
             team.send = send
             longtask.send = send
+            asyncio.create_task(longtask.drain_notifications())  # deliver completions that missed their notification
             async def voice_send(chat_id: int, text: str):
                 ogg = await voice_engine.synthesize(text)
                 if ogg:
