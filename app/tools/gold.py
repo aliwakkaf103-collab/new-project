@@ -1,6 +1,6 @@
 """Gold and currency prices from live sources. Answers are built from numbers, never from model memory.
 
-Gold: two spot feeds (gold-api.com, Swissquote) cross-checked; an outlier is dropped and said so.
+Gold: three spot feeds (gold-api.com, Swissquote, stooq) cross-checked; an outlier is dropped and said so.
 Currency: open.er-api.com (has SYP, official rate) cross-checked with Frankfurter where it covers the pair.
 The Syrian parallel (street) market is NOT covered: no reliable open feed, said in every SYP answer.
 """
@@ -44,9 +44,18 @@ async def _swissquote(c: httpx.AsyncClient) -> Quote:
     return Quote("Swissquote", (float(p["bid"]) + float(p["ask"])) / 2, datetime.now(timezone.utc).isoformat())
 
 
+async def _stooq(c: httpx.AsyncClient) -> Quote:
+    """Third spot source (review item 11): stooq's free keyless CSV quote for XAUUSD."""
+    t = (await c.get("https://stooq.com/q/l/?s=xauusd&f=sd2t2ohlcv&h&e=csv")).raise_for_status().text
+    sym, date, _time, _o, _h, _l, close, *_v = t.strip().split(",")
+    if sym.upper() != "XAUUSD" or close in ("N/D", ""):
+        raise ValueError("stooq: no quote")
+    return Quote("stooq.com", float(close), f"{date}T{_time}")
+
+
 async def gold_quotes(c: httpx.AsyncClient) -> tuple[list[Quote], list[str]]:
     qs, notes = [], []
-    for fn in (_gold_api, _swissquote):
+    for fn in (_gold_api, _swissquote, _stooq):
         try:
             qs.append(await fn(c))
         except Exception as e:
@@ -55,15 +64,25 @@ async def gold_quotes(c: httpx.AsyncClient) -> tuple[list[Quote], list[str]]:
 
 
 def pick_price(qs: list[Quote], tol: float = 0.01) -> tuple[float | None, list[str]]:
-    """Cross-check: if two sources differ by more than tol, report it and use the lower-risk average anyway."""
+    """Cross-check the feeds. With 3+, a quote more than tol from the median is dropped as an outlier
+    (and said so); the rest are averaged. With 2, a spread over tol is reported and averaged anyway."""
     if not qs:
         return None, []
     if len(qs) == 1:
         return qs[0].price, ["مصدر واحد فقط، ما قدرت أقارن"]
-    a, b = qs[0].price, qs[1].price
+    prices = sorted(q.price for q in qs)
+    med = prices[len(prices) // 2] if len(prices) % 2 else (prices[len(prices) // 2 - 1] + prices[len(prices) // 2]) / 2
+    keep, dropped = [], []
+    for q in qs:
+        (dropped if abs(q.price - med) / med > tol else keep).append(q)
+    if dropped and keep:
+        names = "، ".join(q.source for q in dropped)
+        note = [f"مصدر طالع برا المقارنة ({names}: {dropped[0].price:.2f} مقابل وسيط {med:.2f})، انحذف وانأخد متوسط الباقي"]
+        return sum(q.price for q in keep) / len(keep), note
+    a, b = prices[0], prices[-1]
     if abs(a - b) / max(a, b) > tol:
-        return (a + b) / 2, [f"المصدران مختلفين أكتر من {tol*100:.0f}% ({a:.2f} مقابل {b:.2f})، أخدت المتوسط"]
-    return (a + b) / 2, []
+        return sum(prices) / len(prices), [f"المصادر مختلفة أكتر من {tol*100:.0f}% ({a:.2f} مقابل {b:.2f})، أخدت المتوسط"]
+    return sum(prices) / len(prices), []
 
 
 async def fx_rate(c: httpx.AsyncClient, base: str, quote: str) -> tuple[float, list[str], list[str]]:
