@@ -6,6 +6,7 @@ GOLDAPI = {"price": 3759.63, "updatedAt": "2026-12-07T16:36:50Z"}
 SWISS = [{"spreadProfilePrices": [{"bid": 3758.96, "ask": 3759.62}]}]
 ER = {"rates": {"SYP": 121.73, "EUR": 0.92, "TRY": 51.0}}
 FRANK = {"rates": {"EUR": 0.9204, "TRY": 51.02}}
+STOOQ = "XAUUSD,2026-12-08,17:00:00,3760.10,3761.00,3758.50,3759.40,0"
 
 
 def client(fail=()):
@@ -22,6 +23,8 @@ def client(fail=()):
             return httpx.Response(200, json=ER)
         if "frankfurter" in u:
             return httpx.Response(200, json=FRANK)
+        if "stooq" in u:
+            return httpx.Response(200, text=STOOQ)
         return httpx.Response(404)
     return httpx.AsyncClient(transport=httpx.MockTransport(h))
 
@@ -30,23 +33,42 @@ async def test_gold_answer_has_numbers_sources_and_syp_caveat():
     out = await GoldSkill(client()).try_handle(1, "شو سعر الذهب اليوم؟")
     g24 = 3759.3 / OZ_G
     assert "3,759" in out and f"{g24:,.2f}" in out.replace("3,759.3", "") or "عيار 24" in out
-    assert "gold-api.com" in out and "Swissquote" in out and "الموازي" not in out.split("المصادر")[0]
+    assert "gold-api.com" in out and "Swissquote" in out and "stooq.com" in out and "الموازي" not in out.split("المصادر")[0]
     assert "السعر الرسمي" in out and "الليرة" in out
 
 
-async def test_gold_one_source_down_says_so():
+async def test_gold_one_source_down_still_cross_checked():
     out = await GoldSkill(client(fail=("swissquote",))).try_handle(1, "سعر الذهب")
-    assert "مصدر واحد" in out and "gold-api.com" in out
+    assert "gold-api.com" in out and "stooq.com" in out and "مصدر واحد" not in out  # 3 feeds: one down still leaves a pair
 
 
 async def test_gold_all_down_is_honest():
-    out = await GoldSkill(client(fail=("gold-api", "swissquote"))).try_handle(1, "gold price")
+    out = await GoldSkill(client(fail=("gold-api", "swissquote", "stooq"))).try_handle(1, "gold price")
     assert "ما قدرت" in out
+
+
+def test_stooq_csv_parsed():
+    import asyncio
+
+    from app.tools.gold import _stooq
+    q = asyncio.run(_stooq(client()))
+    assert q.source == "stooq.com" and q.price == 3759.40 and "2026-12-08" in q.at
+
+
+def test_three_sources_outlier_dropped():
+    p, notes = pick_price([Quote("a", 3759.0, ""), Quote("b", 3760.0, ""), Quote("c", 9999.0, "")])
+    assert notes and "برا المقارنة" in notes[0]
+    assert abs(p - 3759.5) < 1.0  # outlier excluded from the average
+
+
+def test_three_agreeing_sources_clean_average():
+    p, notes = pick_price([Quote("a", 3759.0, ""), Quote("b", 3760.0, ""), Quote("c", 3759.5, "")])
+    assert notes == [] and abs(p - 3759.5) < 0.2
 
 
 def test_outlier_flagged():
     p, notes = pick_price([Quote("a", 3000, ""), Quote("b", 3500, "")])
-    assert notes and "مختلفين" in notes[0]
+    assert notes and "مختلفة" in notes[0]  # two feeds: no majority, so the spread is reported
 
 
 async def test_usd_syp_rate_marks_official_only():
