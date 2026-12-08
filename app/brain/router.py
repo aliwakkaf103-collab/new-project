@@ -85,7 +85,10 @@ def build_chains(s: Settings) -> dict[str, list[Candidate]]:
 
 def _hide_key(text: str, c: Candidate) -> str:
     k = str(c.kwargs.get("api_key") or "")
-    return text.replace(k, "[مخفي]") if len(k) >= 8 else text
+    if len(k) >= 8:
+        text = text.replace(k, "[مخفي]")
+    from app.logging_setup import redact
+    return redact(text)  # provider errors can embed OTHER keys too (request URLs, payloads)
 
 
 class ModelRouter:

@@ -138,7 +138,8 @@ class LongMemory:
         self-statement: worth_saving() would drop these. Still only the user's own activity, never replies."""
         if not self.backend or not text.strip():
             return
-        msgs = [{"role": "user", "content": text.strip()[:800]}]
+        from app.logging_setup import redact
+        msgs = [{"role": "user", "content": redact(text.strip()[:800])}]  # secrets never reach memory
         try:
             await asyncio.to_thread(self.backend.add, msgs, user_id=self.uid(chat_id))
         except Exception as e:
@@ -150,10 +151,13 @@ class LongMemory:
             return
         vm = getattr(self, "_vm", None)
         if vm is not None:  # every turn is embedded durably, even ones not distilled as facts
-            task = asyncio.get_running_loop().create_task(vm.remember(chat_id if chat_id is not None else -1, user_text))
-            task.add_done_callback(lambda t: (not t.cancelled()) and t.exception() and log.error("vector remember failed: %s", t.exception()))
+            from app.logging_setup import redact
+            task = asyncio.get_running_loop().create_task(vm.remember(chat_id if chat_id is not None else -1, redact(user_text)))
+            task.add_done_callback(lambda t: (not t.cancelled()) and t.exception() and log.error("vector remember failed: %s", redact(str(t.exception())[:300])))
         if not worth_saving(user_text):
             return
+        from app.logging_setup import redact
+        user_text = redact(user_text)  # a pasted key is scrubbed even on the verbatim-pref path
         msgs = [{"role": "user", "content": user_text}]  # only the user's own words: the assistant's text is never a source of facts
         uid = self.uid(chat_id)
         verbatim = bool(EXPLICIT_PREF.search(user_text))
@@ -169,7 +173,8 @@ class LongMemory:
                     log.error("dedupe failed: %s", type(e).__name__)
                 return
             except Exception as e:
-                log.error("remember failed (attempt %d): %s: %s", attempt + 1, type(e).__name__, str(e)[:300])
+                from app.logging_setup import redact
+                log.error("remember failed (attempt %d): %s: %s", attempt + 1, type(e).__name__, redact(str(e)[:300]))  # backend errors can echo the request body
                 if "NOT_FOUND" in str(e) or "404" in str(e)[:40]:
                     return  # wrong model id: retrying cannot help
                 if attempt < len(self.retry_delays):
