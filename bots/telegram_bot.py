@@ -335,3 +335,24 @@ def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=
 
 def make_bot(token: str) -> Bot:
     return Bot(token=token)
+
+
+def build_project_dispatcher(companion) -> Dispatcher:
+    """Dispatcher for the project companion bot: text only, owner only."""
+    dp = Dispatcher()
+    r = Router()
+
+    @r.message(F.text)
+    async def on_text(message: Message):
+        cid = message.chat.id
+        stop = asyncio.Event()
+        task = asyncio.create_task(keep_typing(message.bot, cid, stop))
+        try:
+            out = await companion.reply(cid, message.text or "")
+        finally:
+            stop.set()
+            await task
+        await send_chunks(message, out)
+
+    dp.include_router(r)
+    return dp

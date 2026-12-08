@@ -39,6 +39,7 @@ from app.memory_cmds import MemoryCommands
 from app.memory_quality import make_summarizer
 from app.ops import Health
 from app.profiles import Profiles
+from app.projectbot import ProjectCompanion, ProjectStore
 from app.reminders import Reminders, ReminderStore
 from app.team import Team
 from app.teamnote import TeamNote
@@ -49,7 +50,7 @@ from app.tools.search import SearchSkill
 from app.userkeys import KeyFlow, UserKeyStore
 from app.voice import Voice
 from app.web import WebAuth, WebStore, build_web_router
-from bots.telegram_bot import build_dispatcher, make_bot
+from bots.telegram_bot import build_dispatcher, build_project_dispatcher, make_bot
 
 log = logging.getLogger("app")
 
@@ -116,6 +117,11 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
                           DocReader(router, s.gemini_api_key, s.stt_model, analyst=DataAnalyst(router, E2BRunner(s.e2b_api_key)) if s.e2b_api_key else None), expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks, webauth, docmaker=docmaker)
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
+    pbot = pdp = None
+    if s.project_bot_token:  # strictly off when unset
+        pbot = make_bot(s.project_bot_token)
+        owners = {s.telegram_admin_user_id} if s.telegram_admin_user_id else set(allow.admins)
+        pdp = build_project_dispatcher(ProjectCompanion(router, ProjectStore(f"{s.data_dir}/app.db"), owners, requests=escalator.store))
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -139,7 +145,14 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
                                   secret_token=s.telegram_webhook_secret or None,
                                   drop_pending_updates=False, allowed_updates=["message"])
             log.info("webhook set")
+        if pbot is not None and s.public_base_url:
+            await pbot.set_webhook(f"{s.public_base_url.rstrip('/')}/telegram/project-webhook",
+                                   secret_token=s.project_webhook_secret or None,
+                                   drop_pending_updates=False, allowed_updates=["message"])
+            log.info("project webhook set")
         yield
+        if pbot is not None:
+            await pbot.session.close()
         if loop_task:
             loop_task.cancel()
         if alert_task:
@@ -172,6 +185,17 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             raise HTTPException(403, "bad secret")
         update = Update.model_validate(await request.json(), context={"bot": bot})
         await dp.feed_update(bot, update)
+        return {"ok": True}
+
+    @app.post("/telegram/project-webhook")
+    async def project_webhook(request: Request, x_telegram_bot_api_secret_token: str | None = Header(default=None)):
+        if pbot is None:
+            raise HTTPException(503, "project bot not configured")
+        if s.project_webhook_secret and not secrets.compare_digest(
+                x_telegram_bot_api_secret_token or "", s.project_webhook_secret):
+            raise HTTPException(403, "bad secret")
+        update = Update.model_validate(await request.json(), context={"bot": pbot})
+        await pdp.feed_update(pbot, update)
         return {"ok": True}
 
     internal_secret = s.internal_api_secret or s.telegram_webhook_secret
@@ -216,10 +240,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     if bot is not None and webauth is not None:
         async def send_code(chat_id: int, code: str):
             await bot.send_message(chat_id, f"رمز دخول المتصفح: {code}\nصالح 5 دقائق. إذا مو أنت اللي طلبته تجاهله.")
-        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.25"))
+        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.26"))
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.25", convlog=convlog, allowlist=allow, profiles=profiles))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.26", convlog=convlog, allowlist=allow, profiles=profiles))
 
     return app
 

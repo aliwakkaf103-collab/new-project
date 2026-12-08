@@ -16,6 +16,8 @@ class Settings(BaseSettings):
 
     telegram_bot_token: str = ""
     telegram_webhook_secret: str = ""
+    project_bot_token: str = ""  # second bot (project companion); empty = feature off
+    project_webhook_secret: str = ""
     telegram_allowed_user_ids: Annotated[list[int], NoDecode] = []
 
     gemini_api_key: str = ""
