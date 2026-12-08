@@ -107,6 +107,17 @@ class ConversationLog:
         except Exception:  # logging must never break a reply
             pass
 
+    def restore(self, chat_id: int, user_text: str, bot_text: str, ts: float) -> None:
+        """Insert a durable-copy row if the same (chat_id, ts, user_text) is not already present (post-redeploy sync)."""
+        try:
+            with self._lock:
+                dupe = self._db.execute("SELECT 1 FROM conversations WHERE chat_id=? AND ts=? AND user_text=?", (chat_id, ts, user_text)).fetchone()
+                if not dupe:
+                    self._db.execute("INSERT INTO conversations(ts,chat_id,user_text,bot_text) VALUES(?,?,?,?)", (ts, chat_id, user_text, bot_text))
+                    self._db.commit()
+        except Exception:
+            pass
+
     def recent(self, limit: int = 50, chat_id: int | None = None, exclude_chat: int | None = None) -> list[dict]:
         q, args = "SELECT id,ts,chat_id,user_text,bot_text FROM conversations", []
         conds = []

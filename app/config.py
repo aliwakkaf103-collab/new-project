@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     escalation_email: str = "aliwakkaf103@gmail.com"
     email_from: str = "onboarding@resend.dev"
     data_dir: str = "data"
+    cf_account_id: str = ""
+    cf_api_token: str = ""
+    cf_d1_database_id: str = ""
+    cf_vectorize_index: str = ""
 
     # Model names move weekly on free tiers: override by env (comma list = fallback order).
     # Verified live 2026-12-07 with the key: flash-lite-latest and 3.5-flash answer; 2.5-* are retired for new users;

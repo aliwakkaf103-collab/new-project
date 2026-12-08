@@ -50,3 +50,12 @@ def test_pair_happy_path_through_http():
     assert r.status_code == 200 and "device_id" in r.json(), r.text
     r = cc.post("/desktop/poll", content=json.dumps({"device_id": r.json()["device_id"], "token": "tok" * 8}))
     assert r.status_code == 200 and r.json() == {"job": None}, r.text
+
+
+def test_empty_or_unparseable_body_is_403_not_500():
+    c = app()
+    for route in ("/desktop/pair", "/desktop/poll", "/desktop/result", "/tasker/pair", "/tasker/poll", "/tasker/result"):
+        r = c.post(route, content=b"")
+        assert r.status_code == 403, (route, r.status_code)
+        r = c.post(route, content=b"not json{")
+        assert r.status_code == 403, (route, r.status_code)

@@ -20,6 +20,8 @@ from app.brain.research import Researcher
 from app.brain.router import ModelRouter
 from app.brief import Brief, BriefStore
 from app.capabilities import READY_REPLY, CapabilityStore, Escalator, resend_notifier
+from app.cfstore import D1Log
+from app.cfstore import from_env as cf_from_env
 from app.config import Settings, get_settings
 from app.conversation import PrefSkill, PrefStore
 from app.decision import DecisionSim
@@ -117,6 +119,11 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     webagent = WebAgentSkill(router, s.e2b_api_key, profiles.is_owner)
     secscan = SecurityScanSkill(profiles.is_owner, root=Path(__file__).parent.parent)
     convlog = ConversationLog(f"{s.data_dir}/app.db")
+    convlog, vecmem = cf_from_env({"CF_ACCOUNT_ID": s.cf_account_id, "CF_API_TOKEN": s.cf_api_token,
+                                   "CF_D1_DATABASE_ID": s.cf_d1_database_id, "CF_VECTORIZE_INDEX": s.cf_vectorize_index},
+                                  convlog, s.gemini_api_key)
+    memory.attach_log(convlog)
+    memory.attach_vector(vecmem)
     prefs = PrefStore(f"{s.data_dir}/prefs.json")
     researcher = Researcher(router, searcher)
     actionable = Actionable(router, reminders.store)
@@ -172,6 +179,13 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         op_task = None
+        if isinstance(convlog, D1Log):
+            try:
+                await convlog.init()
+                restored = await convlog.refresh()
+                logging.getLogger("main").info("cloudflare memory active: %d turns restored", restored)
+            except Exception as e:
+                logging.getLogger("main").error("cloudflare memory init failed, local mirror still works: %s", type(e).__name__)
         loop_task = alert_task = brief_task = expiry_task = health_task = focus_task = None
         if bot is not None:
             async def send(chat_id: int, text: str):
@@ -299,10 +313,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     if bot is not None and webauth is not None:
         async def send_code(chat_id: int, code: str):
             await bot.send_message(chat_id, f"رمز دخول المتصفح: {code}\nصالح 5 دقائق. إذا مو أنت اللي طلبته تجاهله.")
-        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.45"))
+        app.include_router(build_web_router(assistant, allow.ids, web_store, send_code, profiles, keyflow.is_secret, s.public_base_url, prefs=prefs, allowlist=allow, version="3.46"))
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
-    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.45", convlog=convlog, allowlist=allow, profiles=profiles))
+    app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version="3.46", convlog=convlog, allowlist=allow, profiles=profiles))
 
     return app
 

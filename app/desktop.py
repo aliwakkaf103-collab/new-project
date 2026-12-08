@@ -165,7 +165,10 @@ class DesktopSkill:
 def register_routes(app, store: DeviceStore, clock=time.time) -> None:
     @app.post("/desktop/pair")
     async def desktop_pair(request: Request):
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "auth"}, status_code=403)  # unparseable body: never a 500, never internals
         did = store.pair(str(body.get("code", "")), str(body.get("name", "جهاز"))[:60], str(body.get("token", "")),
                          list(body.get("folders", [])), dict(body.get("scripts", {})), clock())
         if not did or len(str(body.get("token", ""))) < 16:
@@ -174,14 +177,20 @@ def register_routes(app, store: DeviceStore, clock=time.time) -> None:
 
     @app.post("/desktop/poll")
     async def desktop_poll(request: Request):
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "auth"}, status_code=403)  # unparseable body: never a 500, never internals
         if not store.auth(str(body.get("device_id", "")), str(body.get("token", ""))):
             return JSONResponse({"error": "auth"}, status_code=403)
         return {"job": store.next_job(str(body.get("device_id", "")))}
 
     @app.post("/desktop/result")
     async def desktop_result(request: Request):
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "auth"}, status_code=403)  # unparseable body: never a 500, never internals
         if not store.auth(str(body.get("device_id", "")), str(body.get("token", ""))):
             return JSONResponse({"error": "auth"}, status_code=403)
         store.finish(str(body.get("device_id", "")), int(body.get("id", 0)), bool(body.get("ok")), str(body.get("output", "")))

@@ -166,7 +166,10 @@ class TaskerSkill:
 def register_routes(app, store: TaskerStore, clock=time.time) -> None:
     @app.post("/tasker/pair")
     async def tasker_pair(request: Request):
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "auth"}, status_code=403)  # unparseable body: never a 500, never internals
         pid = store.pair(str(body.get("code", "")), str(body.get("name", "تليفون"))[:60], str(body.get("token", "")),
                          dict(body.get("tasks", {})), clock())
         if not pid or len(str(body.get("token", ""))) < 16:
@@ -175,14 +178,20 @@ def register_routes(app, store: TaskerStore, clock=time.time) -> None:
 
     @app.post("/tasker/poll")
     async def tasker_poll(request: Request):
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "auth"}, status_code=403)  # unparseable body: never a 500, never internals
         if not store.auth(str(body.get("phone_id", "")), str(body.get("token", ""))):
             return JSONResponse({"error": "auth"}, status_code=403)
         return {"job": store.next_job(str(body.get("phone_id", "")))}
 
     @app.post("/tasker/result")
     async def tasker_result(request: Request):
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "auth"}, status_code=403)  # unparseable body: never a 500, never internals
         if not store.auth(str(body.get("phone_id", "")), str(body.get("token", ""))):
             return JSONResponse({"error": "auth"}, status_code=403)
         store.finish(str(body.get("phone_id", "")), int(body.get("id", 0)), bool(body.get("ok")), str(body.get("output", "")))
