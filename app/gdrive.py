@@ -11,7 +11,7 @@ from app.gcal import GoogleService, _get
 
 log = logging.getLogger("gdrive")
 FILES_URL = "https://www.googleapis.com/drive/v3/files"
-LIST_RE = re.compile(r"^(ملفاتي بدرايف|ملفات درايف|شو عندي بدرايف|درايف)\s*[؟?]*$")
+LIST_RE = re.compile(r"^(ملفاتي بدرايف|ملفات درايف|شو عندي بدرايف|شو موجود ع ?درايف|شو في ع ?درايف|شو في ب?درايف|اقرا درايف|اقرأ درايف|افتح درايف|رسائل درايف|درايف)\s*[؟?]*$")  # N5: every «list my Drive» phrasing lands here
 SEARCH_RE = re.compile(r"^(?:ابحث ب?درايف عن|فتش ب?درايف عن|دور ب?درايف على)\s+(.+)$")
 LINK_RE = re.compile(r"^اربط درايف\s*[.!؟?]*$")  # canonical phrase from ConnectSkill (N2/N3)
 

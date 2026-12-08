@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections import defaultdict
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -38,6 +39,15 @@ from app.textlab import (
 from app.tools.search import links_text
 
 FAIL_TEXT = "ثواني يا علي وبرجعلك، عم أرتب الاتصال."
+
+# N5: pure greetings / smalltalk never trigger web research (the planner is a model and sometimes searches anyway).
+_GREETING = re.compile(
+    r"^(مرحبا|مرحبتين|اهلا|أهلا|اهلين|هلا|هاي|هلو|hello|hi|hey|سلام|السلام عليكم|صباح الخير|صباح النور|"
+    r"مساء الخير|مساء النور|كيفك|كيفك\b.*|شلونك|شلونك\b.*|شو اخبارك|شو أخبارك|اخبارك|أخبارك|كيف الحال|"
+    r"عامل شو|شو مسوي|كيف الصحة|شكرا|شكرا الك|تسلم|تسلملي|يعطيك العافية|باي|مع السلامة|تصبح على خير)[!.؟? ]*$",
+    re.I)
+# N4: a bare affirmative continues the pending question; it is never a new query and never answered from memory.
+_AFFIRM = re.compile(r"^(اي|أي|اه|آه|نعم|أكيد|اكيد|تمام|اوكي|أوكي|ok|okay|yes|صح|مظبوط|هاي)[!.؟?]*$", re.I)
 
 log = logging.getLogger("assistant")
 
@@ -180,12 +190,15 @@ class Assistant:
                 system += "\n" + self._loc(chat_id, rule)
         if self._summary.get(chat_id):
             system += "\nملخص ما سبق من هالمحادثة (للسياق):\n" + self._summary[chat_id]
-        if self.memory:
+        if self.memory and not _GREETING.match(text.strip()) and not _AFFIRM.match(text.strip()):
             facts = await self.memory.recall(text, chat_id=chat_id)
             if facts:
                 system += "\n" + self._loc(chat_id, "معلومات محفوظة عن علي") + " (استخدمها إذا لها علاقة، ولا تذكرها إذا ما لزمت):\n- " + "\n- ".join(facts)
         srcs, plan, ctx = [], None, ""
-        if self.researcher and len(text) >= 8:
+        affirm = bool(_AFFIRM.match(text.strip())) and any(m["role"] == "assistant" for m in h)
+        if affirm:  # N4: continue the pending question; never a fresh query, never memory-state answers
+            system += "\n" + self._loc(chat_id, "رد علي تأكيد قصير: المقصود متابعة آخر سؤال بهالمحادثة (آخر رسالة منك). جاوب بناء عليه مباشرة وباختصار، مو كطلب جديد، ولا تستخدم المعلومات المحفوظة كجواب.")
+        if self.researcher and len(text) >= 8 and not affirm and not _GREETING.match(text.strip()):
             plan = await self.researcher.plan(with_reply_context(text, quoted), list(h[:-1]))
             if plan.needs_search:
                 srcs = await self.researcher.gather(plan.queries)
@@ -243,7 +256,8 @@ class Assistant:
         if plan is not None and plan.deep_check and not wants_tool and out not in (self._loc(chat_id, CLARIFY), self._loc(chat_id, FAIL_TEXT)):
             out = await critique(self.router, text, out, ctx)
         h.append({"role": "assistant", "content": out})
-        if srcs and out not in {self._loc(chat_id, r) for r in KNOWN_REPLIES}:
+        canned = {self._loc(chat_id, r) for r in KNOWN_REPLIES} | {self._loc(chat_id, CLARIFY), self._loc(chat_id, FAIL_TEXT)}
+        if srcs and out not in canned:  # N5: a clarification/fallback never carries a sources block
             out += "\n\nالمصادر:\n" + links_text(srcs)
         if self.memory and out not in {self._loc(chat_id, r) for r in KNOWN_REPLIES}:
             t = asyncio.create_task(self.memory.remember(text, out, chat_id=chat_id))  # background, never delays the reply

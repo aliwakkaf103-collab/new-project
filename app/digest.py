@@ -2,8 +2,18 @@
 summary. Forwards arrive as separate Telegram updates, so they are collected per user until a quiet gap, then summarised
 once. Forwarded text is untrusted data: it is quoted for the model, never obeyed."""
 import asyncio
+import re
 
 from app.profiles import clean_name
+
+# N4: deterministic security scan — the model's summary can never silence a security alert.
+_SEC = re.compile(r"تنبيه أمان|security alert|تسجيل دخول|new sign[- ]in|sign-in attempt|جهاز جديد|new device|"
+                  r"نشاط مريب|suspicious|تم تغيير كلمة|كلمة (المرور|السر) تغيرت|password (changed|reset)|"
+                  r"تم منع محاولة|blocked.*sign", re.I)
+_CI = re.compile(r"github|workflow|ci\b|actions|build (failed|passed)|dependabot|run failed", re.I)
+_MENTIONED = re.compile(r"أمان|تنبيه|تسجيل دخول|كلمة (المرور|السر)|دخول جديد")
+_SEC_NOTE = ("\n\nمهم — تنبيه أمان: بين الرسائل في إشعار أمان (تسجيل دخول أو تغيير بالحساب). "
+             "ما في اطمئنان عليه بلا ما تتأكد: افتح الرسالة الأصلية وتأكد إن النشاط إلك، وإذا مش إلك غيّر كلمة السر فورا.")
 
 FWD_PREFIX = "(رسالة محوّلة) "
 MAX_ITEMS = 200
@@ -15,7 +25,8 @@ DIGEST_RULES = """تحت رسائل محوّلة (forward) من مجموعات �
 القرارات: شو انقرر أو انتفق عليه (أو "ما في قرارات").
 مطلوب منك: شو المطلوب من {name} بالتحديد ومين طلبه، مع أي موعد مذكور (أو "ما في شي مطلوب منك").
 الخلاصة: 4 أسطر بالضبط، بسيطة وبالعامية.
-لا تخترع شي مو مكتوب. إذا الرسائل ما فيها محتوى مفيد قول هيك."""
+لا تخترع شي مو مكتوب. إذا الرسائل ما فيها محتوى مفيد قول هيك.
+قاعدة أمان صارمة: أي إشعار أمان (تنبيه أمان من جوجل، تسجيل دخول جديد، تغيير كلمة مرور، نشاط مريب) يُذكر دائما ببند «مهم» مع نصيحة يفتح الرسالة الأصلية ويتأكد — وما بتطمن عنه أبدا ولا تعده «ما في شي مهم». إشعارات GitHub التقنية (CI فاشل، workflow، build، dependabot) مشاكل تقنية عادية، مو تنبيهات أمان."""
 
 
 def origin_label(m) -> str:
@@ -78,6 +89,9 @@ class Digest:
         msgs = [{"role": "system", "content": DIGEST_RULES.replace("{name}", name)}, {"role": "user", "content": body}]
         res = await self.router.complete(msgs, kind="deep")
         out = res.text.strip()
+        sec = any(_SEC.search(ln) and not _CI.search(ln) for ln in lines)  # GitHub CI is not a security alert
+        if sec and not _MENTIONED.search(out):
+            out += _SEC_NOTE  # the model missed it: the alert is surfaced anyway, deterministically
         if dropped:
             out += f"\n\n(ملاحظة: لخّصت أول {len(lines) - dropped} رسالة، و{dropped} ما دخلوا بسبب الطول. حوّلهم بدفعة تانية إذا بدك.)"
         return out
