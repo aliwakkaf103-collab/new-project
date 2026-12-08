@@ -126,6 +126,8 @@ class ReminderStore:
             (4, add_column_step("reminders", "claimed REAL DEFAULT 0")),  # item 7: atomic claim (redeploy overlap guard)
             (5, sql_step("""CREATE TABLE IF NOT EXISTS fired(
                 chat_id INTEGER PRIMARY KEY, task TEXT, ts REAL)""")),  # 9.1.3 snooze: last fired reminder per chat
+            (6, add_column_step("reminders", "fails INTEGER DEFAULT 0")),  # 6.1.3: consecutive send failures
+            (7, add_column_step("reminders", "next_retry REAL DEFAULT 0")),  # 6.1.3: backoff hold until this ts
         ])
 
     def add(self, chat_id: int, task: str, due_ts: float, repeat: str = "", ask: bool = False) -> int:
@@ -134,8 +136,10 @@ class ReminderStore:
         return int(cur.lastrowid)
 
     def due(self, now_ts: float) -> list[tuple[int, int, str]]:
-        return self.db.execute("SELECT id,chat_id,task FROM reminders WHERE sent=0 AND due<=? AND (claimed=0 OR claimed<?) ORDER BY due",
-                               (now_ts, now_ts - CLAIM_HOLD_S)).fetchall()
+        return self.db.execute("""SELECT id,chat_id,task FROM reminders
+                                  WHERE sent=0 AND due<=? AND (claimed=0 OR claimed<?) AND (next_retry=0 OR next_retry<=?)
+                                  ORDER BY due""",
+                               (now_ts, now_ts - CLAIM_HOLD_S, now_ts)).fetchall()
 
     def claim(self, rid: int, now_ts: float) -> bool:
         """Atomic claim (review item 7): exactly one worker wins an occurrence, even if an old and a new
@@ -150,7 +154,7 @@ class ReminderStore:
         return self.db.execute("SELECT repeat, ask, due FROM reminders WHERE id=?", (rid,)).fetchone()
 
     def reschedule(self, rid: int, due_ts: float) -> None:
-        self.db.execute("UPDATE reminders SET due=?, claimed=0 WHERE id=?", (due_ts, rid))
+        self.db.execute("UPDATE reminders SET due=?, claimed=0, fails=0, next_retry=0 WHERE id=?", (due_ts, rid))
         self.db.commit()
 
     def recurring(self, chat_id: int) -> list[tuple]:
@@ -179,8 +183,19 @@ class ReminderStore:
         return row[0]
 
     def mark_sent(self, rid: int) -> None:
-        self.db.execute("UPDATE reminders SET sent=1, claimed=0 WHERE id=?", (rid,))
+        self.db.execute("UPDATE reminders SET sent=1, claimed=0, fails=0, next_retry=0 WHERE id=?", (rid,))
         self.db.commit()
+
+    def note_failure(self, rid: int, now_ts: float) -> float:
+        """6.1.3: count the failed send and hold the next attempt by exponential backoff
+        (1min, 2min, 4min, ... capped at 1h). Returns the hold so callers can log it."""
+        from app.retry import backoff_seconds
+        fails = (self.db.execute("SELECT fails FROM reminders WHERE id=?", (rid,)).fetchone() or (0,))[0] + 1
+        hold = backoff_seconds(fails)
+        self.db.execute("UPDATE reminders SET fails=?, next_retry=?, claimed=0 WHERE id=?",
+                        (fails, now_ts + hold, rid))
+        self.db.commit()
+        return hold
 
     def pending(self) -> list[tuple]:
         return self.db.execute("SELECT id,chat_id,task,due FROM reminders WHERE sent=0 ORDER BY due").fetchall()
@@ -365,8 +380,9 @@ class Reminders:
                 else:
                     self.store.mark_sent(rid)
                 n += 1
-            except Exception as e:  # stays unsent, retried next tick
-                log.error("reminder %s send failed: %s", rid, type(e).__name__)
+            except Exception as e:  # 6.1.3: stays unsent, retried after a growing hold (not every tick)
+                hold = self.store.note_failure(rid, self.clock())
+                log.error("reminder %s send failed: %s (retry in %.0fs)", rid, type(e).__name__, hold)
         return n
 
     async def run_forever(self, send, interval: float = 15.0) -> None:

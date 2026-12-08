@@ -172,8 +172,10 @@ class Health:
         day = now.strftime("%Y-%m-%d")
         if now.hour >= self.backup_hour and last_day[0] != day:
             last_day[0] = day
-            try:
-                await asyncio.to_thread(self.backup_fn, self.data_dir)
+            try:  # 6.1.3: three attempts with backoff (5s, 25s) before declaring the night failed
+                from app.retry import with_backoff
+                await with_backoff(lambda: asyncio.to_thread(self.backup_fn, self.data_dir),
+                                   tries=3, base_s=5, factor=5)
                 self.last_backup_error = ""
             except Exception as e:
                 self.last_backup_error = type(e).__name__
