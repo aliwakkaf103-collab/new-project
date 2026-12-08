@@ -66,3 +66,19 @@ def test_users_lists_the_whitelist_only_with_the_admin_token(tmp_path):
     assert r["count"] == 2
     assert {(u["chat_id"], u["role"]) for u in r["users"]} == {(11, "owner"), (22, "user")}
     assert all("name" in u for u in r["users"])
+
+
+def test_selftest_endpoint_requires_token_and_runs():
+    c = build()
+    assert c.post("/admin/selftest", headers={}).status_code == 401
+    r = c.post("/admin/selftest", json={}, headers={"Authorization": f"Bearer {TOKEN}"})
+    assert r.status_code == 200 and TOKEN not in r.text
+    j = r.json()
+    phrases = [x["phrase"] for x in j["results"]]
+    assert "اربط التقويم" in phrases and "خزنتي" in phrases and "شو الحل" in phrases
+    by = {x["phrase"]: x for x in j["results"]}
+    assert by["اربط التقويم"]["route"].startswith("pre_skill:CalendarSkill")
+    assert by["خزنتي"]["route"] == "pre_skill:VaultSkill"
+    assert all(x["route"] for x in j["results"])
+    assert j["cleanup"]["owner_flag_removed"] is True
+    assert "topsecret" not in r.text and "?t=" not in r.text  # one-time tokens never leak

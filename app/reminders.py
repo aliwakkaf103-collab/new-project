@@ -75,6 +75,12 @@ class ReminderStore:
         self.db.commit()
         return c.rowcount
 
+    def drop_chat(self, chat_id: int) -> int:
+        """Delete every reminder of a chat (self-test cleanup)."""
+        cur = self.db.execute("DELETE FROM reminders WHERE chat_id=?", (chat_id,))
+        self.db.commit()
+        return cur.rowcount
+
     def mark_sent(self, rid: int) -> None:
         self.db.execute("UPDATE reminders SET sent=1 WHERE id=?", (rid,))
         self.db.commit()

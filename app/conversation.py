@@ -75,6 +75,13 @@ class PrefStore:
     def get(self, chat_id: int) -> dict:
         return {"length": "normal", "voice": "auto", "tts": None, "saver": False, **self._d.get(str(chat_id), {})}
 
+    def drop(self, chat_id: int) -> bool:
+        """Remove every stored pref of a chat (self-test cleanup)."""
+        if self._d.pop(str(chat_id), None) is None:
+            return False
+        self._save()
+        return True
+
     def ensure_default(self, chat_id: int, **kw) -> None:
         """Fill only keys this user never set explicitly (owner standing defaults, e.g. text-only)."""
         row = self._d.setdefault(str(chat_id), {})
@@ -83,13 +90,16 @@ class PrefStore:
             row.update(missing)
             self.set(chat_id)
 
-    def set(self, chat_id: int, **kw) -> None:
-        self._d.setdefault(str(chat_id), {}).update(kw)
+    def _save(self) -> None:
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(self._d, f, ensure_ascii=False)
         os.replace(tmp, self.path)
+
+    def set(self, chat_id: int, **kw) -> None:
+        self._d.setdefault(str(chat_id), {}).update(kw)
+        self._save()
 
 
 def _p(s: str) -> re.Pattern:

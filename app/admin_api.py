@@ -29,7 +29,8 @@ def extract_token(authorization: str | None, x_admin_token: str | None) -> str:
     return (x_admin_token or "").strip()
 
 
-def build_admin_router(token: str, assistant, health, router, escalator, version: str = "", convlog=None, allowlist=None, profiles=None) -> APIRouter:
+def build_admin_router(token: str, assistant, health, router, escalator, version: str = "", convlog=None, allowlist=None, profiles=None,
+                       companion=None, operator=None, memory=None, reminders_store=None, prefs=None) -> APIRouter:
     r = APIRouter(prefix="/admin")
     if token:
         register_secret(token)
@@ -71,6 +72,21 @@ def build_admin_router(token: str, assistant, health, router, escalator, version
         except Exception as e:
             log.warning("admin ask failed: %s", type(e).__name__)
             raise HTTPException(500, "ask failed") from None
+
+    @r.post("/selftest")
+    async def selftest(body: dict | None = None, authorization: str | None = Header(default=None), x_admin_token: str | None = Header(default=None)):
+        """Run the built-in (or given) phrases through the real skill chains as the owner; no Telegram, full cleanup."""
+        auth(authorization, x_admin_token)
+        from app.selftest import run_selftest
+        try:
+            steps = (body or {}).get("steps")
+            out = await run_selftest(assistant, allowlist=allowlist, companion=companion, operator=operator,
+                                     memory=memory, reminders_store=reminders_store, prefs=prefs, steps=steps)
+            out["version"] = version
+            return out
+        except Exception as e:
+            log.warning("admin selftest failed: %s", type(e).__name__)
+            raise HTTPException(500, "selftest failed") from None
 
     @r.get("/conversations")
     async def conversations(limit: int = 50, chat_id: int | None = None, include_admin: bool = False,
