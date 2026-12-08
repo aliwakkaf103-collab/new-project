@@ -1,9 +1,11 @@
 """Tiny schema-version runner for our SQLite stores (tree 1.2.2).
 
-PRAGMA user_version tracks the applied steps; each step runs only when its version is newer. Steps must
-be idempotent: existing deployments have user_version 0 with their tables already present, so a baseline
-step is CREATE TABLE IF NOT EXISTS and a column step checks table_info first. Table and column names are
-code constants here, never user input."""
+Each store has its own step sequence, but several stores can share ONE database file (data/app.db), so
+the applied version is tracked per store key in a bookkeeping table, never in PRAGMA user_version
+(file-global: one store's version would suppress another store's steps). Each step runs only when its
+version is newer than the stored one. Steps must be idempotent: existing deployments have no recorded
+version with their tables already present, so a baseline step is CREATE TABLE IF NOT EXISTS and a
+column step checks table_info first. Table and column names are code constants here, never user input."""
 from __future__ import annotations
 
 import sqlite3
@@ -29,14 +31,17 @@ def add_column_step(table: str, column_ddl: str) -> Callable[[sqlite3.Connection
     return run
 
 
-def migrate(db: sqlite3.Connection, steps: list[Step]) -> int:
-    """Apply pending steps in version order, marking user_version after each. Returns the final version."""
-    have = db.execute("PRAGMA user_version").fetchone()[0]
+def migrate(db: sqlite3.Connection, store: str, steps: list[Step]) -> int:
+    """Apply pending steps for one store in version order. Returns the store's final version."""
+    db.execute("CREATE TABLE IF NOT EXISTS _schema_migrations(store TEXT PRIMARY KEY, version INTEGER)")
+    row = db.execute("SELECT version FROM _schema_migrations WHERE store=?", (store,)).fetchone()
+    have = row[0] if row else 0
     for version, run in sorted(steps, key=lambda s: s[0]):
         if version <= have:
             continue
         run(db)
-        db.execute(f"PRAGMA user_version={int(version)}")
+        db.execute("INSERT INTO _schema_migrations(store,version) VALUES(?,?) "
+                   "ON CONFLICT(store) DO UPDATE SET version=excluded.version", (store, version))
         have = version
     db.commit()
     return have

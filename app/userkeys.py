@@ -17,6 +17,7 @@ from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
 
 from app.brain.router import Candidate
+from app.migrate import migrate, sql_step
 
 PROVIDERS: dict[str, dict] = {
     "gemini": {"prefix": ("AIza", "AQ."), "models": "gemini/gemini-3.5-flash,gemini/gemini-flash-lite-latest", "vision": True},
@@ -62,9 +63,8 @@ class UserKeyStore:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.fernet = Fernet(base64.urlsafe_b64encode(hashlib.sha256(secret.encode()).digest()))
         self.db = sqlite3.connect(str(path), check_same_thread=False)
-        self.db.execute("CREATE TABLE IF NOT EXISTS user_keys(chat_id INTEGER, provider TEXT, enc BLOB, extra TEXT DEFAULT '',"
-                        " added REAL, PRIMARY KEY(chat_id, provider))")
-        self.db.commit()
+        migrate(self.db, "user_keys", [(1, sql_step("CREATE TABLE IF NOT EXISTS user_keys(chat_id INTEGER, provider TEXT, enc BLOB, extra TEXT DEFAULT '',"
+                                      " added REAL, PRIMARY KEY(chat_id, provider))"))])
 
     def add(self, chat_id: int, provider: str, key: str, extra: str = "") -> None:
         self.db.execute("INSERT OR REPLACE INTO user_keys VALUES(?,?,?,?,?)",

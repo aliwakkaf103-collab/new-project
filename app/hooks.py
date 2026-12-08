@@ -18,6 +18,7 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.logging_setup import register_secret
+from app.migrate import migrate, sql_step
 
 log = logging.getLogger("hooks")
 MAX_TOKENS = 3
@@ -41,10 +42,9 @@ class HookStore:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.clock = clock
         self.db, self.lock = sqlite3.connect(str(path), check_same_thread=False), threading.Lock()
-        self.db.executescript("""
+        migrate(self.db, "hooks", [(1, sql_step("""
         CREATE TABLE IF NOT EXISTS hook_tokens(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, h TEXT UNIQUE, label TEXT, created REAL, last_used REAL DEFAULT 0, revoked INTEGER DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS hook_log(ts REAL, chat_id INTEGER, action TEXT, ok INTEGER);""")
-        self.db.commit()
+        CREATE TABLE IF NOT EXISTS hook_log(ts REAL, chat_id INTEGER, action TEXT, ok INTEGER);"""))])
 
     @staticmethod
     def digest(token: str) -> str:

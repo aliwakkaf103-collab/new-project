@@ -32,6 +32,14 @@ _TIME_ONLY = re.compile(
     r"بعد\s+(?:ساعة|ساعتين|ربع\s*ساعة|نص\s*ساعة|نصف\s*ساعة|شوي|شوية|دقيقة|دقيقتين|دقايق|[0-9٠-٩]+\s*(?:دقيقة|دقايق|ساعة|ساعات|يوم|يومين|أيام|ايام)))",
     re.I)
 _DAY_ONLY = re.compile(r"(?:ال)?(?:احد|أحد|اثنين|تنين|اثنان|ثلاثاء?|اربعاء?|أربعاء?|خميس|جمعه|جمعة|سبت)(?:\s+الجاي(?:ة)?)?")
+# A clock time in the text: «الساعة ٩», a daypart (الصبح/المسا/الظهر...), or a relative «بعد ساعة/دقايق».
+# Date words alone (بكرا، الجمعة) are NOT a time: a midnight parse then means "no time given".
+_EXPLICIT_TIME = re.compile(
+    r"الساعة\s*[0-9٠-٩]|"
+    r"(?:الصبح|صباحا|المسا|مساء|العشية|الليلة|الليل|الظهر|الضهر|العصر|الفجر)|"
+    r"بعد\s+(?:ساعة|ساعتين|ربع\s*ساعة|نص\s*ساعة|نصف\s*ساعة|شوي|شوية|دقيقة|دقيقتين|دقايق|[0-9٠-٩]+\s*(?:دقيقة|دقايق|ساعة|ساعات))",
+    re.I)
+DEFAULT_HOUR_NOTE = " (حطيتها الساعة ٩ الصبح — إذا بدك وقت تاني قلي)"
 
 
 def bare_reminder(text: str) -> bool:
@@ -57,7 +65,8 @@ def parse_prompt(now: datetime) -> str:
     return (f"الوقت الحالي بدمشق: {now.strftime('%Y-%m-%dT%H:%M:%S%z')} ({now.strftime('%A')}). "
             "استخرج التذكير من رسالة علي. حوّل الأوقات النسبية (بكرا، بعد ساعة، الجمعة) إلى وقت مطلق بتوقيت دمشق "
             "(+03:00). إذا ما في وقت واضح خلّي is_reminder=false. إذا طلب تكرارا («كل خميس»، «كل يوم»، «كل أسبوع») حط repeat=weekly أو daily "
-            "وحط due_iso أول موعد قادم. إذا طلب أن تسأله أنت عن شي («اسألني عن خطة الويكند») حط ask=true والـ task هو السؤال نفسه.")
+            "وحط due_iso أول موعد قادم. إذا ذكر تاريخا بلا وقت (مثلا «بكرا» بس) حط الساعة 09:00 مو 00:00. "
+            "إذا طلب أن تسأله أنت عن شي («اسألني عن خطة الويكند») حط ask=true والـ task هو السؤال نفسه.")
 
 
 class ReminderStore:
@@ -65,7 +74,7 @@ class ReminderStore:
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path), check_same_thread=False)
-        migrate(self.db, [
+        migrate(self.db, "reminders", [
             (1, sql_step("""CREATE TABLE IF NOT EXISTS reminders(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, task TEXT, due REAL, sent INTEGER DEFAULT 0)""")),
             (2, add_column_step("reminders", "repeat TEXT DEFAULT ''")),
@@ -165,6 +174,11 @@ class Reminders:
             due = datetime.fromisoformat(p.due_iso)
             if due.tzinfo is None:
                 due = due.replace(tzinfo=TZ)
+            # No clock time in the text but the model returned midnight: that is "no time given", not
+            # midnight (live 5:28: «ذكّرني بكرا اتصل بالدكتور» was saved for 00:00). Default 09:00, say it.
+            defaulted = (due.hour, due.minute) == (0, 0) and not _EXPLICIT_TIME.search(text)
+            if defaulted:
+                due = due.replace(hour=9)
         except Exception as e:  # parse failure falls back to normal chat
             log.warning("reminder parse failed: %s", type(e).__name__)
             return None
@@ -186,10 +200,10 @@ class Reminders:
         if rep:
             every = "كل أسبوع" if rep == "weekly" else "كل يوم"
             what = f"بسألك: {task}" if p.ask else f"رح ذكّرك: {task}"
-            return f"تمام يا علي، {what} {every}، أول مرة {fmt_local(due.timestamp())} بتوقيت دمشق. لإلغائها قلي «الغي التذكيرات المتكررة»."
+            return f"تمام يا علي، {what} {every}، أول مرة {fmt_local(due.timestamp())} بتوقيت دمشق.{DEFAULT_HOUR_NOTE if defaulted else ''} لإلغائها قلي «الغي التذكيرات المتكررة»."
         if p.ask:
-            return f"تمام يا علي، رح أسألك: {task} ({fmt_local(due.timestamp())} بتوقيت دمشق)."
-        return f"تمام يا علي، رح ذكّرك: {task} ({fmt_local(due.timestamp())} بتوقيت دمشق)."
+            return f"تمام يا علي، رح أسألك: {task} ({fmt_local(due.timestamp())} بتوقيت دمشق).{DEFAULT_HOUR_NOTE if defaulted else ''}"
+        return f"تمام يا علي، رح ذكّرك: {task} ({fmt_local(due.timestamp())} بتوقيت دمشق).{DEFAULT_HOUR_NOTE if defaulted else ''}"
 
     async def deliver_due(self, send: Callable[[int, str], Awaitable[None]]) -> int:
         n = 0

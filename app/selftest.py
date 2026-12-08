@@ -30,6 +30,7 @@ DEFAULT_STEPS: list[tuple[str, str]] = [
     ("ملفاتي بدرايف", "main"),                 # drive not linked: honest line
     ("ذكّرني بكرا", "main"),       # no task: must ASK what to remind, never save an empty row
     ("ذكّرني بكرا اتصل بالدكتور", "main"),  # reminder with content (live bug, 3:56)
+    ("ذكّرني بعد بكرا رن على ماما", "main"),  # no clock time: must land 09:00, reply says الساعة ٩ الصبح, never midnight (live 5:28)
     ("بحب أهوتي سادة بلا سكر", "main"),   # plain chat; also the memory-write probe
     ("شو بتعرف عني؟", "main"),            # memory recall probe
 ]

@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
+from app.migrate import migrate, sql_step
 from app.profiles import clean_name
 
 log = logging.getLogger("ledger")
@@ -58,11 +59,10 @@ class LedgerStore:
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db, self.lock = sqlite3.connect(str(path), check_same_thread=False), threading.Lock()
-        self.db.executescript("""
+        migrate(self.db, "ledger", [(1, sql_step("""
         CREATE TABLE IF NOT EXISTS ledger_optin(chat_id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, day TEXT, merchant TEXT,
-            category TEXT, amount REAL, currency TEXT, created REAL);""")
-        self.db.commit()
+            category TEXT, amount REAL, currency TEXT, created REAL);"""))])
 
     def opted(self, chat_id: int) -> bool:
         return self.db.execute("SELECT 1 FROM ledger_optin WHERE chat_id=?", (chat_id,)).fetchone() is not None
