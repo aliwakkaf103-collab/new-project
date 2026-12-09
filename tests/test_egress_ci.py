@@ -23,6 +23,7 @@ REVIEWED = {
     "app/weather.py": "fixed Open-Meteo hosts (geocoding-api/api.open-meteo.com), GET only",
     "app/prayer.py": "fixed api.aladhan.com host, GET only",
     "app/wiki.py": "fixed wikipedia.org hosts (ar/en), GET only",
+    "app/rates.py": "fixed open.er-api.com host, GET only",
     "app/tools/gold.py": "fixed price-feed hosts",
     "app/tools/search.py": "search provider hosts + result pages",
     "app/voice.py": "fixed STT provider hosts",
