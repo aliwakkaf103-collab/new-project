@@ -53,5 +53,9 @@ Bot-directed source questions («من وين عرفت إنك شاطر؟») stay 
 
 - _AFFIRM (assistant): Arabizi/English acks (ee, ah, mashi, tamam, aiwa, yep, sure) continue the pending question under N4 like the Arabic ones.
 
+- Dialogue suite (tests/test_dialogue_suite.py, 17.2.2): claims() mirrors production by also matching Arabizi variants; keep new deterministic skills in its CASES, Arabic and Arabizi.
+
+- Dialect glossary (app/dialect.py, 3.2.3): covers every Levantine word langdetect keys on; extend GLOSSARY when LEVANT gains a word.
+
 GitHub Models are off by default (live probe: endpoint answered plain "OK"); set MODEL_GITHUB_FAST/DEEP to retry.
 Admin API (owner token): `/admin/status`, `/admin/ask`, `/admin/probe-models`.
