@@ -21,6 +21,10 @@ GEN_RE = re.compile(r"(ارسم|ارسملي|ولّ?د\w*\s*(لي)?\s*صورة|�
                     r"انشئ\w*\s*(لي)?\s*صورة|بدي\s*صورة\s*(ل|عن)|generate\s+an?\s+image|draw\s+me|create\s+an?\s+image)", re.I)
 EDIT_RE = re.compile(r"(أبيض\s*وأسود|ابيض\s*واسود|رمادي|دوّ?ر|لف\s|قلب|صغّ?ر|كبّ?ر|قصّ?|قص\s|ربّع|مربع|"
                      r"ضغط|اضغط|خفف\s*حجم|حوّ?ل\s*(ل|إلى|الى)\s*(png|jpg|jpeg|webp)|resize|crop|rotate|compress|grayscale)", re.I)
+FIND_PROMPT = ("اكتب كلمات بحث إنجليزية قصيرة (2 إلى 4 كلمات) لإيجاد صورة حقيقية لهذا الموضوع على ويكيميديا كومنز. ردّ بالكلمات فقط. الموضوع: ")
+PROMISE_IMG = re.compile(r"(?:جاري|عم|رح|راح|سـ?)\s*(?:أ|ا)?(?:توليد|ولّ?د|ارسم|أرسم|رسم|اعمل|أعمل|جهّ?ز|أجهّ?ز)\s*(?:لك|ليك|لي)?\s*(?:ال)?صور[ةه]")
+SKIP_TITLE = re.compile(r"logo|icon|map\b|diagram|flag|\.svg|symbol|coat of arms|banner|poster|chart|stub", re.I)
+UA = {"User-Agent": "KoronaBot/1.0 (personal assistant; https://github.com/aliwakkaf103-collab/new-project)"}
 PROMPT = ("حوّل طلب علي لوصف صورة قصير بالإنجليزية (جملة واحدة، 25 كلمة كحد أقصى، مفصّل بصريا: الموضوع والإضاءة والأسلوب). "
           "ردّ بالوصف فقط. إذا الطلب فيه نص مكتوب بالعربية داخل الصورة تجاهله لأن النموذج ما بيرسم عربي صح.")
 
@@ -107,8 +111,61 @@ class Images:
     def __init__(self, router, client: httpx.AsyncClient | None = None):
         self.router, self.client = router, client
 
+    def intent(self, text: str) -> str | None:
+        """"find" (a real picture from the web), "generate" (AI picture) or None. Never needs a magic phrase (review P1/P2)."""
+        from app.imgintent import classify
+        c = classify(text)
+        if c:
+            return c[0]
+        return "generate" if GEN_RE.search(text) else None
+
     def wants_generation(self, text: str) -> bool:
-        return bool(GEN_RE.search(text))
+        return self.intent(text) == "generate"
+
+    def wants_find(self, text: str) -> bool:
+        return self.intent(text) == "find"
+
+    async def find(self, text: str) -> tuple[bytes | None, str]:
+        """Real picture from Wikimedia Commons (free, no key, licensed). -> (bytes or None, caption or an honest line)."""
+        from app.imgintent import classify
+        c = classify(text)
+        subject = c[1] if c else text
+        try:
+            res = await self.router.complete([{"role": "user", "content": FIND_PROMPT + subject}], kind="fast")
+            query = re.sub(r"[^\w\s-]", " ", res.text).strip()[:80] or subject
+        except Exception:
+            query = subject
+        none = ("ما لقيت صورة حقيقية مناسبة لـ«" + subject + "» ببحث الصور المجاني. بدك أرسملك ياها بالذكاء الاصطناعي؟ قلّي «ارسم " + subject + "».")
+        c_ = self.client or httpx.AsyncClient(timeout=30, follow_redirects=True, headers=UA)
+        try:
+            params = {"action": "query", "generator": "search", "gsrsearch": query + " filetype:bitmap", "gsrnamespace": "6", "gsrlimit": "10",
+                      "prop": "imageinfo", "iiprop": "url|mime|extmetadata", "iiurlwidth": "1024", "format": "json"}
+            r = await c_.get("https://commons.wikimedia.org/w/api.php", params=params, headers=UA)
+            pages = sorted(((r.json().get("query") or {}).get("pages") or {}).values(), key=lambda p: p.get("index", 99))
+            for p in pages:
+                info = (p.get("imageinfo") or [{}])[0]
+                title = p.get("title", "")
+                if info.get("mime") not in ("image/jpeg", "image/png", "image/webp") or SKIP_TITLE.search(title) or not info.get("thumburl"):
+                    continue
+                img = await c_.get(info["thumburl"], headers=UA)
+                if img.status_code == 200 and img.headers.get("content-type", "").startswith("image/") and len(img.content) > 5000:
+                    meta = info.get("extmetadata") or {}
+                    lic = re.sub(r"<[^>]+>", "", (meta.get("LicenseShortName") or {}).get("value", "")).strip()
+                    cap = "هاي صورة حقيقية من ويكيميديا كومنز."
+                    if lic:
+                        cap += f"\nالترخيص: {lic}"
+                    return img.content, cap + f"\nالمصدر: {info.get('descriptionurl', '')}"
+            return None, none
+        except Exception as e:
+            log.warning("image find failed: %s", type(e).__name__)
+            return None, "بحث الصور ما ردّ هلق (مشكلة اتصال). جرب بعد شوي، أو قلّي «ارسم " + subject + "» وبرسملك ياها."
+        finally:
+            if self.client is None:
+                await c_.aclose()
+
+    @staticmethod
+    def wants_promise(answer: str) -> bool:
+        return bool(PROMISE_IMG.search(answer))
 
     def wants_edit(self, caption: str | None) -> bool:
         return bool(caption and EDIT_RE.search(caption))

@@ -341,7 +341,14 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
         stop = asyncio.Event()
         task = asyncio.create_task(keep_typing(m.bot, m.chat.id, stop))
         try:
-            if images is not None and images.wants_generation(merged):
+            kind_ = images.intent(merged) if images is not None and hasattr(images, "intent") else None
+            if kind_ == "find":  # a REAL picture from the web (never "I have no internet")
+                img, note = await images.find(merged)
+                if img:
+                    await m.answer_photo(BufferedInputFile(img, filename="image.jpg"), caption=note)
+                    return
+                answer = note
+            elif images is not None and images.wants_generation(merged):
                 img, note = await images.generate(merged)
                 if img:
                     if getattr(assistant, "prefs", None) and assistant.prefs.get(m.chat.id)["saver"]:
@@ -352,6 +359,13 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
                 answer = note
             else:
                 answer = await reply_to(m, merged)
+                if images is not None and answer and getattr(images, "wants_promise", None) and images.wants_promise(answer):
+                    # the model PROMISED a picture ("جاري توليد صورة..."): deliver it for real, or say it failed (review P1)
+                    img, note = await images.generate(merged)
+                    if img:
+                        await m.answer_photo(BufferedInputFile(img, filename="image.jpg"), caption=note)
+                        return
+                    answer = "حاولت أولّد الصورة وما نجحت هلق: " + note
         finally:
             stop.set()
             await task

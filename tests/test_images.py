@@ -1,6 +1,7 @@
 import io
 
 import httpx
+import pytest
 from PIL import Image
 
 from app.images import Images, apply_edit, parse_edit
@@ -136,3 +137,80 @@ async def test_rate_limit_waits_the_advised_time_then_succeeds(monkeypatch):
         return httpx.Response(200, content=b"x" * 9000, headers={"content-type": "image/jpeg"})
     data, _ = await Images(R(), httpx.AsyncClient(transport=httpx.MockTransport(h))).generate("ارسم قطة")
     assert data and waits == [36.0]
+
+
+@pytest.mark.parametrize("t,kind", [
+    ("عطيني صوره الشمس", "generate"), ("عطيني صورة الشمس لو سمحت", "generate"), ("ارسم صورة شمس", "generate"), ("ارسم قطة", "generate"),
+    ("هات صورة جبل", "generate"), ("بعتلي صورة لقطة صغيرة", "generate"), ("ولد لي صورة غروب", "generate"), ("بدي صورة لقطة", "generate"),
+    ("ممكن صورة سيارة حمرا؟", "generate"), ("جبلي صوره فيل من النت", "find"), ("جبلي صوره فيل من الانترنت بسرعه", "find"),
+    ("جيب صورة حقيقية للأهرامات", "find"), ("show me a picture of a cat", "generate"),
+])
+def test_natural_image_phrasings(t, kind):
+    assert Images(None).intent(t) == kind
+
+
+@pytest.mark.parametrize("t", ["بدي صورة شخصية للفيزا شو المقاس", "عطيني صورتي", "شو معنى صورة", "كيف بعمل صورة للمشروع", "صورة", "عطيني صوره",
+                               "شو أخبارك", "بدي أرسم كل يوم", "how do I make a picture", "ارسل الايميل", "شو سعر الذهب"])
+def test_non_requests_are_not_images(t):
+    assert Images(None).intent(t) is None
+
+
+def test_promise_detector():
+    assert Images.wants_promise("جاري توليد صورة الشمس فوراً") and Images.wants_promise("رح أرسملك صورة")
+    assert not Images.wants_promise("هاي صورة حلوة") and not Images.wants_promise("ما بقدر أولد صورة")
+
+
+WIKI = {"query": {"pages": {
+    "1": {"index": 2, "title": "File:Elephant.jpg", "imageinfo": [{"mime": "image/jpeg", "thumburl": "https://upload.example/e.jpg",
+          "descriptionurl": "https://commons.wikimedia.org/wiki/File:Elephant.jpg", "extmetadata": {"LicenseShortName": {"value": "<b>CC BY-SA 4.0</b>"}}}]},
+    "2": {"index": 1, "title": "File:Elephant logo.png", "imageinfo": [{"mime": "image/png", "thumburl": "https://upload.example/l.png"}]}}}}
+
+
+def wiki_client(api=WIKI, ok=True):
+    def h(r):
+        if "commons.wikimedia.org" in str(r.url):
+            return httpx.Response(200, json=api)
+        return httpx.Response(200 if ok else 404, content=b"x" * 9000, headers={"content-type": "image/jpeg"})
+    return httpx.AsyncClient(transport=httpx.MockTransport(h))
+
+
+async def test_find_real_picture_skips_logos_and_credits_license_and_source():
+    data, cap = await Images(R(), wiki_client()).find("جبلي صوره فيل من النت")
+    assert data and "ويكيميديا" in cap and "CC BY-SA 4.0" in cap and "File:Elephant.jpg" in cap and "<b>" not in cap
+
+
+async def test_find_nothing_offers_generation_and_never_claims_no_internet():
+    data, cap = await Images(R(), wiki_client({"query": {"pages": {}}})).find("جبلي صوره فيل من النت")
+    assert data is None and "ارسم فيل" in cap and "إنترنت" not in cap.replace("اتصال", "")
+
+
+async def test_find_network_error_is_honest():
+    def boom(r): raise httpx.ConnectError("x")
+    data, cap = await Images(R(), httpx.AsyncClient(transport=httpx.MockTransport(boom))).find("جبلي صوره فيل من النت")
+    assert data is None and "ما ردّ" in cap and "ارسم" in cap
+
+
+async def test_bot_find_and_promise_flows():
+    from types import SimpleNamespace
+
+    from bots.telegram_bot import build_router
+    sent = []
+
+    class Msg(SimpleNamespace):
+        async def answer(self, t, **k): sent.append(("text", t))
+        async def answer_photo(self, p, caption=None, **k): sent.append(("photo", caption))
+
+    class Bot:
+        async def send_chat_action(self, *a, **k): return None
+
+    class Asst:
+        async def reply(self, cid, t): return "جاري توليد صورة الشمس فوراً" if "نجم" in t else "نص عادي"
+    im = Images(R(), httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, json=WIKI) if "commons.wikimedia" in str(r.url) else httpx.Response(200, content=b"x" * 9000, headers={"content-type": "image/jpeg"}))))
+    r = build_router(Asst(), [1], None, None, object(), None, im)
+    th = next(x for x in r.message.handlers if x.callback.__name__ == "text").callback
+    await th(Msg(bot=Bot(), chat=SimpleNamespace(id=1), text="عطيني صوره الشمس"))
+    await th(Msg(bot=Bot(), chat=SimpleNamespace(id=1), text="جبلي صوره فيل من النت"))
+    await th(Msg(bot=Bot(), chat=SimpleNamespace(id=1), text="خبرني عن نجم الصباح"))  # model promised a picture: it must really be sent
+    assert [s[0] for s in sent] == ["photo", "photo", "photo"]
+    assert "ويكيميديا" in sent[1][1]
