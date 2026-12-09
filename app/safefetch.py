@@ -61,6 +61,27 @@ def guarded_get(url: str, *, timeout: float = 15, headers: dict | None = None) -
             return r.content[:MAX_BYTES]
     raise UnsafeUrl("redirects")
 
+def guarded_probe(url: str, *, timeout: float = 10) -> tuple[int, str]:
+    """12.3.3: does a public URL really open? Returns (final HTTP status, final URL) after at most MAX_REDIRECTS hops,
+    every hop SSRF-checked. HEAD first, GET (body never read) when the server refuses HEAD. Raises UnsafeUrl / httpx.HTTPError."""
+    import httpx
+    current = check_url(url)
+    with httpx.Client(timeout=timeout, follow_redirects=False, headers={"User-Agent": "Mozilla/5.0 (link check)"}) as c:
+        for _ in range(MAX_REDIRECTS + 1):
+            r = c.head(current)
+            if r.status_code in (403, 405, 501):
+                with c.stream("GET", current) as g:
+                    status, loc = g.status_code, g.headers.get("location")
+                    is_redirect = g.is_redirect
+            else:
+                status, loc, is_redirect = r.status_code, r.headers.get("location"), r.is_redirect
+            if is_redirect and loc:
+                current = check_url(str(httpx.URL(current).join(loc)))
+                continue
+            return status, current
+    raise UnsafeUrl("redirects")
+
+
 async def guarded_post(url: str, data: dict, *, timeout: float = 10) -> tuple[int, dict | None]:
     """POST form data to a public URL with the same SSRF checks as guarded_get.
     Returns (status, parsed-json-or-None). Raises UnsafeUrl / httpx.HTTPError."""
