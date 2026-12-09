@@ -72,5 +72,7 @@ v4.47: main's live checks flipped 8.3.3 wiki, 8.3.5 Hijri, 8.3.6 qibla, 8.3.7 ra
 v4.48: offline unit converter (app/convert.py, item 8.3.9, done from birth: no network, no key): length/weight/temp, ambiguous كيلو resolved by target dimension, mismatches pass through.
 v4.49: lane 2 live - Google OAuth verified by main (client A30 AI Executive, readonly scopes, aliwakkaf103@gmail.com): 11.1.1/11.1.3/11.2.2 flipped to done; 11.1.2 stays partial (refresh awaits first expiry). Morning brief gains a «مواعيد اليوم» section for linked users only, silently skipped otherwise.
 v4.50: «شو أقرب موعد» (item 11.2.6) answers the next upcoming event within 7 days from the live calendar, relative Levantine labels, same encrypted tokens and calm 401 handling as the verified parent path.
+v4.51: sunrise/sunset questions (item 8.3.10) answered from the same keyless Aladhan feed via app/sun.py, SunSkill right after PrayerSkill, one or both times with remaining-time for today.
+v4.52: incident questions by fingerprint are answered only from the stored op_errors record (Operator.incident_answer, wired in projectbot before the model); unknown fingerprint plus incident-flavored question gets an honest not-recorded line. Fixes the confabulation reported by the deploy lead.
 GitHub Models are off by default (live probe: endpoint answered plain "OK"); set MODEL_GITHUB_FAST/DEEP to retry.
 Admin API (owner token): `/admin/status`, `/admin/ask`, `/admin/probe-models`.
