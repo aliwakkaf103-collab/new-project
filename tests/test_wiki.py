@@ -58,6 +58,7 @@ async def test_bot_self_questions_pass_through():
 async def test_non_wiki_passes_through():
     assert await skill().try_handle(1, "شو الطقس اليوم") is None
     assert await skill().try_handle(1, "كيف حالك") is None
+    assert await skill().try_handle(1, "وين القبلة من هون؟") is None  # «من هون» (from here) is not «من هو» (who is)
 
 
 async def test_arabizi_lookup():

@@ -12,6 +12,7 @@ from app import (
     mathlab,
     memory_cmds,
     prayer,
+    qibla,
     rates,
     reminders,
     voice,
@@ -31,7 +32,7 @@ def claims(t: str) -> set[str]:
                      ("gmail.wait_them", gmail.WAIT_THEM_RE), ("gmail.read", gmail.READ_RE), ("gmail.link", gmail.LINK_RE),
                      ("gcal.list", gc.LIST_RE), ("gdrive.list", gdrive.LIST_RE), ("gdrive.search", gdrive.SEARCH_RE),
                      ("memory.show", memory_cmds.SHOW), ("memory.source", memory_cmds.SOURCE), ("memory.forget", memory_cmds.FORGET),
-                     ("audit", act._AUDIT_ASK), ("audit.what", act._WHAT_ASK), ("weather", weather.ASK), ("prayer", prayer.ASK), ("wiki", wiki.ASK), ("rates", rates.ASK), ("hijri", hijri.ASK)):
+                     ("audit", act._AUDIT_ASK), ("audit.what", act._WHAT_ASK), ("weather", weather.ASK), ("prayer", prayer.ASK), ("wiki", wiki.ASK), ("rates", rates.ASK), ("hijri", hijri.ASK), ("qibla", qibla.ASK)):
         if any(rx.match(f) for f in forms):
             out.add(name)
     if docmaker.wanted_format(t):
@@ -78,6 +79,7 @@ CASES = [
     ("شو أسعار الصرف", {"rates"}),
     ("شو التاريخ اليوم", {"hijri"}),
     ("قديش التاريخ الهجري", {"hijri"}),
+    ("وين القبلة من هون", {"qibla"}),
     ("بدي نصيحة لمقابلة شغل بكرة", set()),
     ("شو الفرق بين الذكاء الاصطناعي والتعلم الآلي", set()),
     ("يعطيك العافية يا زلمة", set()),
