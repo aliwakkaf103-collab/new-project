@@ -63,6 +63,33 @@ async def test_events_listing_and_untrusted_quoting(monkeypatch):
     assert "14:30" in out and "«اجتماع $ malicious `code`»" in out and "طوال اليوم" in out
 
 
+async def test_next_event_today_and_tomorrow(monkeypatch):
+    from datetime import datetime, timezone
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    async def fake_get(url, token, params):
+        assert params["maxResults"] == "1"
+        return 200, {"items": [{"summary": "مراجعة طبيب", "start": {"dateTime": f"{today}T17:00:00Z"}}]}
+    monkeypatch.setattr(gcal, "_get", fake_get)
+    store = mk()
+    store.put(7, "calendar", "a", "r", time.time() + 600)
+    cal = GoogleCalendar(store, "cid", "sec", "https://x/cb")
+    out = await cal.next_event(7)
+    assert "«مراجعة طبيب»" in out and "اليوم الساعة 17:00" in out
+    out2 = await CalendarSkill(cal).try_handle(7, "شو أقرب موعد؟")
+    assert "أقرب موعد جاي" in out2
+
+
+async def test_next_event_none_and_unlinked(monkeypatch):
+    async def fake_get(url, token, params):
+        return 200, {"items": []}
+    monkeypatch.setattr(gcal, "_get", fake_get)
+    store = mk()
+    store.put(7, "calendar", "a", "r", time.time() + 600)
+    cal = GoogleCalendar(store, "cid", "sec", "https://x/cb")
+    assert "ما في أي موعد جاي" in await cal.next_event(7)
+    assert "مو مربوط" in await cal.next_event(9)  # another user, no token
+
+
 async def test_refresh_then_list(monkeypatch):
     calls = []
 
