@@ -22,8 +22,27 @@ EXTRA = re.compile(r"\s*(?:من\s*(?:ال)?(?:نت|انترنت|إنترنت|و�
 
 
 def classify(text: str) -> tuple[str, str] | None:
-    t = normalize_ar(" ".join((text or "").split()))
+    """Arabic first; if the text is Arabizi (3.2.2), each bounded transliteration variant gets a turn."""
+    t = " ".join((text or "").split())
     if not t or len(t.split()) > 14:
+        return None
+    r = _classify_norm(normalize_ar(t))
+    if r is not None:
+        return r
+    from app.arabizi import candidates
+    gen = None
+    for cand in candidates(t):  # a "find" variant wins over an earlier "generate" one: «من النت» must not be missed
+        r = _classify_norm(normalize_ar(cand))
+        if r is None:
+            continue
+        if r[0] == "find":
+            return r
+        gen = gen or r
+    return gen
+
+
+def _classify_norm(t: str) -> tuple[str, str] | None:
+    if not t:
         return None
     online = bool(ONLINE.search(t))
     m = LEAD.match(t)

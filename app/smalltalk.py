@@ -48,8 +48,18 @@ class SmalltalkSkill:
         self._n: dict[int, int] = {}
 
     async def try_handle(self, chat_id: int, text: str) -> str | None:
-        t = normalize_ar(" ".join((text or "").split()))
-        if not t or len(t) > 60:
+        raw = " ".join((text or "").split())
+        if not raw or len(raw) > 60:
+            return None
+        from app.arabizi import candidates
+        for cand in [raw, *candidates(raw)]:  # Arabizi (3.2.2): «shu fiik tsa3edni» must hit the same fixed answers
+            out = self._answer(normalize_ar(cand), chat_id)
+            if out is not None:
+                return out
+        return None
+
+    def _answer(self, t: str, chat_id: int) -> str | None:
+        if not t:
             return None
         if CAPABILITY_RE.match(t):
             return CAPABILITY_ANSWER

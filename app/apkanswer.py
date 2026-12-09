@@ -68,10 +68,18 @@ class ApkAnswerSkill:
     def __init__(self, docmaker=None):
         self.docmaker = docmaker
 
+    @staticmethod
+    def _gate(t: str) -> bool:
+        return bool(APK_RE.search(t) and BUILD_RE.search(t))
+
     async def try_handle(self, chat_id: int, text: str) -> str | None:
         t = " ".join((text or "").split())
-        if not t or len(t) > 300 or not APK_RE.search(t) or not BUILD_RE.search(t):
+        if not t or len(t) > 300:
             return None
+        if not self._gate(t):
+            from app.arabizi import candidates
+            if not any(self._gate(c) for c in candidates(t)):  # Arabizi (3.2.2): «barmajli apk la3be xo»
+                return None
         if XO_RE.search(t) and self.docmaker is not None:
             self.docmaker._files[chat_id] = ("xo.html", XO_HTML.encode())
             return XO_LINE
