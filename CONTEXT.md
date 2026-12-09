@@ -60,5 +60,7 @@ Bot-directed source questions («من وين عرفت إنك شاطر؟») stay 
 - Weather (app/weather.py, 8.3.1): Open-Meteo, keyless; deterministic claim, the model never sees weather questions; new fixed-host HTTP modules must join tests/test_egress_ci.py REVIEWED like this one.
 
 v4.39: prayer times via keyless Aladhan (app/prayer.py, item 8.3.2): full day/tomorrow listing for Damascus or one prayer with remaining time; honest failure; Arabizi works.
+v4.40: Wikipedia summaries, keyless (app/wiki.py, item 8.3.3): Arabic first paragraph, English fallback stated plainly, self-questions left to bot skills, honest failure.
+v4.40 also: live-verified by main — 8.3.1 weather and 8.3.2 prayer flipped to done; weather city parsing strips leading ب and trailing time-words with unstripped fallback («بدمشق», «بحلب بكرة»).
 GitHub Models are off by default (live probe: endpoint answered plain "OK"); set MODEL_GITHUB_FAST/DEEP to retry.
 Admin API (owner token): `/admin/status`, `/admin/ask`, `/admin/probe-models`.
