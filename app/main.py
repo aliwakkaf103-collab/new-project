@@ -80,7 +80,7 @@ from bots.telegram_bot import build_dispatcher, build_project_dispatcher, make_b
 
 log = logging.getLogger("app")
 
-APP_VERSION = "4.43"  # single source of truth: web router, admin router, and the architecture diagram
+APP_VERSION = "4.44"  # single source of truth: web router, admin router, and the architecture diagram
 
 
 def create_app(settings: Settings | None = None, router: ModelRouter | None = None, bot=None,
@@ -104,7 +104,9 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
         mail = MailSkill(router, EnvMailCredentials(s.gmail_address, s.gmail_app_password, s.telegram_allowed_user_ids))
         skills.insert(0, mail)
     expiry = Expiry(ExpiryStore(f"{s.data_dir}/app.db"), router, gemini_native, s.gemini_api_key, s.stt_model)
-    brief = Brief(BriefStore(f"{s.data_dir}/app.db"), gold, mail, reminders.store, alerts.store)
+    from app.prayer import Prayer
+    from app.weather import Weather
+    brief = Brief(BriefStore(f"{s.data_dir}/app.db"), gold, mail, reminders.store, alerts.store, weather=Weather(), prayer=Prayer())
     health = Health(router, s.data_dir, list(s.telegram_allowed_user_ids))
     ksecret = s.user_keys_secret or s.internal_api_secret or s.telegram_webhook_secret
     keyflow = KeyFlow(UserKeyStore(f"{s.data_dir}/app.db", ksecret) if ksecret else None)

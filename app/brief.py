@@ -1,4 +1,4 @@
-"""Morning brief: gold/dollar, unread mail summary, today's reminders, active alerts. On demand or daily at a set time.
+"""Morning brief: real weather, prayer times, gold/dollar, unread mail summary, today's reminders, active alerts. On demand or daily at a set time.
 
 Each section is isolated: if one source fails the brief still goes out with the others and says which one is missing.
 Assembly is plain code, no extra model call beyond what the mail summary already uses.
@@ -53,9 +53,10 @@ class BriefStore:
 
 class Brief:
     def __init__(self, store: BriefStore, gold=None, mail=None, reminders_store=None, alert_store=None,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time, weather=None, prayer=None):
         self.store, self.gold, self.mail = store, gold, mail
         self.rstore, self.astore, self.clock = reminders_store, alert_store, clock
+        self.weather, self.prayer = weather, prayer
 
     async def build(self, chat_id: int) -> str:
         now = self.clock()
@@ -74,6 +75,10 @@ class Brief:
             else:
                 missing.append(title)
 
+        if self.weather:
+            await section("الطقس", lambda: self.weather.answer("شو الطقس اليوم"))
+        if self.prayer:
+            await section("مواقيت الصلاة", lambda: self.prayer.answer("مواقيت الصلاة"))
         if self.gold:
             await section("الذهب والدولار", lambda: self.gold.try_handle(chat_id, "سعر الذهب"))
         if self.mail:

@@ -22,13 +22,22 @@ class Skill:
         return self.out
 
 
-def mk(gold="الذهب 3700", mail="ما في جديد", clock=None):
+class Src:
+    def __init__(self, out): self.out, self.seen = out, []
+    async def answer(self, text):
+        self.seen.append(text)
+        if isinstance(self.out, Exception):
+            raise self.out
+        return self.out
+
+
+def mk(gold="الذهب 3700", mail="ما في جديد", clock=None, weather=None, prayer=None):
     rs, al = ReminderStore(), AlertStore()
     rs.add(1, "اتصل بأحمد", T0 + 3600)
     rs.add(1, "بعيد", T0 + 5 * 86400)
     rs.add(2, "لغيره", T0 + 3600)
     al.add(1, "above", "oz", 3800, 24, "09:00")
-    return Brief(BriefStore(), Skill(gold), Skill(mail), rs, al, clock or Clock(T0)), rs, al
+    return Brief(BriefStore(), Skill(gold), Skill(mail), rs, al, clock or Clock(T0), weather=weather, prayer=prayer), rs, al
 
 
 async def test_on_demand_brief_has_all_sections_scoped_to_user():
@@ -42,6 +51,18 @@ async def test_one_failing_section_does_not_kill_the_brief():
     b, *_ = mk(mail=RuntimeError("imap"))
     out = await b.try_handle(1, "ملخص اليوم")
     assert "الذهب 3700" in out and "ما قدرت أجيب هلق: البريد" in out
+
+
+async def test_weather_and_prayer_sections_when_provided():
+    b, *_ = mk(weather=Src("دمشق هلق: 14°، صافي"), prayer=Src("الفجر 5:05 صباحا"))
+    out = await b.try_handle(1, "ملخص اليوم")
+    assert "الطقس" in out and "14°" in out and "مواقيت الصلاة" in out and "الفجر 5:05 صباحا" in out
+
+
+async def test_failing_weather_lists_it_missing_and_keeps_the_rest():
+    b, *_ = mk(weather=Src(RuntimeError("net")), prayer=Src("الفجر 5:05 صباحا"))
+    out = await b.try_handle(1, "ملخص اليوم")
+    assert "الفجر 5:05 صباحا" in out and "الذهب 3700" in out and "ما قدرت أجيب هلق: الطقس" in out
 
 
 async def test_schedule_deliver_once_a_day_and_cancel():
