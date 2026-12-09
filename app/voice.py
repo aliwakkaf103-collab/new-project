@@ -67,12 +67,34 @@ def voice_ask(text: str) -> tuple[bool, str, bool]:
 _SOURCES = re.compile(r"\n+\s*(المصادر|Sources)\s*:.*$", re.S)
 
 
+_UNITS = {"km": "كيلومتر", "kg": "كيلو", "cm": "سنتيمتر", "mm": "ملّيمتر", "gb": "غيغابايت", "mb": "ميغابايت", "kb": "كيلوبايت",
+          "ms": "ملّي ثانية", "m": "متر", "g": "غرام", "h": "ساعة", "s": "ثانية"}
+_CUR_BEFORE = {"$": "دولار", "€": "يورو", "£": "جنيه إسترليني", "₺": "ليرة تركية"}
+_CUR_RE = re.compile(r"([$€£₺])\s?(\d[\d,]*(?:\.\d+)?)")
+_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s?%")
+_THOUSANDS_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:,\d{3})+)(?![\d])")
+_UNIT_RE = re.compile(r"(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?)\s?(km|kg|cm|mm|gb|mb|kb|ms|m|g|h|s)(?![A-Za-z0-9_])", re.I)
+_TIME_RE = re.compile(r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d|:)")
+_RANGE_RE = re.compile(r"(?<![\d.:-])(\d+)\s?[–-]\s?(\d+)(?![\d:-])")
+
+
+def spoken_numbers(text: str) -> str:
+    """4.3.1: write numbers the way a Syrian says them so TTS does not stumble: $5 -> «5 دولار», 50% -> «50 بالمية»,
+    1,500 -> «1500», 5km -> «5 كيلومتر», 3:30 -> «3 و30 دقيقة», 10-20 -> «10 إلى 20». Latin names and words are left as is."""
+    t = _CUR_RE.sub(lambda m: f"{m.group(2).replace(',', '')} {_CUR_BEFORE[m.group(1)]}", text)
+    t = _PCT_RE.sub(r"\1 بالمية", t)
+    t = _THOUSANDS_RE.sub(lambda m: m.group(1).replace(",", ""), t)
+    t = _UNIT_RE.sub(lambda m: f"{m.group(1)} {_UNITS[m.group(2).lower()]}", t)
+    t = _TIME_RE.sub(lambda m: f"{int(m.group(1))} و{m.group(2)} دقيقة" if m.group(2) != "00" else f"{int(m.group(1))}", t)
+    return _RANGE_RE.sub(r"\1 إلى \2", t)
+
+
 def spoken_clean(text: str) -> str:
     """What is worth reading aloud: no source list, links, [n] markers or markdown symbols."""
     t = _SOURCES.sub("", text)
     t = re.sub(r"https?://\S+|\[\d+(?:\s*,\s*\d+)*\]", "", t)
     t = re.sub(r"\n\s*\(.*?\)\s*$", "", t.strip()) if t.strip().endswith(")") and "\n(" in t else t
-    return re.sub(r"\s+", " ", speakable(t)).strip()
+    return re.sub(r"\s+", " ", speakable(spoken_numbers(t))).strip()
 
 
 SPOKEN_SUMMARY = ("حوّل هالجواب لنسخة للإلقاء الصوتي بالعربية (لهجة سورية بسيطة): من 3 إلى 5 جمل قصيرة تحمل أهم ما فيه، "
