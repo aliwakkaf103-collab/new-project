@@ -31,13 +31,24 @@ class Src:
         return self.out
 
 
-def mk(gold="الذهب 3700", mail="ما في جديد", clock=None, weather=None, prayer=None):
+class Cal:
+    def __init__(self, linked=True, out="مواعيدك اليوم:\n- 10:00: «اجتماع»"):
+        self.store, self.out, self.linked = self, out, linked
+    def get(self, cid, svc):
+        return {"access": "x"} if self.linked else None
+    async def events(self, cid, off):
+        if isinstance(self.out, Exception):
+            raise self.out
+        return self.out
+
+
+def mk(gold="الذهب 3700", mail="ما في جديد", clock=None, weather=None, prayer=None, cal=None):
     rs, al = ReminderStore(), AlertStore()
     rs.add(1, "اتصل بأحمد", T0 + 3600)
     rs.add(1, "بعيد", T0 + 5 * 86400)
     rs.add(2, "لغيره", T0 + 3600)
     al.add(1, "above", "oz", 3800, 24, "09:00")
-    return Brief(BriefStore(), Skill(gold), Skill(mail), rs, al, clock or Clock(T0), weather=weather, prayer=prayer), rs, al
+    return Brief(BriefStore(), Skill(gold), Skill(mail), rs, al, clock or Clock(T0), weather=weather, prayer=prayer, calendar=cal), rs, al
 
 
 async def test_on_demand_brief_has_all_sections_scoped_to_user():
@@ -63,6 +74,24 @@ async def test_failing_weather_lists_it_missing_and_keeps_the_rest():
     b, *_ = mk(weather=Src(RuntimeError("net")), prayer=Src("الفجر 5:05 صباحا"))
     out = await b.try_handle(1, "ملخص اليوم")
     assert "الفجر 5:05 صباحا" in out and "الذهب 3700" in out and "ما قدرت أجيب هلق: الطقس" in out
+
+
+async def test_calendar_section_for_linked_users_only():
+    linked = Cal(linked=True)
+    b, *_ = mk(cal=linked)
+    out = await b.try_handle(1, "ملخص اليوم")
+    assert "مواعيد اليوم" in out and "اجتماع" in out
+    unlinked = Cal(linked=False)
+    b2, *_ = mk(cal=unlinked)
+    out2 = await b2.try_handle(1, "ملخص اليوم")
+    assert "مواعيد" not in out2 and "ما قدرت أجيب هلق" not in out2  # unlinked: skipped silently, not "missing"
+
+
+async def test_failing_calendar_lists_it_missing_and_keeps_the_rest():
+    c = Cal(linked=True, out=RuntimeError("net"))
+    b, *_ = mk(cal=c)
+    out = await b.try_handle(1, "ملخص اليوم")
+    assert "الذهب 3700" in out and "ما قدرت أجيب هلق: مواعيد اليوم" in out
 
 
 async def test_schedule_deliver_once_a_day_and_cancel():

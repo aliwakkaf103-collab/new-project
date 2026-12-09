@@ -5,6 +5,7 @@ import pytest
 
 from app import activity as act
 from app import (
+    convert,
     docmaker,
     gdrive,
     gmail,
@@ -13,6 +14,7 @@ from app import (
     memory_cmds,
     prayer,
     qibla,
+    quran,
     rainwatch,
     rates,
     reminders,
@@ -33,7 +35,7 @@ def claims(t: str) -> set[str]:
                      ("gmail.wait_them", gmail.WAIT_THEM_RE), ("gmail.read", gmail.READ_RE), ("gmail.link", gmail.LINK_RE),
                      ("gcal.list", gc.LIST_RE), ("gdrive.list", gdrive.LIST_RE), ("gdrive.search", gdrive.SEARCH_RE),
                      ("memory.show", memory_cmds.SHOW), ("memory.source", memory_cmds.SOURCE), ("memory.forget", memory_cmds.FORGET),
-                     ("audit", act._AUDIT_ASK), ("audit.what", act._WHAT_ASK), ("weather", weather.ASK), ("prayer", prayer.ASK), ("wiki", wiki.ASK), ("rates", rates.ASK), ("hijri", hijri.ASK), ("qibla", qibla.ASK), ("rain", rainwatch.SUB_RE)):
+                     ("audit", act._AUDIT_ASK), ("audit.what", act._WHAT_ASK), ("weather", weather.ASK), ("prayer", prayer.ASK), ("wiki", wiki.ASK), ("rates", rates.ASK), ("hijri", hijri.ASK), ("qibla", qibla.ASK), ("rain", rainwatch.SUB_RE), ("quran", quran.ASK), ("convert", convert.CLAIM)):
         if any(rx.match(f) for f in forms):
             out.add(name)
     if docmaker.wanted_format(t):
@@ -82,6 +84,8 @@ CASES = [
     ("قديش التاريخ الهجري", {"hijri"}),
     ("وين القبلة من هون", {"qibla"}),
     ("نبّهني عالمطر", {"rain", "reminder"}),  # co-claim: the rain pre-skill runs before the loose reminder search in production
+    ("آية اليوم", {"quran"}),
+    ("حول 10 كم لميل", {"convert"}),
     ("بدي نصيحة لمقابلة شغل بكرة", set()),
     ("شو الفرق بين الذكاء الاصطناعي والتعلم الآلي", set()),
     ("يعطيك العافية يا زلمة", set()),

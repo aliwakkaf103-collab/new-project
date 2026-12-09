@@ -53,10 +53,11 @@ class BriefStore:
 
 class Brief:
     def __init__(self, store: BriefStore, gold=None, mail=None, reminders_store=None, alert_store=None,
-                 clock: Callable[[], float] = time.time, weather=None, prayer=None):
+                 clock: Callable[[], float] = time.time, weather=None, prayer=None, calendar=None):
         self.store, self.gold, self.mail = store, gold, mail
         self.rstore, self.astore, self.clock = reminders_store, alert_store, clock
         self.weather, self.prayer = weather, prayer
+        self.calendar = calendar
 
     async def build(self, chat_id: int) -> str:
         now = self.clock()
@@ -75,6 +76,8 @@ class Brief:
             else:
                 missing.append(title)
 
+        if self.calendar and self.calendar.store.get(chat_id, "calendar"):
+            await section("مواعيد اليوم", lambda: self.calendar.events(chat_id, 0))  # linked users only; unlinked skip silently
         if self.weather:
             await section("الطقس", lambda: self.weather.answer("شو الطقس اليوم"))
         if self.prayer:

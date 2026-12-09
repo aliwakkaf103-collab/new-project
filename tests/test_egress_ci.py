@@ -26,6 +26,7 @@ REVIEWED = {
     "app/hijri.py": "fixed api.aladhan.com host, GET only",
     "app/qibla.py": "fixed api.aladhan.com host, GET only",
     "app/rainwatch.py": "fixed api.open-meteo.com host, GET only",
+    "app/quran.py": "fixed api.alquran.cloud host, GET only",
     "app/rates.py": "fixed open.er-api.com host, GET only",
     "app/tools/gold.py": "fixed price-feed hosts",
     "app/tools/search.py": "search provider hosts + result pages",
