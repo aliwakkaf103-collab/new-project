@@ -168,3 +168,27 @@ async def test_all_models_failing_list_is_plain():
     r = mk_err({"gemini": E429("l"), "llama": E429("l"), "gpt": E429("l")})
     out = await Assistant(r, "s").reply(1, "/model")
     assert "ولا نموذج ردّ" in out and out.count("✗") == 3
+
+
+async def test_who_explains_trace_with_failures_and_first_try():
+    r = mk_err({"gemini": E429("l")})
+    a = Assistant(r, "s")
+    await a.reply(1, "مرحبا")
+    out = await a.reply(1, "شو النموذج اللي جاوب")
+    assert "llama" in out and "جرّبت قبله" in out and "gemini:gemini/flash" in out and "الحصة المجانية" in out
+    assert r.last_trace["fallback_used"] is True and r.last_trace["selected"] == "groq:groq/llama-3.3-70b"
+    r2 = mk_err({})
+    a2 = Assistant(r2, "s")
+    await a2.reply(1, "مرحبا")
+    assert "أول خيار" in await a2.reply(1, "شو النموذج اللي جاوب")
+    assert r2.last_trace["fallback_used"] is False
+
+
+async def test_trace_on_cooldown_lists_resting_models():
+    r = mk_err({"gemini": E429("l")})
+    r.cooldown_s = 60
+    a = Assistant(r, "s")
+    await a.reply(1, "مرحبا")
+    await a.reply(1, "ثاني")
+    assert r.last_trace["cooling"] == ["gemini:gemini/flash"]
+    assert "مستريحة مؤقتا" in await a.reply(1, "شو النموذج اللي جاوب")

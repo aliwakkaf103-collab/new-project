@@ -140,7 +140,7 @@ class Assistant:
             self.pinned.pop(chat_id, None)
             return "تمام، رجعت للاختيار التلقائي."
         if cmd.kind == "who":
-            return describe_last(self.last_used.get(chat_id))
+            return describe_last(self.last_used.get(chat_id), getattr(self.router, "last_trace", None))
         # set
         if not self.router.resolve(cmd.alias):
             return f"ما لقيت نموذج اسمه «{cmd.alias}» بين المتاحين. اكتب /model لشوف القائمة."

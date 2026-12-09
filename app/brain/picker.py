@@ -47,7 +47,17 @@ def parse(text: str) -> Cmd | None:
     return None
 
 
-def describe_last(res) -> str:
+def describe_last(res, trace: dict | None = None) -> str:
     if res is None:
         return "لسا ما جاوبتك بنموذج بهالمحادثة (أو كان الجواب مباشر من مصدر بيانات)."
-    return f"آخر جواب كان من {res.provider}، النموذج: {res.model}."
+    out = f"آخر جواب كان من {res.provider}، النموذج: {res.model}."
+    if not trace or trace.get("selected") != f"{res.provider}:{res.model}":
+        return out
+    from app.brain.router import REASON_AR
+    if trace.get("failed"):
+        out += "\nجرّبت قبله: " + "؛ ".join(f"{k} ({REASON_AR.get(v, REASON_AR['other'])})" for k, v in trace["failed"].items()) + "."
+    if trace.get("cooling"):
+        out += "\nمستريحة مؤقتا بعد فشل سابق: " + "، ".join(trace["cooling"]) + "."
+    if not trace.get("failed") and not trace.get("cooling"):
+        out += " هو أول خيار بالسلسلة وجاوب من أول مرة."
+    return out

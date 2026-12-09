@@ -146,6 +146,7 @@ class ModelRouter:
         self.fail_streak = 0  # consecutive requests where every provider failed (health monitor)
         self.last: Result | None = None  # the model that produced the most recent answer
         self.last_error: dict[str, str] = {}  # candidate key -> error class of its latest failure (cleared on success)
+        self.last_trace: dict[str, Any] | None = None  # explainable trace of the latest complete(): who was tried, why they failed
         self.probe_detail: dict[str, str] = {}  # key -> redacted provider message of the latest probe failure
         self._probe: dict[str, tuple[float, bool, str]] = {}  # key -> (clock time, ok, class) for /model
 
@@ -257,12 +258,16 @@ class ModelRouter:
         # If everything is cooling down, try them all anyway rather than refuse.
         order = live or chain
         errors: dict[str, str] = {}
+        trace: dict[str, Any] = {"kind": kind, "forced": force or "", "evaluated": [], "cooling": [c.key for c in chain if c not in live],
+                                 "failed": {}, "selected": "", "fallback_used": False}
         for c in order:
+            trace["evaluated"].append(c.key)
             try:
                 resp = await self._call(c, messages, params)
             except Exception as e:  # retries exhausted -> next provider; the owner hears only if ALL fail
                 errors[c.key] = _hide_key(f"{type(e).__name__}: {str(e)[:200]}", c)
                 self.last_error[c.key] = classify_error(e)
+                trace["failed"][c.key] = self.last_error[c.key]
                 self.failures[c.key] += 1
                 self._cooldown_until[c.key] = self._clock() + self.cooldown_s
                 log.warning("provider failed, falling back: %s %s", c.key, errors[c.key])
@@ -278,6 +283,9 @@ class ModelRouter:
             self.last_error.pop(c.key, None)
             res = Result(text, c.model, c.provider, usage={"total_tokens": tokens})
             self.last = res
+            trace["selected"] = c.key
+            trace["fallback_used"] = bool(trace["failed"])
+            self.last_trace = trace
             self.fail_streak = 0
             if use_cache:
                 if len(self._cache) >= self._cache_size:
@@ -286,6 +294,7 @@ class ModelRouter:
             self._check_quota(c.key)
             return res
         self.fail_streak += 1
+        self.last_trace = trace
         raise AllProvidersFailed(errors)
 
     async def complete_structured(self, messages: list[dict], response_model: type, kind: str = "fast",
