@@ -53,7 +53,10 @@ _KIND_LABEL = {
     "killswitch": "مفتاح الإيقاف",
     "whitelist": "القائمة المسموحة",
     "approval": "موافقات الأزرار",
+    "read": "قراءات الحسابات",
+    "change": "تغييرات",
 }
+_WHAT_ASK = re.compile(r"^(?:شو|ايش|إيش)\s+(?:قريت|قرأت)\s+(?:و|وشو\s+)\s*(?:شو\s+)?(?:غيّرت|غيرت)(?:\s+(?:اليوم|الأسبوع|الاسبوع))?[؟?]*$")
 
 
 class ActivitySkill:
@@ -64,6 +67,22 @@ class ActivitySkill:
 
     async def try_handle(self, chat_id: int, text: str) -> str | None:
         t = text.strip()
+        if _WHAT_ASK.match(t):  # 11.3.2
+            if not self.is_owner(chat_id):
+                return "هالسجل للمالك بس. بقدر ساعدك بغيره."
+            week = "الأسبوع" in t or "الاسبوع" in t
+            rows = self.activity.since((time.time() - 7 * 86400) if week else ActivityLog.day_start())
+            out = {"read": {}, "change": {}}
+            for _ts, kind, detail in rows:
+                if kind in out:
+                    k = detail.split(" (")[0]
+                    out[kind][k] = out[kind].get(k, 0) + 1
+            when = "آخر 7 أيام" if week else "اليوم"
+            fmt_ = lambda d: "، ".join(f"{k} ×{n}" for k, n in sorted(d.items(), key=lambda kv: -kv[1]))  # noqa: E731
+            lines = [f"قريت ({when}): " + (fmt_(out["read"]) or "ولا حساب مربوط."),
+                     f"غيّرت ({when}): " + (fmt_(out["change"]) or "ولا شي."),
+                     "هي أسماء الخدمات وعدد المرات بس، من دون محتوى الإيميلات أو الأحداث أو رسائلك. ما أرسلت ولا حذفت أي شي من حساباتك."]
+            return "\n".join(lines)
         if _AUDIT_ASK.match(t):
             if not self.is_owner(chat_id):
                 return "سجل التدقيق للمالك بس. بقدر ساعدك بغيره."

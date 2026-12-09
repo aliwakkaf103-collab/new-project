@@ -61,6 +61,11 @@ _VOLATILE = re.compile(
 log = logging.getLogger("assistant")
 
 
+AUDIT_READS = {"GmailSkill": "البريد", "CalendarSkill": "التقويم", "DriveSkill": "درايف", "GHubSkill": "GitHub"}
+AUDIT_CHANGES = {"Reminders": "التذكيرات", "NotesSkill": "الملاحظات", "PrefSkill": "التفضيلات", "BotNameSkill": "اسم البوت",
+                 "WhitelistSkill": "القائمة المسموحة", "ConnectSkill": "ربط الحسابات", "VaultSkill": "الخزنة"}
+
+
 class Assistant:
     def __init__(self, router: ModelRouter, system_prompt: str, history_len: int = 24,
                  escalator: Escalator | None = None, memory: LongMemory | None = None, reminders=None, skills=None, pre_skills=None,
@@ -162,7 +167,12 @@ class Assistant:
         if name == "ActivitySkill":  # asking for the log is not an action worth logging
             return
         try:
-            self.audit.record("skill", f"{name} (محادثة {chat_id})")
+            if name in AUDIT_READS:  # 11.3.2: what the assistant READ from a linked account, by service, never the content
+                self.audit.record("read", f"{AUDIT_READS[name]} (محادثة {chat_id})")
+            elif name in AUDIT_CHANGES:  # ...and what it CHANGED on Ali's behalf
+                self.audit.record("change", f"{AUDIT_CHANGES[name]} (محادثة {chat_id})")
+            else:
+                self.audit.record("skill", f"{name} (محادثة {chat_id})")
         except Exception:  # auditing never breaks the reply
             pass
 
@@ -175,10 +185,12 @@ class Assistant:
         if self.reminders and not fwd:
             handled = await self.reminders.try_handle(chat_id, text)
             if handled:
+                self._audit(chat_id, self.reminders)
                 return self._loc(chat_id, handled)
         for sk in ([] if fwd else self.skills):
             handled = await sk.try_handle(chat_id, text)
             if handled:
+                self._audit(chat_id, sk)
                 return self._loc(chat_id, handled)
         return None
 
