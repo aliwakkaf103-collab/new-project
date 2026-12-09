@@ -13,8 +13,10 @@ from pathlib import Path
 
 log = logging.getLogger("medialab")
 WANTS = re.compile(r"(حول|حوّل)\w*\s*(لـ?|الى|إلى)?\s*(ام\s*بي\s*3|mp3|صوت)|قص|اقصى|اقطع|جزء\s*من|"
-                   r"استخرج\s*(ال)?صوت|طلع\s*(ال)?صوت\s*من|بيانات\s*(ال)?(صوت|فيديو|ملف)|معلومات\s*(ال)?(صوت|فيديو)|التاقات|الوسوم", re.I)
+                   r"ا?ضغط|صغّ?ر\s*(ال)?حجم|قلّ?ل\s*(ال)?حجم|compress|(حول|حوّل)\w*\s*(لـ?|الى|إلى)\s*(wav|ogg|opus|mp4|webm)|استخرج\s*(ال)?صوت|طلع\s*(ال)?صوت\s*من|بيانات\s*(ال)?(صوت|فيديو|ملف)|معلومات\s*(ال)?(صوت|فيديو)|التاقات|الوسوم", re.I)
 TRIM = re.compile(r"من\s+(\d{1,2}:\d{2}(?::\d{2})?)\s*(ل|الى|إلى|لـ)\s*(\d{1,2}:\d{2}(?::\d{2})?)")
+COMPRESS = re.compile(r"ا?ضغط|صغّ?ر\s*(ال)?حجم|قلّ?ل\s*(ال)?حجم|compress", re.I)
+FMT = re.compile(r"(?:حول|حوّل)\w*\s*(?:لـ?|الى|إلى)\s*(wav|ogg|opus|mp4|webm)", re.I)
 MAX_BYTES = 45 * 1024 * 1024
 
 
@@ -71,6 +73,20 @@ def _tags(path: str) -> str:
         return "ما قدرت أقرا الوسوم."
 
 
+def _compress_or_convert(is_video: bool, fmt: str | None) -> tuple[list[str] | None, str, str]:
+    """-> (ffmpeg output args, output filename, success note); args None = unsupported pairing."""
+    if is_video and fmt in (None, "mp4"):
+        return (["-vf", "scale='min(1280,iw)':-2", "-c:v", "libx264", "-crf", "28", "-preset", "veryfast",
+                 "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart"], "compressed.mp4", "ضغطت الفيديو (H.264، حد أقصى 720p)")
+    if is_video and fmt == "webm":
+        return (["-c:v", "libvpx", "-crf", "34", "-b:v", "0", "-c:a", "libopus"], "converted.webm", "حولته لـ webm")
+    if not is_video and fmt in (None, "ogg", "opus"):
+        return (["-vn", "-c:a", "libopus", "-b:a", "32k"], "audio.ogg", "ضغطت الصوت (Opus)" if fmt is None else "حولته لـ ogg")
+    if not is_video and fmt == "wav":
+        return (["-vn", "-c:a", "pcm_s16le"], "audio.wav", "حولته لـ wav")
+    return None, "", ""
+
+
 async def run(data: bytes, filename: str, caption: str) -> tuple[list[tuple[bytes, str]], str]:
     """-> ([(bytes, filename)], note). Empty files list means the note alone is the answer."""
     if len(data) > MAX_BYTES:
@@ -97,6 +113,17 @@ async def run(data: bytes, filename: str, caption: str) -> tuple[list[tuple[byte
             if ok and Path(out).stat().st_size > 100:
                 return [(Path(out).read_bytes(), "cut.mp3")], f"قصيت الجزء من {m.group(1)} لـ {m.group(3)} وبعتته MP3."
             return [], f"ما قدرت أقص ({err.splitlines()[-1] if err else 'خطأ ffmpeg'}). تأكد من الأوقات بصيغة د:ث مثل «من 0:10 لـ 1:00»."
+        fm = FMT.search(caption)
+        if COMPRESS.search(caption) or fm:  # 13.3.2: compress (h264 CRF 28, 720p max) or convert formats, all local ffmpeg
+            args, out_name, ok_msg = _compress_or_convert(is_video, fm.group(1).lower() if fm else None)
+            if args is None:
+                return [], "الصيغة هاي ما بحولها من هالنوع من الملفات (الفيديو لـ mp4/webm، والصوت لـ wav/ogg/mp3). قولي الصيغة المطلوبة."
+            out = str(Path(td) / out_name)
+            ok, err = await _ff(["-i", src, *args, out])
+            if ok and Path(out).stat().st_size > 100:
+                size = Path(out).stat().st_size
+                return [(Path(out).read_bytes(), out_name)], f"{ok_msg} ({len(data) // 1024} ك.ب ← {size // 1024} ك.ب)."
+            return [], f"ما قدرت أنفذ ({err.splitlines()[-1] if err else 'خطأ ffmpeg'}). جرب ملف تاني أو صيغة تانية."
         if is_video and re.search(r"استخرج|طلع", caption):
             codec = await _mp3_codec()
             if codec is None:
