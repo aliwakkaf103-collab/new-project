@@ -441,18 +441,29 @@ class Operator:
             return None
         return self.alert_answer(f"رقم المشكلة: {e['fp']}", q)
 
+    INCIDENT_Q = re.compile(r"مشكلة|مشاكل|حادثة|incident|عطل|تنبيه|خطأ|شو صار|ليش صار", re.I)
+
+    def incident_answer(self, text: str) -> str | None:
+        """Any owner message carrying an incident fingerprint is about that incident: answer from the stored
+        record, never the model (the model invented provider details once). An unknown fingerprint with an
+        incident-flavored question gets one honest line; anything else falls through."""
+        m = re.search(r"\b[0-9a-f]{12}\b", text or "")
+        if not m:
+            return None
+        e = self.store.get(m.group(0))
+        if e is not None:
+            return self._record_lines(e)
+        if self.INCIDENT_Q.search(text or ""):
+            return (f"ما لقيت أي مشكلة مسجلة برقم {m.group(0)}. بسجّل أخطاء البوت ببصماتها من وقت ما اشتغل التسجيل، "
+                    "والسجلات الأقدم من هيك وتفاصيل المزوّدين ما بقدر أقراها، فما رح أخترع جواب.")
+        return None
+
     def alert_answer(self, quoted: str, question: str) -> str | None:
         """Owner replied to an operator alert (e.g. «فيك تصلحو»). Answer what it is and its status. None if no alert matched."""
         m = re.search(r"\b[0-9a-f]{12}\b", quoted or "")
         e = self.store.get(m.group(0)) if m else None
         if e is None:
             return None
-        d = None
-        if e.get("diagnosis"):
-            try:
-                d = Diagnosis.model_validate_json(e["diagnosis"])
-            except Exception:
-                d = None
         q = (question or "").strip()
         if _ACK.match(q):  # an ack is not a question: one short natural reply, then silence on repeats
             if self.store.get_state("ack_" + e["fp"]):
@@ -462,6 +473,16 @@ class Operator:
         if not _FIX_Q.search(q):
             return None  # not an alert question: normal conversation path
         wants_fix = any(k in q for k in ("صلح", "تصلحو", "تصلحها", "تصليح"))
+        return self._record_lines(e, wants_fix)
+
+    def _record_lines(self, e: dict, wants_fix: bool = False) -> str:
+        """The one grounded summary of a stored incident: every fact comes from op_errors/op_prs."""
+        d = None
+        if e.get("diagnosis"):
+            try:
+                d = Diagnosis.model_validate_json(e["diagnosis"])
+            except Exception:
+                d = None
         lines = [f"هاد التنبيه عن {e['exc_type']}: {e['message'][:160]}. انكرر {e['count']} مرة، رقمه {e['fp']}."]
         pr = self.store.pr_for(e["fp"])
         if pr and pr.get("state") == "open":

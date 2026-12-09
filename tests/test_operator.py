@@ -291,3 +291,29 @@ def test_transient_alert_says_all_down_when_unhealthy(tmp_path):
     asyncio.run(op.tick(send))
     msg = next(s for s in sent if fp in s)
     assert "كل المزودين فشلوا" in msg
+
+
+def test_incident_answer_known_fp_grounded(tmp_path):
+    op = _mk_op(tmp_path)
+    fp = op.store.record("RateLimitError", "gemini-4-hydrogen 429", "trace")
+    ans = op.incident_answer(f"شو صار بالحادثة {fp}؟")
+    assert ans and "RateLimitError" in ans and "gemini-4-hydrogen 429" in ans and fp in ans
+
+
+def test_incident_answer_known_fp_bare_id(tmp_path):
+    op = _mk_op(tmp_path)
+    fp = op.store.record("TypeError", "bad sig", "trace")
+    ans = op.incident_answer(f"incident {fp}")
+    assert ans and "TypeError" in ans
+
+
+def test_incident_answer_unknown_fp_honest_not_recorded(tmp_path):
+    op = _mk_op(tmp_path)
+    ans = op.incident_answer("شو صار بالحادثة bf21ae125aad؟")
+    assert ans and "ما لقيت" in ans and "bf21ae125aad" in ans and "ما رح أخترع" in ans
+
+
+def test_incident_answer_unknown_fp_plain_question_falls_through(tmp_path):
+    op = _mk_op(tmp_path)
+    assert op.incident_answer("شوف هالكومت bf21ae125aad شو رأيك") is None
+    assert op.incident_answer("مرحبا كيفك") is None

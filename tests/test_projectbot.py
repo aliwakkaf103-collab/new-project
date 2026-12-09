@@ -149,3 +149,34 @@ def test_fix_question_after_alert_uses_latest_alert_not_llm(tmp_path):
     c.operator = FakeOp()
     out = asyncio.run(c.reply(1, "شو الحل"))
     assert out == "جواب عن آخر تنبيه" and not r.calls  # never the changelog/LLM path
+
+
+def _with_operator(tmp_path, c):
+    from app.operator import ErrorStore, Operator
+    op = Operator(None, ErrorStore(tmp_path / "e.db"), tmp_path, 1)
+    c.operator = op
+    return op
+
+
+def test_incident_question_answered_from_record_not_model(tmp_path):
+    c, r = mk(tmp_path)
+    op = _with_operator(tmp_path, c)
+    fp = op.store.record("RateLimitError", "gemini-4-hydrogen 429", "trace")
+    out = asyncio.run(c.reply(1, f"شو صار بالحادثة {fp}؟"))
+    assert "gemini-4-hydrogen 429" in out and fp in out
+    assert not r.calls
+
+
+def test_incident_unknown_fp_says_not_recorded_no_model(tmp_path):
+    c, r = mk(tmp_path)
+    _with_operator(tmp_path, c)
+    out = asyncio.run(c.reply(1, "شو صار بالحادثة bf21ae125aad؟"))
+    assert "ما لقيت" in out and "ما رح أخترع" in out
+    assert not r.calls
+
+
+def test_hex_without_incident_word_still_reaches_model(tmp_path):
+    c, r = mk(tmp_path)
+    _with_operator(tmp_path, c)
+    asyncio.run(c.reply(1, "شوف هالكومت bf21ae125aad شو رأيك"))
+    assert r.calls
