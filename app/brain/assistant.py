@@ -50,7 +50,7 @@ _GREETING = re.compile(
     r"عامل شو|شو مسوي|كيف الصحة|شكرا|شكرا الك|تسلم|تسلملي|يعطيك العافية|باي|مع السلامة|تصبح على خير)(?:\s+(?:اليوم|هلق|هلأ|هالايام|هالأيام|معك|عندك))?[!.؟? ]*$",
     re.I)
 # N4: a bare affirmative continues the pending question; it is never a new query and never answered from memory.
-_AFFIRM = re.compile(r"^(اي|أي|اه|آه|نعم|أكيد|اكيد|تمام|اوكي|أوكي|ok|okay|yes|صح|مظبوط|هاي)[!.؟?]*$", re.I)
+_AFFIRM = re.compile(r"^(اي|أي|اه|آه|نعم|أكيد|اكيد|تمام|اوكي|أوكي|ok|okay|yes|صح|مظبوط|هاي|ee|ey|ah|aiwa|aiwaa|mashi|tamam|tayyeb|tayeb|yep|yeah|sure)[!.؟?]*$", re.I)  # Arabizi/English acks continue the pending question too
 # N6: bare references (المشكلة/الموضوع) resolve to the last 1-2 turns, never to the summary or saved memory.
 _REF = re.compile(r"المشكلة|المشكله|هالموضوع|هاد الموضوع|الموضوع\b|هالحكي|هاد الحكي|نفس الشي|شو الحل|كيف احلها|كيف حلها")
 # N6: stale hallucinated fragments (e.g. a truncated Latin draft like "Wor…") never reach the prompt.

@@ -24,6 +24,9 @@ TRIGGER = re.compile(r"(?:(?<![ء-ي])|(?<=\s[وف])|(?<=^[وف]))(ذكّ?رني
 
 CANCEL_REC = re.compile(r"(الغي|ألغي|الغ|وقف|شيل|امسح|cancel|stop)\s*.*(المتكرر|التكرار|الدورية|الأسبوعية|الاسبوعية|recurring)", re.I)
 LIST_REC = re.compile(r"(شو|وين|اعرض|عرض|show|list)\s*.*(المتكررة|الدورية|recurring)", re.I)
+# Arabizi management commands, matched on the original text (transliteration is too far from the Arabic regexes).
+CANCEL_REC_ARZ = re.compile(r"\b(al8i|alghi|ilghi|w2ef|wa22ef|shil|emsah|imsi7)\b.*(tazkir\w*|reminder\w*).*(m\w*kar\w*|recurring)", re.I)
+LIST_REC_ARZ = re.compile(r"\b(shu|shou|wien|wein|3arrij\w*|farij\w*)\b.*(tazkir\w*|reminder\w*).*(mo?u?kar+r\w*|recurring)", re.I)
 
 def _rx_search(rx, text: str):
     """Regex on the text as written, then on Arabizi variants (matching only; parsing keeps the original)."""
@@ -95,6 +98,9 @@ _PHRASE_MIN = {
     "ساعه": 60, "ساعه ونص": 90, "ساعه ونصف": 90, "ساعتين": 120, "يوم": 1440,
 }
 _SNOOZE_RE = re.compile(r"^(?:لو سمحت |ياريت |ممكن )?(?:رجع |عيد )?(?:ذك?رني|فك?رني|نب?هني) بعد (.+)$")
+_SNOOZE_ARZ = re.compile(r"^(?:zak+erni|fak+erni|nabb?ehni)\s+ba3d\s+(.+)$", re.I)
+_ARZ_MIN = {"da2i2a": 1, "da2ay2": 1, "da2a2eq": 1, "sa3a": 60, "sa3at": 60, "yom": 1440, "youm": 1440,
+            "nos sa3a": 30, "noss sa3a": 30, "rbo3 sa3a": 15, "rbou3 sa3a": 15, "sa3tein": 120, "sa3ten": 120}
 
 
 def snooze_minutes(text: str) -> int | None:
@@ -102,8 +108,18 @@ def snooze_minutes(text: str) -> int | None:
     The whole message must be trigger + «بعد» + duration: any extra words mean it is a normal request."""
     t = re.sub(r"[.!؟?]+$", "", normalize_ar(text)).strip()
     m = _SNOOZE_RE.match(t)
-    if not m:
-        return None
+    if not m:  # Arabizi snooze («zakkerni ba3d 10 da2ay2») on the original text
+        mz = _SNOOZE_ARZ.match(text.strip())
+        if not mz:
+            return None
+        s = re.sub(r"\s+", " ", mz.group(1).lower()).strip()
+        if s in _ARZ_MIN:
+            return _ARZ_MIN[s]
+        dz = re.fullmatch(r"(\d+)\s*(da2i2a|da2ay2|da2a2eq|sa3a|sa3at|yom|youm)", s)
+        if not dz:
+            return None
+        n = int(dz.group(1))
+        return n * 60 if dz.group(2) in ("sa3a", "sa3at") else (n * 1440 if dz.group(2) in ("yom", "youm") else n)
     s = re.sub(r"\s+", " ", m.group(1).translate(_AR_DIGIT)).strip()
     d = re.fullmatch(r"(\d+)\s*(دقيقه|دقايق|دقائق|ساعه|ساعات|يوم|يومين|ايام)", s)
     if d:
@@ -301,10 +317,10 @@ class Reminders:
 
     async def try_handle(self, chat_id: int, text: str) -> str | None:
         """Returns the confirmation text if this message was a reminder, else None."""
-        if _rx_search(CANCEL_REC, text):
+        if _rx_search(CANCEL_REC, text) or CANCEL_REC_ARZ.search(text):
             n = self.store.cancel_recurring(chat_id)
             return f"ألغيت {n} تذكير متكرر." if n else "ما في تذكيرات متكررة شغالة."
-        if _rx_search(LIST_REC, text):
+        if _rx_search(LIST_REC, text) or LIST_REC_ARZ.search(text):
             rows = self.store.recurring(chat_id)
             if not rows:
                 return "ما في تذكيرات متكررة شغالة."

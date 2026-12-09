@@ -91,3 +91,21 @@ def test_volatile_regex():
         assert _VOLATILE.search(t), t
     for t in ("اشرحلي شو يعني اشتقاق", "اكتبلي قصيدة عن الشام"):
         assert not _VOLATILE.search(t), t
+
+
+def test_affirm_regex_includes_arabizi_acks():
+    from app.brain.assistant import _AFFIRM
+    for t in ("ee", "ah", "mashi", "tamam", "aiwa", "tayyeb", "yep", "sure", "تمام", "ok"):
+        assert _AFFIRM.match(t), t
+    for t in ("la", "no", "la2", "mashi al7al", "ee walla", "sure thing"):
+        assert not _AFFIRM.match(t), t
+
+
+async def test_arabizi_ack_continues_the_pending_question():
+    captured = []
+    a = make(captured)
+    await a.reply(7, "شو رأيك أعمل قائمة بالمهام؟")
+    captured.clear()
+    await a.reply(7, "ee")
+    sys = system_of(captured[0])
+    assert "تأكيد قصير" in sys  # N4: «ee» continues the pending question, never a fresh query

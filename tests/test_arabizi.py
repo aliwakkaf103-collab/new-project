@@ -151,3 +151,28 @@ async def test_arabizi_recurring_interval_creates_reminder_without_model():
 
     r3 = Reminders(ReminderStore(":memory:"), Pass(), clock=lambda: now)
     assert await r3.try_handle(1, "zakkerni kel 2 da2ay2") is None  # under the 5-minute floor: falls to the model, not an interval
+
+
+async def test_arabizi_recurring_cancel_list_and_snooze():
+    from datetime import datetime
+
+    from app.reminders import TZ, Reminders, ReminderStore
+    base = datetime(2026, 12, 7, 18, 0, tzinfo=TZ).timestamp()
+    clock = [base]
+
+    class NoCall:
+        async def complete_structured(self, *a, **k):
+            raise AssertionError("management commands never touch the model")
+
+    store = ReminderStore(":memory:")
+    r = Reminders(store, NoCall(), clock=lambda: clock[0])
+    await r.try_handle(1, "zakkerni kel sa3tein ashouf l mail")
+    out = await r.try_handle(1, "shu l tazkirat l moukarrara")
+    assert out and "ashouf l mail" in out and "كل ساعتين" in out
+    out2 = await r.try_handle(1, "al8i l tazkirat l moukarara")
+    assert out2 and out2.startswith("ألغيت") and not store.recurring(1)
+
+    # snooze: a reminder that just fired is re-armed from an Arabizi message
+    store.note_fired(1, "ادفع الفاتورة", base - 60)
+    out3 = await r.try_handle(1, "zakkerni ba3d 10 da2ay2")
+    assert out3 and "برجع ذكّرك" in out3 and "10 دقايق" in out3
