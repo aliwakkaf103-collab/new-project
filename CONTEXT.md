@@ -48,5 +48,6 @@ Image requests in plain speech never need a magic phrase (`app/imgintent.py`): �
 APK requests get one decisive honest line (`app/apkanswer.py`): no APK is built here, closest real deliverable is a single web file plus the two free pwabuilder.com steps; an اكس أو ask actually receives xo.html, a complete phone-browser game.
 Smalltalk and the capability question are deterministic (`app/smalltalk.py`): «شو فيك تساعدني» gets a fixed masculine capability list (مشاريعك), greetings/thanks/bye get a fixed rotating Syrian set, and the greeting guard inside the assistant allows the same tails so smalltalk never triggers research or the no-live-sources disclaimer.
 Reply timing (`app/latency.py`): every text reply records its duration; /admin/status shows reply_ms (count, median_ms, p90_ms, last_ms). In-memory, resets on redeploy.
+Bot-directed source questions («من وين عرفت إنك شاطر؟») stay normal chat, never memory lookup; verb-less voice asks («بصوت هادي ...», «بصوتك» + question) work and the manner adjective is cut from the query.
 GitHub Models are off by default (live probe: endpoint answered plain "OK"); set MODEL_GITHUB_FAST/DEEP to retry.
 Admin API (owner token): `/admin/status`, `/admin/ask`, `/admin/probe-models`.
