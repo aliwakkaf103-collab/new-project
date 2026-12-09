@@ -9,13 +9,17 @@ from app import gcal as gc
 
 
 def claims(t: str) -> set[str]:
+    from app.arabizi import (
+        candidates as _ar_cands,  # production matches against Arabizi variants too
+    )
     out = set()
+    forms = [t.strip()] + _ar_cands(t)
     for name, rx in (("gmail.list", gmail.LIST_RE), ("gmail.search", gmail.SEARCH_RE), ("gmail.wait_me", gmail.WAIT_ME_RE),
                      ("gmail.wait_them", gmail.WAIT_THEM_RE), ("gmail.read", gmail.READ_RE), ("gmail.link", gmail.LINK_RE),
                      ("gcal.list", gc.LIST_RE), ("gdrive.list", gdrive.LIST_RE), ("gdrive.search", gdrive.SEARCH_RE),
                      ("memory.show", memory_cmds.SHOW), ("memory.source", memory_cmds.SOURCE), ("memory.forget", memory_cmds.FORGET),
                      ("audit", act._AUDIT_ASK), ("audit.what", act._WHAT_ASK)):
-        if rx.match(t.strip()):
+        if any(rx.match(f) for f in forms):
             out.add(name)
     if docmaker.wanted_format(t):
         out.add("docmaker")
@@ -58,6 +62,17 @@ CASES = [
     ("عندي إيميل مهم من الجامعة، شو أكتب بالرد؟", set()),
     ("قديش بدي وقت لأتعلم بايثون", set()),
     ("ملخص كتاب العادات الذرية", set()),
+    # Arabizi routing: the same layers must hear Latin-typed Syrian chat (3.2.2), and nothing else may grab it
+    ("zakkerni bokra asel 3a l doctor", {"reminder"}),
+    ("fakkerni kel yom ashouf l mail", {"reminder"}),
+    ("nabbehni bukra", {"reminder"}),
+    ("shu bt3ref 3anne", {"memory.show"}),
+    ("insa l ahwe", {"memory.forget"}),
+    ("shu a5bar l match", set()),
+    ("7ikili 2isa 7ilwe", set()),
+    ("kam 3adeel l dollar", set()),
+    ("tell me a joke", set()),
+    ("show me the weather", set()),
 ]
 
 
