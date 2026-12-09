@@ -63,5 +63,6 @@ v4.39: prayer times via keyless Aladhan (app/prayer.py, item 8.3.2): full day/to
 v4.40: Wikipedia summaries, keyless (app/wiki.py, item 8.3.3): Arabic first paragraph, English fallback stated plainly, self-questions left to bot skills, honest failure.
 v4.40 also: live-verified by main — 8.3.1 weather and 8.3.2 prayer flipped to done; weather city parsing strips leading ب and trailing time-words with unstripped fallback («بدمشق», «بحلب بكرة»).
 v4.41: exchange rates via keyless open.er-api (app/rates.py, item 8.3.4): USD/EUR and 7 more vs SYP, 6h cache, plain note that international rates are not street rates, honest failure, Arabizi works.
+v4.42: live fix - Wikipedia client sends a descriptive User-Agent (Wikimedia 403s the default httpx UA); test locks it. 8.3.4 rates flipped to done per main's live verification.
 GitHub Models are off by default (live probe: endpoint answered plain "OK"); set MODEL_GITHUB_FAST/DEEP to retry.
 Admin API (owner token): `/admin/status`, `/admin/ask`, `/admin/probe-models`.
