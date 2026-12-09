@@ -20,7 +20,7 @@ log = logging.getLogger("reminders")
 TZ = ZoneInfo("Asia/Damascus")
 
 # The Arabic verbs must start the word (optionally after the و/ف conjunction): «بتذكرني» / «يذكرني» (a song reminds me of...) is not a request.
-TRIGGER = re.compile(r"(?:(?<![ء-ي])|(?<=\s[وف])|(?<=^[وف]))(ذكّ?رني|فكّ?رني|نبّ?هني|اسألني|إسألني)|(ask\s+me|remind\s+me|wake\s+me)", re.I)
+TRIGGER = re.compile(r"(?:(?<![ء-ي])|(?<=\s[وف])|(?<=^[وف]))(ذكّ?رني|فكّ?رني|نبّ?هني|اسألني|إسألني)|(ask\s+me|remind\s+me|wake\s+me)|\b(zak+erni|fak+erni|nabb?ehni|nabehni)\b", re.I)  # Arabizi verbs match directly so task stripping works on the original text
 
 CANCEL_REC = re.compile(r"(الغي|ألغي|الغ|وقف|شيل|امسح|cancel|stop)\s*.*(المتكرر|التكرار|الدورية|الأسبوعية|الاسبوعية|recurring)", re.I)
 LIST_REC = re.compile(r"(شو|وين|اعرض|عرض|show|list)\s*.*(المتكررة|الدورية|recurring)", re.I)
@@ -242,13 +242,16 @@ def fmt_local(ts: float) -> str:
 _AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
 _EVERY_RE = re.compile(
     r"كل\s+(?:(نص|نصف)\s*ساعة|(ربع)\s*ساعة|(ساعتين)|(ساعة)|([0-9٠-٩]+)\s*(?:دقيقة|دقايق|دقيقه)|([0-9٠-٩]+)\s*(?:ساعات|ساعة))")
+_EVERY_ARZ = re.compile(
+    r"(?:kel|kol|kull)\s+(?:(noss?|nosf|nus)\s+sa3a|(rbou3|rbo3|rub3)\s+sa3a|(sa3tein|sa3ten|sa3atayn)|(sa3a|saa3a)|"
+    r"(\d+)\s*(?:da2i2a|da2ay2|da2a2eq|da2i2en)|(\d+)\s*(?:sa3at|sa3a))", re.I)  # Arabizi intervals, parsed on the original text
 
 
 def every_phrase(text: str) -> tuple[int | None, tuple[int, int] | None]:
     """Deterministic interval parse («كل ساعتين» -> 120 minutes + the matched span), BEFORE any model call.
     Live 5:55: the model sometimes picked a PAST even hour as the first occurrence and the one-shot
     guard answered «هالوقت فات» - an interval phrase must never touch the one-shot parser."""
-    m = _EVERY_RE.search(text)
+    m = _EVERY_RE.search(text) or _EVERY_ARZ.search(text)
     if not m:
         return None, None
     if m.group(1):

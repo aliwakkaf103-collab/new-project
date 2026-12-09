@@ -124,3 +124,30 @@ async def test_reminders_gate_understands_arabizi_but_parses_original():
     r2 = Reminders(ReminderStore(), NoCall(), clock=lambda: now)
     assert await r2.try_handle(1, "zakkerni bokra") == CLARIFY_TASK
     assert await r2.try_handle(1, "shu a5bar l match") is None  # not a reminder: no gate, no model
+
+
+async def test_arabizi_recurring_interval_creates_reminder_without_model():
+    from datetime import datetime
+
+    from app.reminders import CLARIFY_TASK, TZ, Reminders, ReminderStore
+    now = datetime(2026, 12, 7, 18, 0, tzinfo=TZ).timestamp()
+
+    class NoCall:
+        async def complete_structured(self, *a, **k):
+            raise AssertionError("intervals never touch the model")
+
+    r = Reminders(ReminderStore(":memory:"), NoCall(), clock=lambda: now)
+    out = await r.try_handle(1, "zakkerni kel sa3tein ashouf l mail")
+    assert out and "كل ساعتين" in out and "ashouf l mail" in out  # the task stays in Ali's own words
+    rows = r.store.recurring(1)
+    assert len(rows) == 1 and rows[0][3] == "every:120"
+    r2 = Reminders(ReminderStore(":memory:"), NoCall(), clock=lambda: now)
+    assert await r2.try_handle(1, "zakkerni kel nos sa3a") == CLARIFY_TASK  # interval but no task: ask, never invent
+    from app.reminders import ParsedReminder
+
+    class Pass:
+        async def complete_structured(self, *a, **k):
+            return ParsedReminder(is_reminder=False)
+
+    r3 = Reminders(ReminderStore(":memory:"), Pass(), clock=lambda: now)
+    assert await r3.try_handle(1, "zakkerni kel 2 da2ay2") is None  # under the 5-minute floor: falls to the model, not an interval
