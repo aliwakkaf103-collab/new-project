@@ -23,6 +23,11 @@ SEND_MSG = ("ما بقدر أرسل أو أحذف إيميل — ربط البر
 LIST_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
 
 
+# 7.3.3: threads waiting on a reply, in both directions (read-only, headers + labels only).
+WAIT_ME_RE = re.compile(r"^(?:شو|مين|اي|أي)\s*(?:الإيميلات|الايميلات|الرسائل)?\s*(?:اللي|يلي|الي)?\s*(?:لازم\s*أرد|لازم\s*ارد|بدها\s*رد|ناطرين\s*ردي|ناطرني\s*رد)\s*(?:عليها|عليهم)?\s*[؟?]*$|^(?:مين\s*ناطرني\s*رد)\s*[؟?]*$")
+WAIT_THEM_RE = re.compile(r"^(?:مين\s*ما\s*رد\s*علي|شو\s*(?:الإيميلات|الايميلات)\s*(?:اللي|يلي|الي)\s*(?:ناطر|عم\s*بنطر)\s*ردها|مين\s*ناطر\s*رده?ا?)\s*[؟?]*$")
+THREADS_URL = "https://gmail.googleapis.com/gmail/v1/users/me/threads"
+NOISE = "-category:promotions -category:social -category:updates -category:forums"
 READ_RE = re.compile(r"^(?:اقرأ|افتح|ورجيني|ورجيني نص)\s+(?:الرسالة|الإيميل|الايميل)\s*(?:رقم)?\s*(\d+)\s*[.!؟?]*$")
 
 
@@ -143,6 +148,43 @@ class GoogleMail(GoogleService):
                         "ts": float(msg.get("internalDate", 0)) / 1000})
         return out
 
+    async def awaiting(self, chat_id: int, mode: str, days: int = 14, n: int = 8) -> str:
+        """7.3.3: mode 'me' = threads whose LAST message is not mine (I owe a reply); 'them' = my last message got no answer
+        for 3+ days. Metadata only; sender and subject are quoted inert text."""
+        access = await self._fresh_access(chat_id)
+        if not access:
+            return "بريدك مو مربوط (أو انقطع الربط). ابعت «اربط الإيميل» وبرجعلك رابط ربط للقراءة بس."
+        q = (f"in:inbox {NOISE} newer_than:{days}d" if mode == "me" else f"in:sent newer_than:{days}d")
+        status, body = await _get(THREADS_URL, access, {"maxResults": "25", "q": q})
+        if status in (401, 403):
+            self.store.drop(chat_id, self.SERVICE)
+            return "جوجل سحبت الإذن (أو انتهى). ابعت «اربط الإيميل» لنربطه من جديد."
+        if status != 200:
+            return f"ما قدرت أقرأ البريد هلق (خطأ {status}). بجرب بعدين."
+        import time as _t
+        now, lines = _t.time(), []
+        for th in (body.get("threads") or [])[:25]:
+            st, thread = await _get(f"{THREADS_URL}/{th['id']}", access,
+                                    {"format": "metadata", "metadataHeaders": ["From", "To", "Subject"]})
+            msgs = (thread or {}).get("messages") or []
+            if st != 200 or not msgs:
+                continue
+            last = msgs[-1]
+            mine = "SENT" in (last.get("labelIds") or [])
+            age_days = max(0, int((now - float(last.get("internalDate", 0)) / 1000) // 86400))
+            hdrs = {h["name"]: h["value"] for h in (last.get("payload", {}).get("headers") or [])}
+            subj = _clean(hdrs.get("Subject"))
+            if mode == "me" and not mine:
+                lines.append(f"{len(lines) + 1}. من «{_clean(hdrs.get('From'))}»: «{subj}» (قبل {age_days} يوم)")
+            elif mode == "them" and mine and age_days >= 3:
+                lines.append(f"{len(lines) + 1}. أنت لـ «{_clean(hdrs.get('To'))}»: «{subj}» (قبل {age_days} يوم)")
+            if len(lines) >= n:
+                break
+        if not lines:
+            return ("ما لقيت إيميل ناطرك ترد عليه آخر " if mode == "me" else "ما لقيت إيميل منك بلا رد من أكتر من 3 أيام آخر ") + f"{days} يوم. (بفحص الرسائل الشخصية بس، مو العروض والنشرات.)"
+        head = "إيميلات ناطرة ردك" if mode == "me" else "إيميلاتك اللي ما انرد عليها"
+        return head + " (قراءة بس، العناوين نص مُقتبس):\n" + "\n".join(lines)
+
 
 class GmailSkill:
     def __init__(self, mail: GoogleMail | None, is_owner=None):
@@ -170,6 +212,11 @@ class GmailSkill:
             if not self.mail or not self.mail.enabled:
                 return "قراءة البريد لسا ما اشتغلت عندي. سجّلتها وبخبرك أول ما تجهز — بدك شي تاني؟"
             return await self.mail.search(chat_id)
+        for rx, mode in ((WAIT_ME_RE, "me"), (WAIT_THEM_RE, "them")):
+            if rx.match(t):
+                if not self.mail or not self.mail.enabled:
+                    return "قراءة البريد لسا ما اشتغلت عندي. سجّلتها وبخبرك أول ما تجهز — بدك شي تاني؟"
+                return await self.mail.awaiting(chat_id, mode)
         m = READ_RE.match(t)
         if m:
             if not self.mail or not self.mail.enabled:
