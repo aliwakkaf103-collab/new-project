@@ -34,9 +34,10 @@ Korona: Ali's personal AI assistant. A Telegram bot (@Korona404bot) plus a proje
 - Messages sent as Ali, or anything that costs money, need Ali's explicit word.
 
 ## Ideas queue (not started unless marked in the tree)
-Quota gate per user with a friendly "free tier busy" message; Levantine vs MSA vs English detection feeding model routing; quiet hours 23:00-07:00 for proactive messages plus a morning digest; consent onboarding and an invite allowlist for when others join; per-word pronunciation overrides if Ali reports mispronunciations.
+Quota gate per user with a friendly "free tier busy" message; quiet hours 23:00-07:00 for proactive messages plus a morning digest; consent onboarding and an invite allowlist for when others join; per-word pronunciation overrides if Ali reports mispronunciations.
 
 ## Where things are
 `app/` server and skills (`app/brain/` router, assistant, picker), `bots/` Telegram, `tests/`, `docs/` plan, architecture, worklog, `scripts/` doc builders, `.github/workflows/ci.yml`.
 «شو النموذج اللي جاوب» shows the router trace (who was tried first, why they failed, which are resting).
+Reply language follows how Ali writes (`app/langdetect.py`): English in, English out; Arabizi in, Arabic script out; formal Arabic in, simple Syrian out.
 Admin API (owner token): `/admin/status`, `/admin/ask`, `/admin/probe-models`.
