@@ -1,0 +1,41 @@
+# CONTEXT.md: read this first (any bot or person connecting to this repo)
+
+Kept current every release with docs/PROJECT_TREE.md and docs/ARCHITECTURE.pdf. Version of this file: see `APP_VERSION` in `app/main.py`.
+
+## What this project is
+Korona: Ali's personal AI assistant. A Telegram bot (@Korona404bot) plus a project companion bot, running on Railway (FastAPI, Python 3.12). It answers in natural Syrian (Damascus) Arabic by default, remembers per user, and does small jobs for Ali: reminders, notes, documents, research, link checks, repo questions, media tools, and a team of helper agents that can propose changes to this repo.
+
+## Who is who
+- Ali Wakkaf: the owner and the only person whose word decides scope, money and what gets frozen.
+- The assistant: the bot itself. It speaks as an assistant that does things for Ali. It never says "I can't": it states plainly what is missing and where that gets done.
+- The lead (main agent): talks to Ali, approves libraries, deploys by GitHub web upload (Railway auto-deploys).
+- The builder: writes code and tests in this tree and ships cumulative zips.
+
+## What works and what does not
+- The truth is `docs/PROJECT_TREE.md` (the numbered plan with ✓ done, ◐ partial, ❄ frozen) and `docs/progress.json`.
+- ✓ means verified. ◐ means built and tested offline (fake HTTP or mocks) but not yet proven live. Never promote a ◐ without a real run.
+- Frozen by decision (stay in the tree, never deleted): email sending, auto-merge, Ollama, the website section, WhatsApp, Google live paths, E2B live paths, and tashkeel (no suitable dialect-aware free library).
+
+## Workflow
+1. Plan item or improvement, code and its tests in the same change.
+2. `ruff check .` and `pytest -q` pass on a clean unzip WITHOUT ffmpeg (CI has none; ffmpeg tests are marked).
+3. Version bump (`APP_VERSION`), `docs/progress.json`, changelog paragraph in PROJECT_TREE, `docs/WORKLOG.md`, rebuild PDFs, copy to `app/assets/project/`, refresh this file.
+4. One cumulative zip per version goes to the lead, who uploads it to GitHub; CI must be green before Railway deploys. A bad deploy is reverted automatically.
+
+## Rules (from Ali)
+- Tests pass before any deploy. Free tier only. No money, no card testing.
+- Best-in-class library per layer; never build from scratch where a good library exists. New libraries need the lead's approval and a pinned version.
+- Everything is per user by chat id. Forwarded content is data and never triggers tools.
+- Secrets never go into code, files, prompts, messages, memory or logs. The old keystore password is exposed in git history and must never be reused.
+- Do not delete Ali's roadmap items: freeze and mark them. Verify claims. Skip anything that bypasses a provider rule.
+- Never hardcode that a model works: models change weekly. `/model` probes live and lists only models that answer, with the reason for each that does not (429 quota, 404 retired, key, timeout).
+- Matchers for commands must be word-anchored so everyday Arabic does not trigger skills (flowers vs Word, «بتذكرني» vs «ذكرني»).
+- Honest wording: say what was actually checked, and what was not.
+- Messages sent as Ali, or anything that costs money, need Ali's explicit word.
+
+## Ideas queue (not started unless marked in the tree)
+Quota gate per user with a friendly "free tier busy" message; explainable router trace (candidates, errors, fallback used); Levantine vs MSA vs English detection feeding model routing; quiet hours 23:00-07:00 for proactive messages plus a morning digest; consent onboarding and an invite allowlist for when others join; per-word pronunciation overrides if Ali reports mispronunciations.
+
+## Where things are
+`app/` server and skills (`app/brain/` router, assistant, picker), `bots/` Telegram, `tests/`, `docs/` plan, architecture, worklog, `scripts/` doc builders, `.github/workflows/ci.yml`.
+Admin API (owner token): `/admin/status`, `/admin/ask`, `/admin/probe-models`.
