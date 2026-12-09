@@ -20,6 +20,7 @@ REVIEWED = {
     "app/projectbot.py": "fixed Telegram/GitHub hosts",
     "app/safefetch.py": "the guard itself",
     "app/teamnote.py": "fixed internal endpoint",
+    "app/weather.py": "fixed Open-Meteo hosts (geocoding-api/api.open-meteo.com), GET only",
     "app/tools/gold.py": "fixed price-feed hosts",
     "app/tools/search.py": "search provider hosts + result pages",
     "app/voice.py": "fixed STT provider hosts",
