@@ -80,7 +80,7 @@ from bots.telegram_bot import build_dispatcher, build_project_dispatcher, make_b
 
 log = logging.getLogger("app")
 
-APP_VERSION = "4.18"  # single source of truth: web router, admin router, and the architecture diagram
+APP_VERSION = "4.19"  # single source of truth: web router, admin router, and the architecture diagram
 
 
 def create_app(settings: Settings | None = None, router: ModelRouter | None = None, bot=None,
@@ -208,6 +208,9 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     from app.whatsnew import WhatsNewSkill
     assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[activity_skill, WhatsNewSkill(profiles.is_owner), whitelist, CalmSkill(), ProjectQuestionRedirect(), forge, teamnote, team, longtask, ghub, LinkCheckSkill(), deep_research, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, regen, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, mail_rules, CompareDocs(docs_reader), alerts, brief, expiry, textlab, mathlab, webagent, secscan, libwatch, connect, gcal_skill, gmail_skill, drive_skill, connections, vault_skill, IntentRouter(router, forge, team, teamnote, profiles.is_owner, longtask=longtask)])
     assistant.convlog = convlog
+    from app.pinstore import PinStore
+    assistant.pins = PinStore(f"{s.data_dir}/model_pins.json", convlog if isinstance(convlog, D1Log) else None)
+    assistant.pins.load_into(assistant.pinned)  # the owner's /model pick survives restarts (and redeploys with Cloudflare memory)
     assistant.audit = activity  # 6.3.3
     activity.prune(90)
     longwriter.history = lambda cid: [m for m in assistant._hist[cid] if not m["content"].startswith(FWD_PREFIX)]
@@ -280,6 +283,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
                 await convlog.init()
                 restored = await convlog.refresh()
                 logging.getLogger("main").info("cloudflare memory active: %d turns restored", restored)
+                logging.getLogger("main").info("model picks restored: %d", await assistant.pins.restore_from_d1(assistant.pinned))
             except Exception as e:
                 logging.getLogger("main").error("cloudflare memory init failed, local mirror still works: %s", type(e).__name__)
         loop_task = alert_task = brief_task = expiry_task = health_task = focus_task = feeds_task = libwatch_task = mailrules_task = None

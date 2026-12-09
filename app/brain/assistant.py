@@ -85,6 +85,7 @@ class Assistant:
         self.agent_loop = None  # set by main: AgentLoop (plan/execute/verify/answer) replaces one-shot try_tool  # run before reminders (e.g. price alerts share the word 'نبهني')
         self._tasks: set = set()
         self.pinned: dict[int, str] = {}  # manual model per chat; empty = automatic router
+        self.pins = None  # optional PinStore: keeps the picks across restarts and redeploys
         self.last_used: dict[int, object] = {}
         self.researcher = researcher  # plans a web search for anything current/uncertain, any phrasing
         self.convlog = None  # ConversationLog, set by main
@@ -139,6 +140,8 @@ class Assistant:
             return out + "\n(الفحص بنحفظه 10 دقايق، وما بيظهر بالاختيار إلا يلي ردّ.)" + tail
         if cmd.kind == "auto":
             self.pinned.pop(chat_id, None)
+            if self.pins is not None:
+                self.pins.clear(chat_id)
             return "تمام، رجعت للاختيار التلقائي."
         if cmd.kind == "who":
             return describe_last(self.last_used.get(chat_id), getattr(self.router, "last_trace", None))
@@ -146,7 +149,9 @@ class Assistant:
         if not self.router.resolve(cmd.alias):
             return f"ما لقيت نموذج اسمه «{cmd.alias}» بين المتاحين. اكتب /model لشوف القائمة."
         self.pinned[chat_id] = cmd.alias
-        return f"تمام، رح جاوبك بنموذج «{cmd.alias}» لحد ما تقولي /model auto."
+        if self.pins is not None:
+            self.pins.set(chat_id, cmd.alias)
+        return f"تمام، رح جاوبك بنموذج «{cmd.alias}» لحد ما تقولي /model auto (وبتضل محفوظة حتى بعد إعادة التشغيل)." if self.pins is not None else f"تمام، رح جاوبك بنموذج «{cmd.alias}» لحد ما تقولي /model auto."
 
     async def reply(self, chat_id: int, text: str, kind: str | None = None, quoted: str | None = None) -> str:
         cmd = parse_pick(text)
