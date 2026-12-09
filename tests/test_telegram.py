@@ -165,3 +165,22 @@ def test_oauth_link_is_its_own_paragraph():
     cal = SimpleNamespace(enabled=True, auth_url=lambda cid: "https://accounts.google.com/o/oauth2/auth?state=" + "s" * 40)
     out = asyncio.run(CalendarSkill(cal).try_handle(7, "اربط التقويم"))
     assert "\n\nhttps://accounts.google.com" in out
+
+
+def test_invite_flow_end_to_end_through_the_webhook():
+    import re
+    c, bot = make_client()
+    c.post("/telegram/webhook", json=upd(7, "سوي دعوة"), headers=H)
+    code = re.search(r"KR-[A-Z2-9]{10}", " ".join(t for _, t in bot.sent)).group(0)
+    bot.sent.clear()
+    c.post("/telegram/webhook", json=upd(99, "مرحبا"), headers=H)
+    assert bot.sent == []  # stranger without a code: silent
+    c.post("/telegram/webhook", json=upd(99, code), headers=H)
+    assert any(cid == 99 and "I agree" in t for cid, t in bot.sent)
+    c.post("/telegram/webhook", json=upd(99, "موافق"), headers=H)
+    assert any(cid == 99 and "Welcome" in t for cid, t in bot.sent)
+    bot.sent.clear()
+    c.post("/telegram/webhook", json=upd(99, "سلام"), headers=H)
+    assert (99, "مرحبا") in bot.sent  # now a normal user
+    c.post("/telegram/webhook", json=upd(98, code), headers=H)
+    assert not any(cid == 98 and "I agree" in t for cid, t in bot.sent)  # the code is single-use

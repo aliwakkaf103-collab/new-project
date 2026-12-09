@@ -80,7 +80,7 @@ from bots.telegram_bot import build_dispatcher, build_project_dispatcher, make_b
 
 log = logging.getLogger("app")
 
-APP_VERSION = "4.19"  # single source of truth: web router, admin router, and the architecture diagram
+APP_VERSION = "4.22"  # single source of truth: web router, admin router, and the architecture diagram
 
 
 def create_app(settings: Settings | None = None, router: ModelRouter | None = None, bot=None,
@@ -110,6 +110,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     keyflow = KeyFlow(UserKeyStore(f"{s.data_dir}/app.db", ksecret) if ksecret else None)
     admins = [s.telegram_admin_user_id] if s.telegram_admin_user_id else list(s.telegram_allowed_user_ids[:1])
     focus = Focus(FocusStore(f"{s.data_dir}/app.db"), router)
+    from app.quiet import QuietHours, QuietStore
+    quiet = QuietHours(QuietStore(f"{s.data_dir}/app.db"))
     docmaker = DocMaker(router)
     desktop_store = DeviceStore(f"{s.data_dir}/desktop.db")
     desktop = DesktopSkill(desktop_store)
@@ -205,8 +207,10 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     from app.docs import CompareDocs
     docs_reader = DocReader(router, s.gemini_api_key, s.stt_model,
                             analyst=DataAnalyst(router, E2BRunner(s.e2b_api_key)) if s.e2b_api_key else None)
+    from app.invites import InviteFlow, InviteSkill, InviteStore
     from app.whatsnew import WhatsNewSkill
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[activity_skill, WhatsNewSkill(profiles.is_owner), whitelist, CalmSkill(), ProjectQuestionRedirect(), forge, teamnote, team, longtask, ghub, LinkCheckSkill(), deep_research, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, regen, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, mail_rules, CompareDocs(docs_reader), alerts, brief, expiry, textlab, mathlab, webagent, secscan, libwatch, connect, gcal_skill, gmail_skill, drive_skill, connections, vault_skill, IntentRouter(router, forge, team, teamnote, profiles.is_owner, longtask=longtask)])
+    invite_store = InviteStore(f"{s.data_dir}/app.db")
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[activity_skill, WhatsNewSkill(profiles.is_owner), quiet, InviteSkill(invite_store, profiles.is_owner), whitelist, CalmSkill(), ProjectQuestionRedirect(), forge, teamnote, team, longtask, ghub, LinkCheckSkill(), deep_research, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, regen, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, mail_rules, CompareDocs(docs_reader), alerts, brief, expiry, textlab, mathlab, webagent, secscan, libwatch, connect, gcal_skill, gmail_skill, drive_skill, connections, vault_skill, IntentRouter(router, forge, team, teamnote, profiles.is_owner, longtask=longtask)])
     assistant.convlog = convlog
     from app.pinstore import PinStore
     assistant.pins = PinStore(f"{s.data_dir}/model_pins.json", convlog if isinstance(convlog, D1Log) else None)
@@ -229,9 +233,11 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     update_guard = UpdateGuard(f"{s.data_dir}/app.db")
     from app.reactions import ReactionStore
     reaction_store = ReactionStore(f"{s.data_dir}/app.db")
+    from bots.telegram_bot import build_invite_router
     dp = build_dispatcher(assistant, allow, router.stats,
                           voice_engine,
                           docs_reader, expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks, webauth, docmaker=docmaker, devagent=devagent, lab=ImageLab(), medialab=MediaLab(), webagent=webagent, vault=vault_store, reactions=reaction_store, approvals=approvals, killswitch=killswitch, quota=quota)
+    dp.include_router(build_invite_router(InviteFlow(invite_store, allow)))  # strangers: only a valid invite code gets an answer
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
     pbot = pdp = operator = companion = None
@@ -286,7 +292,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
                 logging.getLogger("main").info("model picks restored: %d", await assistant.pins.restore_from_d1(assistant.pinned))
             except Exception as e:
                 logging.getLogger("main").error("cloudflare memory init failed, local mirror still works: %s", type(e).__name__)
-        loop_task = alert_task = brief_task = expiry_task = health_task = focus_task = feeds_task = libwatch_task = mailrules_task = None
+        probe_task = asyncio.create_task(router.probe_models()) if hasattr(router, "probe_models") else None  # lesson: probe at startup, never trust a model id
+        loop_task = alert_task = brief_task = expiry_task = health_task = focus_task = feeds_task = libwatch_task = mailrules_task = quiet_task = None
         if bot is not None:
             async def _raw_send(chat_id: int, text: str):
                 await bot.send_message(chat_id, text)
@@ -300,14 +307,15 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
                 if ogg:
                     await bot.send_voice(chat_id, BufferedInputFile(ogg, filename="alert.ogg"))
             loop_task = asyncio.create_task(reminders.run_forever(focus.gate(send, "reminders")))
-            alert_task = asyncio.create_task(alerts.run_forever(focus.gate(send, "alerts"), voice_send=voice_send))
-            brief_task = asyncio.create_task(brief.run_forever(focus.gate(send, "brief")))
-            expiry_task = asyncio.create_task(expiry.run_forever(focus.gate(send, "expiry")))
+            alert_task = asyncio.create_task(alerts.run_forever(quiet.gate(focus.gate(send, "alerts"), "alerts"), voice_send=voice_send))
+            brief_task = asyncio.create_task(brief.run_forever(quiet.gate(focus.gate(send, "brief"), "brief")))
+            expiry_task = asyncio.create_task(expiry.run_forever(quiet.gate(focus.gate(send, "expiry"), "expiry")))
             focus_task = asyncio.create_task(focus.run_forever(send))
+            quiet_task = asyncio.create_task(quiet.run_forever(send))
             health_task = asyncio.create_task(health.run_forever(send))
-            feeds_task = asyncio.create_task(FeedLoop(feed_store).run_forever(focus.gate(send, "brief")))
+            feeds_task = asyncio.create_task(FeedLoop(feed_store).run_forever(quiet.gate(focus.gate(send, "brief"), "brief")))
             libwatch_task = asyncio.create_task(LibWatchLoop(LibWatch(Path(__file__).parent.parent / "requirements.txt"), f"{s.data_dir}/libwatch.txt", owner_id=s.telegram_admin_user_id or (next(iter(allow.admins)) if allow.admins else None)).run_forever(focus.gate(send, "brief")))
-            mailrules_task = asyncio.create_task(mail_rules.run_forever(focus.gate(send, "alerts")))
+            mailrules_task = asyncio.create_task(mail_rules.run_forever(quiet.gate(focus.gate(send, "alerts"), "alerts")))
         if bot is not None and s.public_base_url:
             await bot.set_webhook(f"{s.public_base_url.rstrip('/')}/telegram/webhook",
                                   secret_token=s.telegram_webhook_secret or None,
@@ -324,6 +332,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
                 await pbot.send_message(chat_id, text)
             op_task = asyncio.create_task(operator.run_forever(psend))
         yield
+        if probe_task:
+            probe_task.cancel()
         if op_task:
             op_task.cancel()
         if pbot is not None:
@@ -346,6 +356,8 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
             feeds_task.cancel()
         if libwatch_task:
             libwatch_task.cancel()
+        if quiet_task:
+            quiet_task.cancel()
         if bot is not None:
             await bot.session.close()
 

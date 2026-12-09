@@ -47,6 +47,9 @@ def classify_error(e: BaseException) -> str:
         return "auth"
     if "timeout" in name or "timed out" in text:
         return "timeout"
+    if any(k in text for k in ("expecting value", "jsondecode", "'str' object", "invalid response", "unable to parse", "could not parse", "no attribute 'choices'")) \
+            or ("internalserver" in name and len(text.strip()) < 80 and "ok" in text):
+        return "bad_endpoint"  # the address answered with something that is not a chat completion (e.g. plain "OK")
     return "other"
 
 
@@ -55,8 +58,11 @@ REASON_AR = {
     "retired": "النموذج انسحب أو تغيّر اسمه (404)",
     "auth": "المفتاح ما انقبل أو ما عنده صلاحية (401/403)",
     "timeout": "ما ردّ بالوقت المحدد",
+    "empty": "ردّ برد فاضي بلا نص",
+    "bad_endpoint": "العنوان رجّع رد مو بصيغة الذكاء الاصطناعي (مثلا كلمة OK فقط): مشكلة عند المزوّد أو بالتوكن أو بالعنوان",
     "other": "خطأ غير معروف من المزوّد",
 }
+HARD_DEAD = {"retired", "auth", "bad_endpoint", "empty"}  # a recent probe with one of these: skip the model in normal traffic (quota/timeouts are temporary)
 
 
 class PrivateUnavailable(AllProvidersFailed):
@@ -172,9 +178,12 @@ class ModelRouter:
         async def one(c: Candidate) -> None:
             try:
                 resp = await asyncio.wait_for(self._completion(model=c.model, messages=[{"role": "user", "content": message}],
-                                                               max_tokens=5, timeout=timeout_s, **c.kwargs), timeout_s + 5)
-                ok = bool((resp.choices[0].message.content or "").strip())
-                self._probe[c.key] = (self._clock(), ok, "" if ok else "other")
+                                                               max_tokens=256, timeout=timeout_s, **c.kwargs), timeout_s + 5)
+                ch = resp.choices[0]
+                ok = bool((ch.message.content or "").strip())
+                if not ok and getattr(ch, "finish_reason", None) == "length":
+                    ok = True  # a reasoning model that spent the probe budget thinking is alive, just not chatty at 256 tokens
+                self._probe[c.key] = (self._clock(), ok, "" if ok else "empty")
             except Exception as e:  # noqa: BLE001
                 self._probe[c.key] = (self._clock(), False, classify_error(e))
                 self.probe_detail[c.key] = _hide_key(f"{type(e).__name__}: {str(e)[:300]}", c)
@@ -257,6 +266,10 @@ class ModelRouter:
         live = [c for c in chain if self._cooldown_until.get(c.key, 0) <= now]
         # If everything is cooling down, try them all anyway rather than refuse.
         order = live or chain
+        picked_keys = {p.key for p in self.resolve(force)} if force else set()
+        dead = {k for k, (t, ok, cls) in self._probe.items() if not ok and cls in HARD_DEAD and now - t < 1800}
+        alive = [c for c in order if c.key not in dead or c.key in picked_keys]
+        order = alive or order  # never leave nothing to try
         errors: dict[str, str] = {}
         trace: dict[str, Any] = {"kind": kind, "forced": force or "", "evaluated": [], "cooling": [c.key for c in chain if c not in live],
                                  "failed": {}, "selected": "", "fallback_used": False}

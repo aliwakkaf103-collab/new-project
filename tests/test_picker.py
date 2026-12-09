@@ -192,3 +192,50 @@ async def test_trace_on_cooldown_lists_resting_models():
     await a.reply(1, "ثاني")
     assert r.last_trace["cooling"] == ["gemini:gemini/flash"]
     assert "مستريحة مؤقتا" in await a.reply(1, "شو النموذج اللي جاوب")
+
+
+class Ch:
+    def __init__(self, content, finish):
+        self.message = type("M", (), {"content": content})()
+        self.finish_reason = finish
+
+
+def mk_empty(content_by_model):
+    async def comp(model, messages, **kw):
+        content, finish = content_by_model.get(model, ("ok", "stop"))
+        return type("Rs", (), {"choices": [Ch(content, finish)], "usage": None})()
+    chains = {k: [Candidate("gemini", "gemini/flash", {}), Candidate("groq", "groq/gpt-oss", {}), Candidate("groq", "groq/dead", {})]
+              for k in ("fast", "deep", "code", "vision")}
+    return ModelRouter(chains, completion=comp, cooldown_s=0)
+
+
+async def test_reasoning_model_out_of_budget_counts_as_alive_but_empty_stop_is_dead():
+    r = mk_empty({"groq/gpt-oss": ("", "length"), "groq/dead": ("", "stop")})
+    res = await r.probe_models()
+    assert res["groq:groq/gpt-oss"] == (True, "") and res["groq:groq/dead"] == (False, "empty")
+
+
+def test_classify_plain_ok_endpoint_and_parse_errors():
+    from app.brain.router import classify_error
+
+    class InternalServerError(Exception):
+        pass
+    assert classify_error(InternalServerError("OK\r\n")) == "bad_endpoint"
+    assert classify_error(RuntimeError("Expecting value: line 1 column 1")) == "bad_endpoint"
+    assert classify_error(InternalServerError("upstream exploded in a long way that is not ok at all " * 3)) == "other"
+
+
+async def test_known_dead_models_are_skipped_in_normal_traffic_but_not_when_pinned():
+    r, calls = mk()
+    await r.probe_models()
+    r._probe["gemini:gemini/flash"] = (r._clock(), False, "bad_endpoint")
+    calls.clear()
+    await r.complete([{"role": "user", "content": "hi"}], kind="fast")
+    assert calls == ["groq/llama-3.3-70b"]  # gemini skipped
+    calls.clear()
+    await r.complete([{"role": "user", "content": "hi"}], kind="fast", force="gemini")
+    assert calls[0] == "gemini/flash"  # an explicit pick is still tried first
+    r._probe["gemini:gemini/flash"] = (r._clock(), False, "quota")
+    calls.clear()
+    await r.complete([{"role": "user", "content": "hi"}], kind="fast")
+    assert calls == ["gemini/flash"]  # quota is temporary: not skipped

@@ -520,6 +520,21 @@ def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=
     return dp
 
 
+def build_invite_router(flow) -> Router:
+    """Messages from people NOT on the allowlist: only the invite flow answers (code, consent notice, agree). Otherwise silent.
+    Included after the main router, so allowlisted users never reach it."""
+    r = Router()
+
+    @r.message(F.text)
+    async def stranger(m: Message):
+        if not m.from_user or m.chat.type != "private":
+            return
+        out = flow.handle(m.from_user.id, m.text or "")
+        if out:
+            await m.answer(out)
+    return r
+
+
 def make_bot(token: str) -> Bot:
     return Bot(token=token)
 
