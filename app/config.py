@@ -62,8 +62,10 @@ class Settings(BaseSettings):
     model_groq_deep: str = "groq/openai/gpt-oss-120b,groq/qwen/qwen3.8-27b,groq/allam-2-7b"
     model_openrouter: str = "openrouter/openrouter/free"
     # OpenAI-compatible endpoints go through LiteLLM's openai/ prefix with an api_base (ids are env-overridable).
-    model_github_fast: str = "openai/openai/gpt-4.1-mini"
-    model_github_deep: str = "openai/openai/gpt-4.1,openai/meta/llama-3.3-70b-instruct"
+    # GitHub Models are OFF by default: the live probe (9 كانون الأول 2026) showed the endpoint answering plain "OK" (bad_endpoint).
+    # To retry later set MODEL_GITHUB_FAST / MODEL_GITHUB_DEEP, e.g. openai/openai/gpt-4.1-mini (needs GITHUB_MODELS_TOKEN).
+    model_github_fast: str = ""
+    model_github_deep: str = ""
     model_cloudflare_fast: str = "openai/@cf/meta/llama-3.3-70b-instruct-fp8-fast"
     model_cloudflare_deep: str = "openai/@cf/openai/gpt-oss-120b"
     model_ollama: str = "ollama/qwen3:8b"

@@ -92,7 +92,8 @@ def test_new_free_providers_join_chain_only_with_credentials_and_in_order():
     base = build_chains(Settings(gemini_api_key="k", _env_file=None))
     assert {c.provider for c in base["fast"]} == {"gemini"}
     s = Settings(gemini_api_key="k", groq_api_key="g", github_models_token="gh",
-                 cloudflare_account_id="acc", cloudflare_api_token="cf", openrouter_api_key="o", _env_file=None)
+                 cloudflare_account_id="acc", cloudflare_api_token="cf", openrouter_api_key="o", _env_file=None,
+                 model_github_fast="openai/openai/gpt-4.1-mini", model_github_deep="openai/openai/gpt-4.1")  # github is opt-in now
     c = build_chains(s)
     order = []
     for x in c["deep"]:

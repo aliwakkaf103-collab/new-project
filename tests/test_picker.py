@@ -239,3 +239,14 @@ async def test_known_dead_models_are_skipped_in_normal_traffic_but_not_when_pinn
     calls.clear()
     await r.complete([{"role": "user", "content": "hi"}], kind="fast")
     assert calls == ["gemini/flash"]  # quota is temporary: not skipped
+
+
+def test_github_models_are_off_by_default_and_env_can_turn_them_back_on():
+    from app.brain.router import build_chains
+    from app.config import Settings
+    base = dict(gemini_api_key="g", groq_api_key="q", github_models_token="t", _env_file=None)
+    chains = build_chains(Settings(**base))
+    assert not any(c.provider == "github" for k in chains.values() for c in k)
+    assert any(c.provider == "gemini" for c in chains["fast"])
+    on = build_chains(Settings(**base, model_github_fast="openai/openai/gpt-4.1-mini"))
+    assert [c.key for c in on["fast"] if c.provider == "github"] == ["github:openai/openai/gpt-4.1-mini"]
