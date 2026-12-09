@@ -4,7 +4,18 @@ layer, or by none (ordinary chat for the model). Catches one skill hijacking ano
 import pytest
 
 from app import activity as act
-from app import docmaker, gdrive, gmail, mathlab, memory_cmds, prayer, reminders, voice, weather
+from app import (
+    docmaker,
+    gdrive,
+    gmail,
+    mathlab,
+    memory_cmds,
+    prayer,
+    reminders,
+    voice,
+    weather,
+    wiki,
+)
 from app import gcal as gc
 
 
@@ -18,7 +29,7 @@ def claims(t: str) -> set[str]:
                      ("gmail.wait_them", gmail.WAIT_THEM_RE), ("gmail.read", gmail.READ_RE), ("gmail.link", gmail.LINK_RE),
                      ("gcal.list", gc.LIST_RE), ("gdrive.list", gdrive.LIST_RE), ("gdrive.search", gdrive.SEARCH_RE),
                      ("memory.show", memory_cmds.SHOW), ("memory.source", memory_cmds.SOURCE), ("memory.forget", memory_cmds.FORGET),
-                     ("audit", act._AUDIT_ASK), ("audit.what", act._WHAT_ASK), ("weather", weather.ASK), ("prayer", prayer.ASK)):
+                     ("audit", act._AUDIT_ASK), ("audit.what", act._WHAT_ASK), ("weather", weather.ASK), ("prayer", prayer.ASK), ("wiki", wiki.ASK)):
         if any(rx.match(f) for f in forms):
             out.add(name)
     if docmaker.wanted_format(t):
@@ -55,8 +66,12 @@ CASES = [
     ("شو رأيك نبدأ مشروع جديد؟", set()),
     ("كيف الطقس بالشام هالأيام", {"weather"}),
     ("شو الطقس بكرة", {"weather"}),
+    ("شو الطقس بدمشق", {"weather"}),
+    ("شو الجو بحلب بكرة", {"weather"}),
     ("مواقيت الصلاة اليوم", {"prayer"}),
     ("متى أذان المغرب", {"prayer"}),
+    ("معلومات عن دمشق", {"wiki"}),
+    ("من هو ابن خلدون", {"wiki"}),
     ("بدي نصيحة لمقابلة شغل بكرة", set()),
     ("شو الفرق بين الذكاء الاصطناعي والتعلم الآلي", set()),
     ("يعطيك العافية يا زلمة", set()),

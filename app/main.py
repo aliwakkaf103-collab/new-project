@@ -80,7 +80,7 @@ from bots.telegram_bot import build_dispatcher, build_project_dispatcher, make_b
 
 log = logging.getLogger("app")
 
-APP_VERSION = "4.39"  # single source of truth: web router, admin router, and the architecture diagram
+APP_VERSION = "4.40"  # single source of truth: web router, admin router, and the architecture diagram
 
 
 def create_app(settings: Settings | None = None, router: ModelRouter | None = None, bot=None,
@@ -201,6 +201,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     from app.longtask import LongTaskRunner
     from app.prayer import PrayerSkill
     from app.weather import WeatherSkill
+    from app.wiki import WikiSkill
     longtask = LongTaskRunner(team, f"{s.data_dir}/longtasks.db")
     longtask.resume()  # 6.1.2: tasks from before a redeploy are marked interrupted, never silently lost
     teamnote = TeamNote(escalator)
@@ -215,7 +216,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     from app.smalltalk import SmalltalkSkill
     from app.whatsnew import WhatsNewSkill
     invite_store = InviteStore(f"{s.data_dir}/app.db")
-    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[activity_skill, WhatsNewSkill(profiles.is_owner), quiet, InviteSkill(invite_store, profiles.is_owner), whitelist, ApkAnswerSkill(docmaker), SmalltalkSkill(), CalmSkill(), ProjectQuestionRedirect(), forge, teamnote, team, longtask, ghub, LinkCheckSkill(), WeatherSkill(), PrayerSkill(), deep_research, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, regen, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, mail_rules, CompareDocs(docs_reader), alerts, brief, expiry, textlab, mathlab, webagent, secscan, libwatch, connect, gcal_skill, gmail_skill, drive_skill, connections, vault_skill, IntentRouter(router, forge, team, teamnote, profiles.is_owner, longtask=longtask)])
+    assistant = Assistant(router, s.system_prompt, escalator=escalator, memory=memory, reminders=reminders, skills=skills, prefs=prefs, keys=keyflow, researcher=researcher, profiles=profiles, tools=tools, pre_skills=[activity_skill, WhatsNewSkill(profiles.is_owner), quiet, InviteSkill(invite_store, profiles.is_owner), whitelist, ApkAnswerSkill(docmaker), SmalltalkSkill(), CalmSkill(), ProjectQuestionRedirect(), forge, teamnote, team, longtask, ghub, LinkCheckSkill(), WeatherSkill(), PrayerSkill(), WikiSkill(), deep_research, docmaker, longwriter, BotNameSkill(profiles, router), focus, ledger, actionable, NotesSkill(notes_store), SkillsSkill(SkillStore(f"{s.data_dir}/app.db"), router), CouncilSkill(router, researcher), DecisionSim(router), devagent, desktop, regen, tasker, feeds, MemoryCommands(memory, summarize=make_summarizer(router, profiles)), PrefSkill(prefs), health, mail_rules, CompareDocs(docs_reader), alerts, brief, expiry, textlab, mathlab, webagent, secscan, libwatch, connect, gcal_skill, gmail_skill, drive_skill, connections, vault_skill, IntentRouter(router, forge, team, teamnote, profiles.is_owner, longtask=longtask)])
     assistant.convlog = convlog
     from app.pinstore import PinStore
     assistant.pins = PinStore(f"{s.data_dir}/model_pins.json", convlog if isinstance(convlog, D1Log) else None)

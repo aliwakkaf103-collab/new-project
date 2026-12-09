@@ -42,22 +42,28 @@ class Weather:
 
     async def answer(self, text: str) -> str:
         tomorrow = bool(TOMORROW.search(text))
-        city_req = None
+        city_tries: list[str] = []
         m = CITY.search(text)
         if m:
-            cand = m.group(1).strip()
-            if cand not in _TIME_WORDS:  # «الطقس اليوم» is a day, not a city
-                city_req = cand
+            toks = [t for t in m.group(1).strip().split() if t not in _TIME_WORDS]  # «بحلب بكرة»: بكرة is a day, not part of the city
+            cand = " ".join(toks)
+            if cand:
+                city_tries.append(cand)
+                if cand.startswith("ب") and len(cand) > 2:  # «بدمشق»: باء الجر is not part of the name
+                    city_tries.insert(0, cand[1:])
         try:
             async with (self._client or httpx.AsyncClient(timeout=10.0)) as c:
-                if city_req and city_req != HOME[0]:
-                    g = (await c.get(GEOCODE, params={"name": city_req, "count": 1, "language": "ar"})).raise_for_status().json()
-                    hits = g.get("results") or []
+                name, lat, lon = HOME
+                if city_tries and city_tries[0] != HOME[0]:
+                    hits = []
+                    for attempt in city_tries:
+                        g = (await c.get(GEOCODE, params={"name": attempt, "count": 1, "language": "ar"})).raise_for_status().json()
+                        hits = g.get("results") or []
+                        if hits:
+                            break
                     if not hits:
-                        return f"ما لقيت منطقة باسم «{city_req}» عند خدمة الطقس. جرّب اسمها بشكل تاني، وإذا بدك طقس دمشق قلي «شو الطقس»."
-                    name, lat, lon = hits[0].get("name", city_req), hits[0]["latitude"], hits[0]["longitude"]
-                else:
-                    name, lat, lon = HOME
+                        return f"ما لقيت منطقة باسم «{city_tries[-1]}» عند خدمة الطقس. جرّب اسمها بشكل تاني، وإذا بدك طقس دمشق قلي «شو الطقس»."
+                    name, lat, lon = hits[0].get("name", city_tries[0]), hits[0]["latitude"], hits[0]["longitude"]
                 j = (await c.get(FORECAST, params={
                     "latitude": lat, "longitude": lon, "timezone": "Asia/Damascus", "forecast_days": 2,
                     "current": "temperature_2m,apparent_temperature,weather_code",

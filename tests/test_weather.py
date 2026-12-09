@@ -35,6 +35,48 @@ async def test_unknown_city_is_honest():
     assert "ما لقيت منطقة" in out and "الزبداني" in out
 
 
+async def test_ba_prefix_and_trailing_time_words():
+    import httpx as _h
+
+    from app.weather import Weather, WeatherSkill
+    seen = []
+    def handler(req):
+        seen.append(req.url.params.get("name", ""))
+        if "geocoding" in req.url.host:
+            return _h.Response(200, json=GEO)
+        return _h.Response(200, json=PAYLOAD)
+    out = await WeatherSkill(Weather(_h.AsyncClient(transport=_h.MockTransport(handler)))).try_handle(1, "شو الجو بحلب بكرة؟")
+    assert "بكرا" in out and "حلب" in out and seen[0] == "حلب"
+
+
+async def test_ba_prefix_home_city_skips_geocode():
+    import httpx as _h
+
+    from app.weather import Weather, WeatherSkill
+    calls = []
+    def handler(req):
+        calls.append(req.url.host)
+        return _h.Response(200, json=PAYLOAD)
+    out = await WeatherSkill(Weather(_h.AsyncClient(transport=_h.MockTransport(handler)))).try_handle(1, "شو الطقس بدمشق هلأ؟")
+    assert "دمشق" in out and all("geocoding" not in h for h in calls)
+
+
+async def test_city_fallback_to_unstripped_name():
+    import httpx as _h
+
+    from app.weather import Weather, WeatherSkill
+    tries = []
+    def handler(req):
+        if "geocoding" in req.url.host:
+            tries.append(req.url.params.get("name", ""))
+            if tries[-1] == "بنت جبيل":
+                return _h.Response(200, json={"results": [{"name": "بنت جبيل", "latitude": 33.27, "longitude": 35.43}]})
+            return _h.Response(200, json={"results": []})
+        return _h.Response(200, json=PAYLOAD)
+    out = await WeatherSkill(Weather(_h.AsyncClient(transport=_h.MockTransport(handler)))).try_handle(1, "شو الطقس ببنت جبيل")
+    assert "بنت جبيل" in out and tries == ["بنت جبيل"]
+
+
 async def test_failure_never_invents():
     out = await WeatherSkill(Weather(client(fail=True))).try_handle(1, "شو الطقس؟")
     assert "ما جاوبت" in out and "°" not in out
