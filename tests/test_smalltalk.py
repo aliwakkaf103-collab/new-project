@@ -58,3 +58,39 @@ async def test_bot_webhook_answers_capability_directly():
     th = next(x for x in r.message.handlers if x.callback.__name__ == "text").callback
     await th(Msg(bot=Bot(), chat=SimpleNamespace(id=1), text="شو فيك تساعدني"))
     assert sent and "مشاريعك" in sent[0]
+
+
+def test_latency_recorder_stats():
+    import time
+
+    from app.latency import Latency
+    lat = Latency()
+    assert lat.stats() == {"count": 0}
+    for _ in range(5):
+        t0 = lat.start()
+        time.sleep(0.001)
+        lat.record(t0)
+    s = lat.stats()
+    assert s["count"] == 5 and s["median_ms"] >= 1 and s["p90_ms"] >= s["median_ms"] and s["last_ms"] >= 1
+
+
+async def test_bot_records_reply_duration():
+    from types import SimpleNamespace
+
+    from app.latency import Latency
+    from bots.telegram_bot import build_router
+    sent = []
+
+    class Msg(SimpleNamespace):
+        async def answer(self, t, **k): sent.append(t)
+
+    class Bot:
+        async def send_chat_action(self, *a, **k): return None
+
+    class Asst:
+        async def reply(self, cid, t): return "نص عادي"
+    lat = Latency()
+    r = build_router(Asst(), [1], None, None, object(), None, None, latency=lat)
+    th = next(x for x in r.message.handlers if x.callback.__name__ == "text").callback
+    await th(Msg(bot=Bot(), chat=SimpleNamespace(id=1), text="كيفك"))
+    assert lat.stats()["count"] == 1

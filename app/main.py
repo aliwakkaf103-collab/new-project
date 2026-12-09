@@ -80,7 +80,7 @@ from bots.telegram_bot import build_dispatcher, build_project_dispatcher, make_b
 
 log = logging.getLogger("app")
 
-APP_VERSION = "4.27"  # single source of truth: web router, admin router, and the architecture diagram
+APP_VERSION = "4.28"  # single source of truth: web router, admin router, and the architecture diagram
 
 
 def create_app(settings: Settings | None = None, router: ModelRouter | None = None, bot=None,
@@ -209,6 +209,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
                             analyst=DataAnalyst(router, E2BRunner(s.e2b_api_key)) if s.e2b_api_key else None)
     from app.apkanswer import ApkAnswerSkill
     from app.invites import InviteFlow, InviteSkill, InviteStore
+    from app.latency import Latency
     from app.smalltalk import SmalltalkSkill
     from app.whatsnew import WhatsNewSkill
     invite_store = InviteStore(f"{s.data_dir}/app.db")
@@ -236,10 +237,11 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     from app.reactions import ReactionStore
     reaction_store = ReactionStore(f"{s.data_dir}/app.db")
     from bots.telegram_bot import build_invite_router
+    latency = Latency()
     dp = build_dispatcher(assistant, allow, router.stats,
                           voice_engine,
-                          docs_reader, expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks, webauth, docmaker=docmaker, devagent=devagent, lab=ImageLab(), medialab=MediaLab(), webagent=webagent, vault=vault_store, reactions=reaction_store, approvals=approvals, killswitch=killswitch, quota=quota)
-    dp.include_router(build_invite_router(InviteFlow(invite_store, allow)))  # strangers: only a valid invite code gets an answer
+                          docs_reader, expiry, Images(router), keyflow, actionable, profiles, Digest(router, profiles), ledger, hooks, webauth, docmaker=docmaker, devagent=devagent, lab=ImageLab(), medialab=MediaLab(), webagent=webagent, vault=vault_store, reactions=reaction_store, approvals=approvals, killswitch=killswitch, quota=quota, latency=latency)
+    dp.include_router(build_invite_router(InviteFlow(invite_store, allow)))  # latency wired into the text handler via build_dispatcher  # strangers: only a valid invite code gets an answer
     if bot is None and s.telegram_bot_token:
         bot = make_bot(s.telegram_bot_token)
     pbot = pdp = operator = companion = None
@@ -459,7 +461,7 @@ def create_app(settings: Settings | None = None, router: ModelRouter | None = No
     from app.admin_api import build_admin_router
     app.include_router(build_hooks_router(hooks))
     app.include_router(build_admin_router(s.admin_api_token, assistant, health, router, escalator, version=APP_VERSION, convlog=convlog, allowlist=allow, profiles=profiles,
-                                          companion=companion, operator=operator, memory=memory, reminders_store=reminders.store, prefs=prefs))
+                                          companion=companion, operator=operator, memory=memory, reminders_store=reminders.store, prefs=prefs, latency=latency))
 
     return app
 

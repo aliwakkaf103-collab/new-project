@@ -29,7 +29,7 @@ def extract_token(authorization: str | None, x_admin_token: str | None) -> str:
     return (x_admin_token or "").strip()
 
 
-def build_admin_router(token: str, assistant, health, router, escalator, version: str = "", convlog=None, allowlist=None, profiles=None,
+def build_admin_router(token: str, assistant, health, router, escalator, version: str = "", convlog=None, allowlist=None, profiles=None, latency=None,
                        companion=None, operator=None, memory=None, reminders_store=None, prefs=None) -> APIRouter:
     r = APIRouter(prefix="/admin")
     if token:
@@ -56,7 +56,8 @@ def build_admin_router(token: str, assistant, health, router, escalator, version
             opened = len(escalator.store.list("open")) if escalator else 0
             return {"ok": all(c["ok"] for c in checks), "version": version, "uptime_s": int(time.time() - STARTED),
                     "checks": checks, "usage": router.stats(), "open_capability_requests": opened,
-                    "providers": {k: router.available(k) for k in ("fast", "deep")}}
+                    "providers": {k: router.available(k) for k in ("fast", "deep")},
+                    "reply_ms": latency.stats() if latency else {"count": 0}}
         except Exception as e:
             log.warning("admin status failed: %s", type(e).__name__)
             raise HTTPException(500, "status failed") from None

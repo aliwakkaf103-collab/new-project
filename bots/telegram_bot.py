@@ -93,7 +93,7 @@ async def keep_typing(bot: Any, chat_id: int, stop: asyncio.Event, interval: flo
             pass
 
 
-def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None, reactions=None, approvals=None, killswitch=None, quota=None) -> Router:
+def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None, reactions=None, approvals=None, killswitch=None, quota=None, latency=None) -> Router:
     r = Router()
     allowed = allowed_ids.ids if hasattr(allowed_ids, "ids") else set(allowed_ids)  # live set: whitelist edits apply at once
     admins = getattr(allowed_ids, "admins", set())
@@ -338,6 +338,7 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
             prev = next((x["content"] for x in reversed(getattr(assistant, "_hist", {}).get(m.chat.id, [])) if x.get("role") == "assistant"), "")
             await (speak(m, prev) if prev else m.answer(loc(m, "ما عندي جواب سابق أقرأه، اسألني شي وبجاوبك بالصوت.")))
             return
+        t0 = latency.start() if latency is not None else None
         stop = asyncio.Event()
         task = asyncio.create_task(keep_typing(m.bot, m.chat.id, stop))
         try:
@@ -378,6 +379,8 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
                 await m.answer(visible, reply_markup=kb)
                 return
         voiced = await deliver_text(m, answer)
+        if latency is not None and t0 is not None:
+            latency.record(t0)
         if ledger is not None:
             xf = ledger.take_file(m.chat.id)
             if xf is not None:
@@ -528,9 +531,9 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
     return r
 
 
-def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None, reactions=None, approvals=None, killswitch=None, quota=None) -> Dispatcher:
+def build_dispatcher(assistant: Assistant, allowed_ids: list[int], router_stats=None, voice=None, docs=None, expiry=None, images=None, keyflow=None, actionable=None, profiles=None, digest=None, ledger=None, hooks=None, webauth=None, docmaker=None, devagent=None, lab=None, medialab=None, webagent=None, vault=None, reactions=None, approvals=None, killswitch=None, quota=None, latency=None) -> Dispatcher:
     dp = Dispatcher()
-    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest, ledger, hooks, webauth, docmaker, devagent, lab, medialab, webagent, vault, reactions, approvals, killswitch, quota))
+    dp.include_router(build_router(assistant, allowed_ids, router_stats, voice, docs, expiry, images, keyflow, actionable, profiles, digest, ledger, hooks, webauth, docmaker, devagent, lab, medialab, webagent, vault, reactions, approvals, killswitch, quota, latency))
     return dp
 
 

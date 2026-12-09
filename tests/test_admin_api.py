@@ -121,3 +121,9 @@ def test_probe_models_owner_only_and_reports_each_model():
     assert by["p:good"]["status"] == "works" and by["p:bad"]["status"] == "429"
     assert "quota exceeded" in by["p:bad"]["message"] and j["working"] == 1 and j["total"] == 2
     assert TOKEN not in str(j)
+
+
+def test_status_exposes_reply_time_stats():
+    c = build()
+    r = c.get("/admin/status", headers={"Authorization": f"Bearer {TOKEN}"})
+    assert r.status_code == 200 and r.json()["reply_ms"] == {"count": 0}
