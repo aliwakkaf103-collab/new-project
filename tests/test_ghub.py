@@ -1,3 +1,5 @@
+import pytest
+
 from app.ghub import COMMITS_RE, GHubSkill, GitHubReader
 
 
@@ -76,3 +78,19 @@ async def test_no_repo_configured_stays_silent():
     assert await sk.try_handle(1, "شو آخر الكوميتات؟") is None
     sk2 = GHubSkill(None)
     assert await sk2.try_handle(1, "شو آخر الكوميتات؟") is None
+
+
+@pytest.mark.parametrize("text", [
+    "شو آخر الكوميتات؟", "شو المشاكل المفتوحة؟", "شو الإشوات؟", "شو آخر طلبات السحب؟",
+    "شو آخر ريليز؟", "في issues؟", "شو آخر إصدار من البوت", "ورجيني المشاكل المفتوحة بالمشروع",
+])
+def test_repo_questions_still_detected(text):
+    assert GHubSkill(None)._kind(text) is not None
+
+
+@pytest.mark.parametrize("text", [
+    "شو المشاكل اللي عندي بالشغل", "عندي مشاكل بالنوم", "كيف أحل مشاكل الإنترنت",
+    "شو رأيك بكوميت سيء", "شو آخر إصدار من الآيفون", "طلبات السحب من البنك",
+])
+def test_everyday_words_are_not_github(text):
+    assert GHubSkill(None)._kind(text) is None

@@ -12,10 +12,15 @@ import time
 log = logging.getLogger("ghub")
 API = "https://api.github.com"
 
-COMMITS_RE = re.compile(r"(آخر|اخر|شو)\s*(ال)?كوميتات|commits|كوميت", re.I)
-ISSUES_RE = re.compile(r"(آخر|اخر|شو|المفتوحة)?\s*(ال)?(مشاكل|إشوات|اشوات|issues)\b", re.I)
-PRS_RE = re.compile(r"(آخر|اخر|شو)?\s*(ال)?(طلبات\s*السحب|pull\s*requests?|PRs?)\b", re.I)
-RELEASE_RE = re.compile(r"(آخر|اخر)\s*(ريليز|إصدار|اصدار|release)", re.I)
+# Everyday words (مشاكل, كوميت, طلبات السحب, إصدار) are common outside GitHub: «عندي مشاكل بالنوم», «طلبات السحب من البنك»,
+# «آخر إصدار من الآيفون». So those forms only count at the START of a short ask and with a repo cue; explicit GitHub terms
+# (issues, PRs, commits, ريليز, إشوات) count anywhere in a short message.
+_ASK = r"(?:آخر|اخر|شو|اعرض|ورجيني|وريني|اعطيني|هات)"
+_CTX = r"(?:github|جيتهب|جيت\s*هب|المستودع|الريبو|ريبو|repo|المشروع|الكود|البوت)"
+COMMITS_RE = re.compile(rf"\bcommits\b|^\s*{_ASK}(?:\s+(?:آخر|اخر))?\s*(?:ال)?كوميتات|^\s*{_ASK}[^\n]{{0,30}}{_CTX}[^\n]{{0,15}}كوميت", re.I)
+ISSUES_RE = re.compile(rf"\bissues\b|(?:ال)?(?:إشوات|اشوات)\b|^\s*{_ASK}\s*(?:ال)?مشاكل\s*(?:ال)?مفتوحة|^\s*{_ASK}[^\n]{{0,20}}مشاكل[^\n]{{0,20}}{_CTX}", re.I)
+PRS_RE = re.compile(rf"\bpull\s*requests?\b|\bPRs?\b|^\s*{_ASK}(?:\s+(?:آخر|اخر))?\s*(?:ال)?طلبات\s*السحب\s*[؟?]*$|^\s*{_ASK}[^\n]{{0,20}}{_CTX}[^\n]{{0,15}}طلبات\s*السحب", re.I)
+RELEASE_RE = re.compile(rf"(?:آخر|اخر)\s*(?:ريليز|release)\b|^\s*{_ASK}\s*(?:آخر|اخر)?\s*(?:إصدار|اصدار)[^\n]{{0,25}}{_CTX}", re.I)
 
 
 async def _get(http, url: str, headers: dict) -> tuple[int, object]:
@@ -85,6 +90,8 @@ class GHubSkill:
 
     async def try_handle(self, chat_id: int, text: str) -> str | None:
         if self.reader is None or not self.reader.repo:
+            return None
+        if len(text.split()) > 9:  # a repo question is a short ask, never a paragraph
             return None
         kind = self._kind(text)
         if kind is None:

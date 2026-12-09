@@ -74,3 +74,16 @@ async def test_maker_stages_a_file_per_user_rate_limits_and_fails_warmly():
     assert "بعد شوي" in await m.try_handle(1, "اعمل لي تقرير بملف ورد")
     assert "ما ضبط" in await DocMaker(MR(fail=True)).try_handle(1, "اعمل لي ملف pdf")
     assert await m.try_handle(1, "مرحبا كيفك") is None
+
+
+@pytest.mark.parametrize("t,f", [
+    ("اعمل لي تقرير بالورد", "docx"), ("جهز لي مستند ورد", "docx"), ("اعملي ملف ورد للعقد", "docx"),
+    ("حضرلي عقد ورد", "docx"), ("جهزلي جدول اكسل للمصاريف", "xlsx"), ("اعملّي عرض تقديمي عن الصحة", "pptx")])
+def test_word_means_the_program_only_with_a_document_cue(t, f):
+    assert wanted_format(t) == f
+
+
+@pytest.mark.parametrize("t", ["بدي ورد وشوكولا لأمي", "اكتب لي رسالة لأمي مع باقة ورد", "اشتري ورد لخطيبتي", "بدي أزرع ورد بالبلكون",
+                               "جهز لي ورد وشموع للعشاء", "صمم لي بطاقة ورد", "جهزلي خطة دراسة"])
+def test_flowers_are_not_a_word_document(t):
+    assert wanted_format(t) is None

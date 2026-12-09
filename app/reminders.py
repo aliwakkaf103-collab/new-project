@@ -18,7 +18,8 @@ from app.migrate import add_column_step, durable_connect, migrate, sql_step
 log = logging.getLogger("reminders")
 TZ = ZoneInfo("Asia/Damascus")
 
-TRIGGER = re.compile(r"(ذكّ?رني|ذكرني|فكّ?رني|نبّ?هني|نبهني|اسألني|إسألني|ask\s+me|remind\s+me|wake\s+me)", re.I)
+# The Arabic verbs must start the word (optionally after the و/ف conjunction): «بتذكرني» / «يذكرني» (a song reminds me of...) is not a request.
+TRIGGER = re.compile(r"(?:(?<![ء-ي])|(?<=\s[وف])|(?<=^[وف]))(ذكّ?رني|فكّ?رني|نبّ?هني|اسألني|إسألني)|(ask\s+me|remind\s+me|wake\s+me)", re.I)
 
 CANCEL_REC = re.compile(r"(الغي|ألغي|الغ|وقف|شيل|امسح|cancel|stop)\s*.*(المتكرر|التكرار|الدورية|الأسبوعية|الاسبوعية|recurring)", re.I)
 LIST_REC = re.compile(r"(شو|وين|اعرض|عرض|show|list)\s*.*(المتكررة|الدورية|recurring)", re.I)

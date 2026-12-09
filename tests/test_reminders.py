@@ -1,6 +1,8 @@
 import asyncio
 from datetime import datetime
 
+import pytest
+
 from app.reminders import TZ, ParsedReminder, Reminders, ReminderStore
 
 
@@ -249,3 +251,15 @@ def test_every_phrase_variants():
     assert every_phrase("كل ٣ ساعات")[0] == 180
     assert every_phrase("كل دقيقتين")[0] is None  # under the 5-minute floor: model path
     assert every_phrase("بكرا الصبح")[0] is None
+
+
+@pytest.mark.parametrize("t", ["ذكرني بكرة الساعة 9", "وذكرني بالدواء", "ذكّرني بعد ساعة", "نبهني الساعة 7", "اسألني كل يوم شو أكلت", "يلا ذكرني"])
+def test_reminder_verbs_at_word_start_still_trigger(t):
+    from app.reminders import TRIGGER
+    assert TRIGGER.search(t)
+
+
+@pytest.mark.parametrize("t", ["هالأغنية بتذكرني بأيام الطفولة", "ما بدي أحد يذكرني بالموضوع", "تذكرني بجدي"])
+def test_verbs_inside_another_word_are_not_reminder_requests(t):
+    from app.reminders import TRIGGER
+    assert not TRIGGER.search(t)
