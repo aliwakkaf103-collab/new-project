@@ -44,5 +44,6 @@ The `/model` pick is saved per chat (`app/pinstore.py`): local file, plus Cloudf
 Quiet hours 23:00-07:00 Damascus (`app/quiet.py`, on by default, per user): the bot's own alerts/brief/feeds/expiry are held and sent as one morning digest; Ali's own reminders and anything marked عاجل are never held.
 The router probes models at startup and skips ones whose latest probe says permanently dead (retired/key/bad endpoint/empty) for 30 min; quota (429) is never skipped.
 Invites (`app/invites.py`): owner says «سوي دعوة» -> one-time code (48h, hash stored); invitee sends it, reads the bilingual privacy notice, replies «موافق»/I agree -> joins the allowlist as a normal user. Strangers get silence.
+Image requests in plain speech never need a magic phrase (`app/imgintent.py`): «عطيني صوره الشمس» generates directly, «جبلي صوره فيل من النت» fetches a real licensed photo from Wikimedia Commons (license + source in the caption), and a model promise of a picture is always delivered or admitted failed. The bot never claims it has no internet.
 GitHub Models are off by default (live probe: endpoint answered plain "OK"); set MODEL_GITHUB_FAST/DEEP to retry.
 Admin API (owner token): `/admin/status`, `/admin/ask`, `/admin/probe-models`.
