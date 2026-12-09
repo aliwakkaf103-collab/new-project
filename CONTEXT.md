@@ -66,5 +66,6 @@ v4.41: exchange rates via keyless open.er-api (app/rates.py, item 8.3.4): USD/EU
 v4.42: live fix - Wikipedia client sends a descriptive User-Agent (Wikimedia 403s the default httpx UA); test locks it. 8.3.4 rates flipped to done per main's live verification.
 v4.43: Hijri date via keyless Aladhan gToH (app/hijri.py, item 8.3.5): Gregorian from the Damascus clock plus real Hijri, history questions left to wiki, honest partial answer on service failure, Arabizi works.
 v4.44: morning brief (6.1.5) now opens with real weather and real prayer times, both isolated sections like the rest (failure is named, brief still sends).
+v4.45: Qibla direction via keyless Aladhan (app/qibla.py, item 8.3.6): real bearing from Damascus with compass hint; time phrases like «قبل ساعة» pass through. Side fix: wiki «من هو/هي» now word-bounded («من هون» no longer claimed).
 GitHub Models are off by default (live probe: endpoint answered plain "OK"); set MODEL_GITHUB_FAST/DEEP to retry.
 Admin API (owner token): `/admin/status`, `/admin/ask`, `/admin/probe-models`.
