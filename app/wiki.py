@@ -16,6 +16,11 @@ TOPIC = re.compile(r"(?:معلومات\s+عن|شو\s+يعني|من\s+هو|من\s
 _SELF = re.compile(r"صانعك|خالقك|منشئك|مبرمجك|كورونا|البوت|انت\b|إنت\b|حالك|اسمك")
 
 API = "https://{lang}.wikipedia.org/w/api.php"
+UA = "KoronaBot/4.42 (https://github.com/aliwakkaf103-collab/new-project)"  # Wikimedia 403s the default httpx UA; a descriptive UA is required
+
+
+def default_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=10.0, headers={"User-Agent": UA})
 _PARAMS = {"action": "query", "format": "json", "prop": "extracts", "exintro": "1", "explaintext": "1",
            "exchars": "700", "redirects": "1", "generator": "search", "gsrlimit": "1", "gsrnamespace": "0"}
 
@@ -43,7 +48,7 @@ class Wiki:
         if not topic or len(topic) > 60:
             return "قلي شو الموضوع بالضبط وبجيبك ملخصه من ويكيبيديا، مثلا «معلومات عن دمشق»."
         try:
-            async with (self._client or httpx.AsyncClient(timeout=10.0)) as c:
+            async with (self._client or default_client()) as c:
                 hit = await self._fetch(c, "ar", topic)
                 lang = "العربية"
                 if hit is None:

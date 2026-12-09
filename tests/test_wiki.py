@@ -1,6 +1,6 @@
 import httpx
 
-from app.wiki import Wiki, WikiSkill
+from app.wiki import Wiki, WikiSkill, default_client
 
 AR = {"query": {"pages": {"1": {"title": "دمشق", "extract": "دمشق عاصمة سوريا. وهي من أقدم المدن المأهولة في العالم."}}}}
 EN = {"query": {"pages": {"2": {"title": "Ibn Khaldun", "extract": "Ibn Khaldun was an Arab historian and scholar. He wrote the Muqaddimah."}}}}
@@ -18,6 +18,11 @@ def client(ar=AR, en=EN, fail=False):
 
 def skill(**kw):
     return WikiSkill(Wiki(client(**kw)))
+
+
+async def test_default_client_sends_descriptive_user_agent():
+    # Wikimedia 403s httpx's default UA on production; the default client must carry ours
+    assert default_client().headers["user-agent"].startswith("KoronaBot/")
 
 
 async def test_arabic_summary():
