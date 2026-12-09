@@ -31,6 +31,7 @@ from app.capabilities import (
 from app.conversation import LENGTH_RULES, with_reply_context
 from app.digest import FWD_PREFIX
 from app.guard import NO_PROMISE, clean_script, has_promise, strip_opener, strip_promise_sentences
+from app.langdetect import hint_for
 from app.memory import LongMemory
 from app.persona import GENERIC_PERSONA
 from app.textlab import (
@@ -243,6 +244,8 @@ class Assistant:
         if bn:
             base += f"\nالمستخدم سمّاك «{bn}»: هذا اسمك عنده، استعمله إذا عرّفت عن نفسك أو سألك عن اسمك."
         system = base + f"\nتاريخ اليوم: {datetime.now(ZoneInfo('Asia/Damascus')):%Y-%m-%d}."
+        if not fwd and (lang_hint := hint_for(text)):  # reply style follows how Ali wrote (English / Arabizi / formal Arabic)
+            system += "\n" + lang_hint
         if self.prefs:
             rule = LENGTH_RULES.get(self.prefs.get(chat_id)["length"])
             if rule:
