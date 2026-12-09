@@ -75,5 +75,6 @@ v4.50: «شو أقرب موعد» (item 11.2.6) answers the next upcoming event 
 v4.51: sunrise/sunset questions (item 8.3.10) answered from the same keyless Aladhan feed via app/sun.py, SunSkill right after PrayerSkill, one or both times with remaining-time for today.
 v4.52: incident questions by fingerprint are answered only from the stored op_errors record (Operator.incident_answer, wired in projectbot before the model); unknown fingerprint plus incident-flavored question gets an honest not-recorded line. Fixes the confabulation reported by the deploy lead.
 v4.53: «مواعيد الأسبوع» (item 11.2.7) lists the next 7 days of events from the live calendar grouped by day with relative labels, same encrypted tokens and calm 401 handling.
+v4.54: Islamic occasion questions (item 8.3.11) answered from the same keyless Aladhan gToH holidays field via app/occasions.py, OccasionsSkill right after HijriSkill, honest no-occasion line with the real hijri date.
 GitHub Models are off by default (live probe: endpoint answered plain "OK"); set MODEL_GITHUB_FAST/DEEP to retry.
 Admin API (owner token): `/admin/status`, `/admin/ask`, `/admin/probe-models`.
