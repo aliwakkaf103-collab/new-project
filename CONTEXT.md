@@ -40,4 +40,5 @@ Quota gate per user with a friendly "free tier busy" message; quiet hours 23:00-
 `app/` server and skills (`app/brain/` router, assistant, picker), `bots/` Telegram, `tests/`, `docs/` plan, architecture, worklog, `scripts/` doc builders, `.github/workflows/ci.yml`.
 «شو النموذج اللي جاوب» shows the router trace (who was tried first, why they failed, which are resting).
 Reply language follows how Ali writes (`app/langdetect.py`): English in, English out; Arabizi in, Arabic script out; formal Arabic in, simple Syrian out.
+The `/model` pick is saved per chat (`app/pinstore.py`): local file, plus Cloudflare D1 when the durable store is on.
 Admin API (owner token): `/admin/status`, `/admin/ask`, `/admin/probe-models`.
