@@ -45,5 +45,6 @@ Quiet hours 23:00-07:00 Damascus (`app/quiet.py`, on by default, per user): the 
 The router probes models at startup and skips ones whose latest probe says permanently dead (retired/key/bad endpoint/empty) for 30 min; quota (429) is never skipped.
 Invites (`app/invites.py`): owner says «سوي دعوة» -> one-time code (48h, hash stored); invitee sends it, reads the bilingual privacy notice, replies «موافق»/I agree -> joins the allowlist as a normal user. Strangers get silence.
 Image requests in plain speech never need a magic phrase (`app/imgintent.py`): «عطيني صوره الشمس» generates directly, «جبلي صوره فيل من النت» fetches a real licensed photo from Wikimedia Commons (license + source in the caption), and a model promise of a picture is always delivered or admitted failed. The bot never claims it has no internet.
+APK requests get one decisive honest line (`app/apkanswer.py`): no APK is built here, closest real deliverable is a single web file plus the two free pwabuilder.com steps; an اكس أو ask actually receives xo.html, a complete phone-browser game.
 GitHub Models are off by default (live probe: endpoint answered plain "OK"); set MODEL_GITHUB_FAST/DEEP to retry.
 Admin API (owner token): `/admin/status`, `/admin/ask`, `/admin/probe-models`.
