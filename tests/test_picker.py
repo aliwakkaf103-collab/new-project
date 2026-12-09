@@ -250,3 +250,16 @@ def test_github_models_are_off_by_default_and_env_can_turn_them_back_on():
     assert any(c.provider == "gemini" for c in chains["fast"])
     on = build_chains(Settings(**base, model_github_fast="openai/openai/gpt-4.1-mini"))
     assert [c.key for c in on["fast"] if c.provider == "github"] == ["github:openai/openai/gpt-4.1-mini"]
+
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("t", ["النماذج", "شو النماذج", "شو النماذج المتاحة", "اعرض النماذج", "نماذجك", "models", "list models", "available models?", "ايش النماذج الشغالة؟"])
+def test_natural_aliases_open_the_model_list(t):
+    assert parse(t).kind == "list"
+
+
+@pytest.mark.parametrize("t", ["نماذج امتحانات للصف التاسع", "شو النماذج الرياضية الحديثة", "بدي نماذج عن الذكاء الاصطناعي", "models of cars", "النماذج المتاحة بالمشروع الفلاني", "رجع النماذج"])
+def test_model_words_inside_normal_chat_do_not_open_the_list(t):
+    assert parse(t) is None or parse(t).kind != "list"

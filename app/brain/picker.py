@@ -15,6 +15,8 @@ from dataclasses import dataclass
 CMD = re.compile(r"^/model(?:@\w+)?\s*(.*)$", re.S | re.I)
 AR_SET = re.compile(r"^(?:جاوبني|جاوب|استخدم|اشتغل|خلي\s*الرد)\s*(?:ب|بـ)?\s*(?:ال)?نموذج\s+([^\s:：]+(?:[ \-][^\s:：]+)?)\s*(?:[:：]\s*(.+))?$", re.S)
 AR_AUTO = re.compile(r"^(?:رجع|ارجع|خلي|رجّع)\w*\s*(?:ال)?(?:نموذج\s*)?(?:ع\s*|على\s*)?تلقائي|^نموذج\s*تلقائي", re.S)
+# natural ways to ask for the list (anchored: the whole message is the ask, so «نماذج امتحانات» or «شو النماذج الرياضية» stay normal chat)
+AR_LIST = re.compile(r"^(?:شو|ايش|اعرض|ورجيني|وريني|هات|عرض|اي|أي)?\s*(?:هي\s*)?(?:ال)?نماذج(?:ك|ي)?(?:\s+(?:ال)?(?:متاح[ةه]|شغال[ةه]|عندك|الموجود[ةه]))?\s*[؟?!.]*$|^(?:list\s+)?(?:available\s+)?models\s*[?!.]*$", re.I)
 AR_WHO = re.compile(r"(?:شو|أي|اي|مين)\s*(?:هو\s*)?(?:ال)?نموذج\s*(?:اللي|الي|يلي)?\s*(?:جاوب|رد|استخدمت|استخدمته)|which\s+model", re.I)
 
 
@@ -40,6 +42,8 @@ def parse(text: str) -> Cmd | None:
         return Cmd("who")
     if AR_AUTO.search(t):
         return Cmd("auto")
+    if AR_LIST.match(t.replace("ة", "ه")):
+        return Cmd("list")
     m = AR_SET.match(t)
     if m:
         alias, rest = m.group(1).strip(), (m.group(2) or "").strip()
