@@ -67,5 +67,6 @@ v4.42: live fix - Wikipedia client sends a descriptive User-Agent (Wikimedia 403
 v4.43: Hijri date via keyless Aladhan gToH (app/hijri.py, item 8.3.5): Gregorian from the Damascus clock plus real Hijri, history questions left to wiki, honest partial answer on service failure, Arabizi works.
 v4.44: morning brief (6.1.5) now opens with real weather and real prayer times, both isolated sections like the rest (failure is named, brief still sends).
 v4.45: Qibla direction via keyless Aladhan (app/qibla.py, item 8.3.6): real bearing from Damascus with compass hint; time phrases like «قبل ساعة» pass through. Side fix: wiki «من هو/هي» now word-bounded («من هون» no longer claimed).
+v4.46: opt-in rain alerts via Open-Meteo (app/rainwatch.py, item 8.3.7): «نبّهني عالمطر» subscribes to one evening check; warns only on likely rain tomorrow, dry days stay silent, quiet/focus gated like the brief.
 GitHub Models are off by default (live probe: endpoint answered plain "OK"); set MODEL_GITHUB_FAST/DEEP to retry.
 Admin API (owner token): `/admin/status`, `/admin/ask`, `/admin/probe-models`.
