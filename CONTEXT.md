@@ -59,5 +59,6 @@ Bot-directed source questions («من وين عرفت إنك شاطر؟») stay 
 
 - Weather (app/weather.py, 8.3.1): Open-Meteo, keyless; deterministic claim, the model never sees weather questions; new fixed-host HTTP modules must join tests/test_egress_ci.py REVIEWED like this one.
 
+v4.39: prayer times via keyless Aladhan (app/prayer.py, item 8.3.2): full day/tomorrow listing for Damascus or one prayer with remaining time; honest failure; Arabizi works.
 GitHub Models are off by default (live probe: endpoint answered plain "OK"); set MODEL_GITHUB_FAST/DEEP to retry.
 Admin API (owner token): `/admin/status`, `/admin/ask`, `/admin/probe-models`.
