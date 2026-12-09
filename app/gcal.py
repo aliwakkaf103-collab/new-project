@@ -27,6 +27,7 @@ STATE_TTL = 600
 LINK_RE = re.compile(r"^(?:اربط|ربط)\s+(?:لي\s+)?(?:ال)?(?:تقويم|كالندر)ي?(?:\s+(?:تبعي|مالي|حقي|جوجل))?(?:\s+جوجل)?\s*[.!؟?]*$|^اربط\s+جوجل\s+كالندر\s*[.!؟?]*$")
 LIST_RE = re.compile(r"^(شو عندي (اليوم|بكرا|بكرة)|مواعيدي( اليوم| بكرا| بكرة)?|التقويم|جلساتي (اليوم|بكرا))\s*[؟?]*$")
 NEXT_RE = re.compile(r"^(أقرب موعد|شو أقرب موعد|متى أقرب موعد|متى أقرب شي|أقرب شي عندي|شو الجاي بالتقويم)\s*[؟?]*$")
+WEEK_RE = re.compile(r"^(مواعيد (الأسبوع|هالأسبوع)|مواعيدي (هالأسبوع|الأسبوع)|شو عندي (هالأسبوع|الأسبوع)|جدول (الأسبوع|هالأسبوع)|برنامج (الأسبوع|هالأسبوع)|أسبوعي|شو عندي هالجمعة)\s*[؟?]*$")
 DROP_RE = re.compile(r"^(افصل التقويم|الغي ربط التقويم|ألغِ ربط التقويم|احذف ربط التقويم)\s*[.!؟?]*$")
 
 
@@ -222,6 +223,43 @@ class GoogleCalendar(GoogleService):
         when = f"{label} الساعة {start[11:16]}" if "T" in start else f"{label} (طوال اليوم)"
         return f"أقرب موعد جاي: «{title}» {when} (قراءة بس، من تقويمك)."
 
+    async def week(self, chat_id: int) -> str:
+        access = await self._fresh_access(chat_id)
+        if not access:
+            return "تقويمك مو مربوط (أو انقطع الربط). ابعت «اربط التقويم» وبرجعلك رابط ربط للقراءة بس."
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        params = {"timeMin": start.isoformat(), "timeMax": (start + timedelta(days=7)).isoformat(),
+                  "singleEvents": "true", "orderBy": "startTime", "maxResults": "30"}
+        status, body = await _get(EVENTS_URL, access, params)
+        if status in (401, 403):
+            self.store.drop(chat_id, self.SERVICE)
+            return "جوجل سحبت الإذن (أو انتهى). ابعت «اربط التقويم» لنربطه من جديد."
+        if status != 200:
+            return f"ما قدرت أقرأ التقويم هلق (خطأ {status}). بجرب بعدين."
+        items = body.get("items") or []
+        if not items:
+            return "ما في أي موعد بالأسبوع الجاي بتقويمك."
+        days: dict[str, list[str]] = {}
+        for ev in items:
+            s = (ev.get("start") or {}).get("dateTime") or (ev.get("start") or {}).get("date") or ""
+            if not s:
+                continue
+            when = s[11:16] if "T" in s else "طوال اليوم"
+            title = (ev.get("summary") or "(بلا عنوان)")[:60]
+            days.setdefault(s[:10], []).append(f"- {when}: «{title}»")
+        if not days:
+            return "ما في أي موعد بالأسبوع الجاي بتقويمك."
+        out = []
+        for key in sorted(days)[:7]:
+            delta = (datetime.fromisoformat(key).date() - now.date()).days
+            label = {0: "اليوم", 1: "بكرا", 2: "بعد بكرا"}.get(delta, f"{int(key[8:10])}/{int(key[5:7])}")
+            chunk = days[key][:5]
+            extra = f"\n…و{len(days[key]) - 5} غيرها." if len(days[key]) > 5 else ""
+            out.append(label + ":\n" + "\n".join(chunk) + extra)
+        return "مواعيدك هالأسبوع (قراءة بس، من تقويمك):\n\n" + "\n\n".join(out)
+
 
 class CalendarSkill:
     def __init__(self, cal: GoogleCalendar | None):
@@ -245,6 +283,10 @@ class CalendarSkill:
             if not self.cal or not self.cal.enabled:
                 return "قراءة التقويم لسا ما اشتغلت عندي. سجّلتها وبخبرك أول ما تجهز — بدك شي تاني؟"
             return await self.cal.next_event(chat_id)
+        if WEEK_RE.match(t):
+            if not self.cal or not self.cal.enabled:
+                return "قراءة التقويم لسا ما اشتغلت عندي. سجّلتها وبخبرك أول ما تجهز — بدك شي تاني؟"
+            return await self.cal.week(chat_id)
         m = LIST_RE.match(t)
         if m:
             if not self.cal or not self.cal.enabled:

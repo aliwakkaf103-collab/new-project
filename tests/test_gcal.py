@@ -157,3 +157,39 @@ async def test_real_skill_order_desktop_then_calendar(tmp_path):
         if out is not None:
             break
     assert "accounts.google.com" in out and "desktop_agent" not in out
+
+
+async def test_week_groups_by_day(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    d0 = now.strftime("%Y-%m-%d")
+    d1 = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+    d3 = (now + timedelta(days=3)).strftime("%Y-%m-%d")
+    async def fake_get(url, token, params):
+        assert params["maxResults"] == "30"
+        return 200, {"items": [
+            {"summary": "اجتماع أهل", "start": {"dateTime": f"{d0}T16:00:00Z"}},
+            {"summary": "صف تحضيري", "start": {"dateTime": f"{d1}T09:00:00Z"}},
+            {"summary": "رحلة مدرسية", "start": {"date": d3}},
+        ]}
+    monkeypatch.setattr(gcal, "_get", fake_get)
+    store = mk()
+    store.put(7, "calendar", "a", "r", time.time() + 600)
+    cal = GoogleCalendar(store, "cid", "sec", "https://x/cb")
+    out = await cal.week(7)
+    assert "اليوم:" in out and "16:00: «اجتماع أهل»" in out
+    assert "بكرا:" in out and "09:00: «صف تحضيري»" in out
+    assert "طوال اليوم: «رحلة مدرسية»" in out
+    out2 = await CalendarSkill(cal).try_handle(7, "شو عندي هالأسبوع؟")
+    assert "مواعيدك هالأسبوع" in out2
+
+
+async def test_week_empty_and_unlinked(monkeypatch):
+    async def fake_get(url, token, params):
+        return 200, {"items": []}
+    monkeypatch.setattr(gcal, "_get", fake_get)
+    store = mk()
+    store.put(7, "calendar", "a", "r", time.time() + 600)
+    cal = GoogleCalendar(store, "cid", "sec", "https://x/cb")
+    assert "ما في أي موعد بالأسبوع" in await cal.week(7)
+    assert "مو مربوط" in await cal.week(9)

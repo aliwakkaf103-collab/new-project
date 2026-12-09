@@ -36,7 +36,7 @@ def claims(t: str) -> set[str]:
                      ("gmail.wait_them", gmail.WAIT_THEM_RE), ("gmail.read", gmail.READ_RE), ("gmail.link", gmail.LINK_RE),
                      ("gcal.list", gc.LIST_RE), ("gdrive.list", gdrive.LIST_RE), ("gdrive.search", gdrive.SEARCH_RE),
                      ("memory.show", memory_cmds.SHOW), ("memory.source", memory_cmds.SOURCE), ("memory.forget", memory_cmds.FORGET),
-                     ("audit", act._AUDIT_ASK), ("audit.what", act._WHAT_ASK), ("weather", weather.ASK), ("prayer", prayer.ASK), ("wiki", wiki.ASK), ("rates", rates.ASK), ("hijri", hijri.ASK), ("qibla", qibla.ASK), ("rain", rainwatch.SUB_RE), ("quran", quran.ASK), ("convert", convert.CLAIM), ("gcal.next", gc.NEXT_RE), ("sun", sun.ASK)):
+                     ("audit", act._AUDIT_ASK), ("audit.what", act._WHAT_ASK), ("weather", weather.ASK), ("prayer", prayer.ASK), ("wiki", wiki.ASK), ("rates", rates.ASK), ("hijri", hijri.ASK), ("qibla", qibla.ASK), ("rain", rainwatch.SUB_RE), ("quran", quran.ASK), ("convert", convert.CLAIM), ("gcal.next", gc.NEXT_RE), ("gcal.week", gc.WEEK_RE), ("sun", sun.ASK)):
         if any(rx.match(f) for f in forms):
             out.add(name)
     if docmaker.wanted_format(t):
@@ -86,6 +86,8 @@ CASES = [
     ("وين القبلة من هون", {"qibla"}),
     ("نبّهني عالمطر", {"rain", "reminder"}),  # co-claim: the rain pre-skill runs before the loose reminder search in production
     ("شو أقرب موعد", {"gcal.next"}),
+    ("مواعيد الأسبوع", {"gcal.week"}),
+    ("شو عندي هالأسبوع", {"gcal.week"}),
     ("متى الشروق", {"sun"}),
     ("متى بتغيب الشمس بكرا", {"sun"}),
     ("آية اليوم", {"quran"}),
