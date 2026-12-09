@@ -177,3 +177,39 @@ async def test_compare_skill_trigger_and_failure():
         async def complete(self, *a, **kw): raise OSError("down")
     reader.router = Boom()
     assert "ما قدرت أقارن هلق" in await skill.try_handle(7, "قارن الملفات")  # honest failure, buffer kept
+
+
+async def test_video_and_audio_go_native_with_summary_default():
+    import io as _io
+
+    from app.docs import VIDEO_SUMMARY_ASK
+    from bots.telegram_bot import build_router
+    sent, seen = [], []
+
+    class Bot:
+        async def download(self, f): return _io.BytesIO(b"vid")
+
+    class Msg(SimpleNamespace):
+        async def answer(self, t, **k): sent.append(t)
+
+    class Docs:
+        async def read(self, data, name, mime, cap, chat_id=None):
+            seen.append((name, mime, cap))
+            return "ok"
+    r = build_router(object(), [1], None, None, Docs())
+    h = next(x for x in r.message.handlers if x.callback.__name__ == "on_file").callback
+    base = dict(bot=Bot(), chat=SimpleNamespace(id=1), caption=None, document=None, photo=None)
+    await h(Msg(**base, video=SimpleNamespace(file_name=None, mime_type="video/mp4", file_size=10), video_note=None, audio=None))
+    await h(Msg(**base, video=None, video_note=None, audio=SimpleNamespace(file_name="a.mp3", mime_type="audio/mpeg", file_size=10)))
+    assert seen[0] == ("video.mp4", "video/mp4", VIDEO_SUMMARY_ASK)
+    assert seen[1][0] == "a.mp3" and seen[1][2] == ""
+
+
+async def test_docreader_sends_video_natively():
+    calls = []
+
+    async def native(data, mime, prompt, key, model):
+        calls.append(mime)
+        return "ملخص"
+    out = await DocReader(Router(), "k", native_fn=native).read(b"x", "v.mp4", "video/mp4", "لخص")
+    assert out == "ملخص" and calls == ["video/mp4"]

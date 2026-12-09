@@ -420,7 +420,7 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
                 await send_exact_copy(m, answer)
         await maybe_sample(m)
 
-    @r.message(F.document | F.photo)
+    @r.message(F.document | F.photo | F.video | F.video_note | F.audio)
     async def on_file(m: Message):
         seen(m)
         if await killed(m):
@@ -442,8 +442,14 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
         stop = asyncio.Event()
         task = asyncio.create_task(keep_typing(m.bot, m.chat.id, stop))
         try:
+            vid = getattr(m, "video", None) or getattr(m, "video_note", None)
+            aud = getattr(m, "audio", None)
             if m.document:
                 f, name, mime = m.document, m.document.file_name or "file", m.document.mime_type
+            elif vid or aud:  # 13.3.1: Telegram video / round video / audio sent as media, not as a document
+                f = vid or aud
+                name = getattr(f, "file_name", None) or ("video.mp4" if vid else "audio.mp3")
+                mime = getattr(f, "mime_type", None) or ("video/mp4" if vid else "audio/mpeg")
             else:
                 f, name, mime = m.photo[-1], "photo.jpg", "image/jpeg"
             if (f.file_size or 0) > 19 * 1024 * 1024:
@@ -482,9 +488,10 @@ def build_router(assistant: Assistant, allowed_ids: list[int], router_stats=None
                     _note(f"سجّل مستند «{name}» عند المؤقّتات: {answer[:200]}")
                 else:
                     on = ledger is not None and ledger.active(m.chat.id)
+                    from app.docs import VIDEO_SUMMARY_ASK
                     from app.ledger import EXTRACT_NOTE
                     from app.snapshot import DEFAULT_SNAP_PROMPT
-                    base = m.caption or (DEFAULT_SNAP_PROMPT if (mime or "").startswith("image/") else "")
+                    base = m.caption or (DEFAULT_SNAP_PROMPT if (mime or "").startswith("image/") else VIDEO_SUMMARY_ASK if (mime or "").startswith("video/") else "")
                     answer = await docs.read(buf.read(), name, mime, base + (EXTRACT_NOTE if on else ""), chat_id=m.chat.id)
                     if on:
                         answer += await ledger.offer(m.chat.id, answer)

@@ -91,13 +91,16 @@ async def run(data: bytes, filename: str, caption: str) -> tuple[list[tuple[byte
     """-> ([(bytes, filename)], note). Empty files list means the note alone is the answer."""
     if len(data) > MAX_BYTES:
         return [], "الملف أكبر من 45 ميغا، ما قدرت أعالجه. جرب ملفا أقصر."
+    is_video = filename.lower().endswith((".mp4", ".mkv", ".webm", ".mov", ".avi"))
+    fm0 = FMT.search(caption)
+    if fm0 and not COMPRESS.search(caption) and _compress_or_convert(is_video, fm0.group(1).lower())[0] is None:
+        return [], "الصيغة هاي ما بحولها من هالنوع من الملفات (الفيديو لـ mp4/webm، والصوت لـ wav/ogg/mp3). قولي الصيغة المطلوبة."
     if shutil.which("ffmpeg") is None:
         if re.search(r"بيانات|معلومات|التاقات|الوسوم", caption):
             pass  # tags come from mutagen alone
         else:
             return [], ("أدوات الوسائط (ffmpeg) لسا مو موجودة بالنسخة المنشورة، فما قدرت نفّذ التحويل. "
                         "سجّلتها: أول ما تنضاف بترجع بتشتغل لحالها. هلق بقدر أعرضلك بيانات الملف إذا بدك.")
-    is_video = filename.lower().endswith((".mp4", ".mkv", ".webm", ".mov", ".avi"))
     with tempfile.TemporaryDirectory() as td:
         src = str(Path(td) / ("src" + Path(filename).suffix[:8]))
         Path(src).write_bytes(data)
