@@ -57,5 +57,7 @@ Bot-directed source questions («من وين عرفت إنك شاطر؟») stay 
 
 - Dialect glossary (app/dialect.py, 3.2.3): covers every Levantine word langdetect keys on; extend GLOSSARY when LEVANT gains a word.
 
+- Weather (app/weather.py, 8.3.1): Open-Meteo, keyless; deterministic claim, the model never sees weather questions; new fixed-host HTTP modules must join tests/test_egress_ci.py REVIEWED like this one.
+
 GitHub Models are off by default (live probe: endpoint answered plain "OK"); set MODEL_GITHUB_FAST/DEEP to retry.
 Admin API (owner token): `/admin/status`, `/admin/ask`, `/admin/probe-models`.
