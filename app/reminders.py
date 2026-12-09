@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
+from app.arabizi import candidates as _ar_cands
 from app.conversation import normalize_ar
 from app.migrate import add_column_step, durable_connect, migrate, sql_step
 
@@ -23,6 +24,18 @@ TRIGGER = re.compile(r"(?:(?<![ء-ي])|(?<=\s[وف])|(?<=^[وف]))(ذكّ?رني
 
 CANCEL_REC = re.compile(r"(الغي|ألغي|الغ|وقف|شيل|امسح|cancel|stop)\s*.*(المتكرر|التكرار|الدورية|الأسبوعية|الاسبوعية|recurring)", re.I)
 LIST_REC = re.compile(r"(شو|وين|اعرض|عرض|show|list)\s*.*(المتكررة|الدورية|recurring)", re.I)
+
+def _rx_search(rx, text: str):
+    """Regex on the text as written, then on Arabizi variants (matching only; parsing keeps the original)."""
+    m = rx.search(text)
+    if m:
+        return m
+    for cand in _ar_cands(text):
+        m = rx.search(cand)
+        if m:
+            return m
+    return None
+
 
 CLARIFY_TASK = "ذكّرك بشو يا علي؟ احكيلي شو بدك ياني فكّرك فيه وبحطه فورا."
 # Time-only words: a message that is trigger + these and nothing else is a BARE reminder request.
@@ -281,14 +294,14 @@ class Reminders:
         self.store, self.router, self.clock = store, router, clock
 
     def looks_like_reminder(self, text: str) -> bool:
-        return bool(TRIGGER.search(text))
+        return bool(_rx_search(TRIGGER, text))
 
     async def try_handle(self, chat_id: int, text: str) -> str | None:
         """Returns the confirmation text if this message was a reminder, else None."""
-        if CANCEL_REC.search(text):
+        if _rx_search(CANCEL_REC, text):
             n = self.store.cancel_recurring(chat_id)
             return f"ألغيت {n} تذكير متكرر." if n else "ما في تذكيرات متكررة شغالة."
-        if LIST_REC.search(text):
+        if _rx_search(LIST_REC, text):
             rows = self.store.recurring(chat_id)
             if not rows:
                 return "ما في تذكيرات متكررة شغالة."
@@ -306,7 +319,7 @@ class Reminders:
             # nothing fired recently: fall through, the normal path asks what to remind
         if not self.looks_like_reminder(text):
             return None
-        if bare_reminder(text):  # no model call, no invented task: ask what to remind
+        if bare_reminder(text) or any(bare_reminder(v) for v in _ar_cands(text)):  # no model call, no invented task: ask what to remind
             return CLARIFY_TASK
         mins, span = every_phrase(text)  # deterministic: intervals never touch the model or the one-shot parser
         if mins is not None:

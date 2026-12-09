@@ -17,7 +17,7 @@ _DIGRAPHS = {"sh": "ش", "kh": "خ", "gh": "غ", "ch": "تش", "th": "ث", "dh":
 _DIGITS = {"2": "ء", "3": "ع", "5": "خ", "6": "ط", "7": "ح", "8": "غ"}
 _FIXED = {"a": "ا", "b": "ب", "f": "ف", "g": "ج", "i": "ي", "j": "ج", "k": "ك", "l": "ل", "m": "م", "n": "ن",
           "o": "و", "p": "ب", "q": "ق", "r": "ر", "u": "و", "v": "ف", "w": "و", "x": "كس", "y": "ي"}
-_FORK = {"s": ("س", "ص"), "h": ("ه", "ح"), "t": ("ت", "ط"), "d": ("د", "ض"), "z": ("ز", "ظ")}
+_FORK = {"s": ("س", "ص"), "h": ("ه", "ح"), "t": ("ت", "ط"), "d": ("د", "ض"), "z": ("ز", "ذ", "ظ")}  # Levantine z is usually ز, then ذ (zakkerni = ذكرني), ظ rare
 MAX_FORKS_PER_TOKEN = 3
 MAX_VARIANTS = 96
 _WORD = re.compile(r"[a-z0-9]+")
@@ -64,6 +64,11 @@ def _token_variants(tok: str) -> list[str]:
         if ch == "e":
             units.append(("ي", "ه") if last else (("ي", "") if forks < MAX_FORKS_PER_TOKEN else ("ي",)))
             forks += 0 if last else 1
+            i += 1
+            continue
+        if ch == "o" and not last and forks < MAX_FORKS_PER_TOKEN:  # medial o: usually و (سورا), sometimes dropped (bokra = بكرا)
+            units.append(("و", ""))
+            forks += 1
             i += 1
             continue
         if ch == "a":

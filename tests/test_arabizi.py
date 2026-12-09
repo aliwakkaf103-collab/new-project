@@ -99,3 +99,28 @@ def test_volatile_gate_catches_arabizi_fresh_asks():
     from app.brain.assistant import _volatile_hit
     assert _volatile_hit("kam 3adeel l dollar l yom") and _volatile_hit("shu a5bar l match")
     assert _volatile_hit("شو سعر الذهب اليوم") and not _volatile_hit("7ikili 2isa 7ilwe") and not _volatile_hit("show me a picture of a cat")
+
+
+async def test_reminders_gate_understands_arabizi_but_parses_original():
+    from datetime import datetime
+
+    from app.reminders import CLARIFY_TASK, TZ, ParsedReminder, Reminders, ReminderStore
+    now = datetime(2026, 12, 7, 18, 0, tzinfo=TZ).timestamp()
+
+    class R:
+        async def complete_structured(self, messages, response_model, kind="fast", **kw):
+            self.user_text = messages[-1]["content"]
+            return ParsedReminder(is_reminder=True, task="اتصل ع الدكتور", due_iso="2026-12-08T09:00:00+03:00")
+
+    r = Reminders(ReminderStore(), R(), clock=lambda: now)
+    out = await r.try_handle(1, "zakkerni bokra asel 3a l doctor")
+    assert out and "ذكّرك" in out
+    assert r.router.user_text == "zakkerni bokra asel 3a l doctor"  # the model parser sees the original, never a variant
+
+    class NoCall:
+        async def complete_structured(self, *a, **k):
+            raise AssertionError("model must not run for a bare Arabizi reminder")
+
+    r2 = Reminders(ReminderStore(), NoCall(), clock=lambda: now)
+    assert await r2.try_handle(1, "zakkerni bokra") == CLARIFY_TASK
+    assert await r2.try_handle(1, "shu a5bar l match") is None  # not a reminder: no gate, no model
