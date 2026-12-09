@@ -66,3 +66,36 @@ async def test_apk_answer_understands_arabizi():
 def test_original_text_is_never_rewritten():
     from app.imgintent import classify
     assert classify("3tini soura l shams") == ("generate", "الشمس")  # subject in Arabic for the search query
+
+
+def test_doubled_letters_and_final_ya_readings():
+    assert "شو بتعرف عني" in candidates("shu bt3ref 3anne")  # doubled n is emphasis
+    assert any(v.startswith("انس") for v in candidates("insa l ahwe"))  # initial i reads as alef, final a can be ى
+
+
+class _Mem:
+    def __init__(self): self.forgotten = []
+    async def list_all(self, chat_id): return [{"memory": "بيحب القهوة السادة", "created_at": "2026-01-01"}]
+    async def forget(self, q, chat_id):
+        self.forgotten.append(q)
+        return [q]
+    async def forget_all(self, chat_id): return 2
+    async def dedupe_exact(self, chat_id): return 0
+    async def sources(self, q, chat_id): return []
+
+
+async def test_memory_commands_understand_arabizi():
+    from app.memory_cmds import MemoryCommands
+    m = MemoryCommands(_Mem())
+    out = await m.try_handle(1, "shu bt3ref 3anne")
+    assert out and "القهوة" in out
+    m2 = MemoryCommands(_Mem())
+    out2 = await m2.try_handle(1, "insa l ahwe")
+    assert out2 and out2.startswith("نسيت") and m2.memory.forgotten
+    assert await MemoryCommands(_Mem()).try_handle(1, "please show me my settings") is None  # English untouched
+
+
+def test_volatile_gate_catches_arabizi_fresh_asks():
+    from app.brain.assistant import _volatile_hit
+    assert _volatile_hit("kam 3adeel l dollar l yom") and _volatile_hit("shu a5bar l match")
+    assert _volatile_hit("شو سعر الذهب اليوم") and not _volatile_hit("7ikili 2isa 7ilwe") and not _volatile_hit("show me a picture of a cat")

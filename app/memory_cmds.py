@@ -8,6 +8,8 @@ from __future__ import annotations
 import re
 import time
 
+from app.arabizi import candidates as _ar_cands
+from app.arabizi import looks_arabizi as _looks_arabizi
 from app.conversation import _TASHKEEL, normalize_ar
 from app.memory_quality import strip_dates
 
@@ -29,7 +31,16 @@ class MemoryCommands:
 
     async def try_handle(self, chat_id: int, text: str) -> str | None:
         orig = _TASHKEEL.sub("", text.strip())  # same length as the normalized text, original letters kept
-        t = normalize_ar(orig)
+        cands = [orig] + (_ar_cands(orig) if _looks_arabizi(orig) else [])  # Arabizi variants are for matching only
+        for cand in cands:
+            raw = cand is orig  # raw keeps the original letters for the forget/source query slice
+            t = normalize_ar(cand)
+            r = await self._handle_one(chat_id, cand if raw else t, t)
+            if r is not None:
+                return r
+        return None
+
+    async def _handle_one(self, chat_id: int, orig: str, t: str) -> str | None:
         if CONFIRM.match(t):
             ts = self._pending.pop(chat_id, None)
             if ts is None or self.clock() - ts > CONFIRM_TTL:

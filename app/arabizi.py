@@ -51,7 +51,16 @@ def _token_variants(tok: str) -> list[str]:
             units.append((_DIGRAPHS[pair],))
             i += 2
             continue
+        if len(pair) == 2 and pair[0] == pair[1] and ch.isalpha() and ch not in "aeiou":
+            base = _FORK.get(ch, (_FIXED.get(ch, ch),))[0]  # «3anne» reads عني first, عنّي as the deviation
+            units.append((base, base * 2))
+            i += 2
+            continue
         last = i == len(tok) - 1
+        if ch == "i" and i == 0:  # initial i is usually ا/إ (insa -> انسى), sometimes ي
+            units.append(("ا", "ي"))
+            i += 1
+            continue
         if ch == "e":
             units.append(("ي", "ه") if last else (("ي", "") if forks < MAX_FORKS_PER_TOKEN else ("ي",)))
             forks += 0 if last else 1
@@ -59,7 +68,7 @@ def _token_variants(tok: str) -> list[str]:
             continue
         if ch == "a":
             if last:
-                units.append(("ا", "ه"))
+                units.append(("ا", "ه", "ي"))
             elif forks < MAX_FORKS_PER_TOKEN:  # medial a: usually a fatHa (شمس); a real alef (باب، مكتوبة baab عادة) is the deviation
                 units.append(("", "ا"))
                 forks += 1

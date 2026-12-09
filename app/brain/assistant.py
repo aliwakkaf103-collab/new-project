@@ -8,6 +8,8 @@ from collections import defaultdict
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from app.arabizi import candidates as _ar_cands
+from app.arabizi import looks_arabizi as _looks_arabizi
 from app.brain.picker import describe_last
 from app.brain.picker import parse as parse_pick
 from app.brain.research import COMPARE_NOTE, INSUFFICIENT, critique
@@ -58,6 +60,13 @@ _VOLATILE = re.compile(
     r"ذهب|دهب|سعر|أسعار|اسعار|دولار|يورو|ليرة|صرف|بورصة|سوق|إيميل|ايميل|بريد|رسائل|تقويم|موعد|مواعيد|"
     r"طقس|حرارة|اليوم|هلق|هلأ|الآن|الان|الساعة|التاريخ|أخبار|اخبار|خبر|جديد|آخر|اخر|"
     r"price|gold|usd|weather|today|now|news|mail|inbox|calendar", re.I)
+
+def _volatile_hit(text: str) -> bool:
+    """Time-sensitive asks never hit the answer cache; Arabizi phrasings count too (matching only, original kept)."""
+    if _VOLATILE.search(text):
+        return True
+    return _looks_arabizi(text) and any(_VOLATILE.search(v) for v in _ar_cands(text))
+
 
 log = logging.getLogger("assistant")
 
@@ -280,7 +289,7 @@ class Assistant:
         system += ref_hint
         msgs = [{"role": "system", "content": system}, *h]
         try:
-            res = await self.router.complete(msgs, kind=kind, force=force, use_cache=not srcs and not _VOLATILE.search(text), **self._mine(chat_id, kind))  # cache plain answers; fresh-source and volatile asks never cached
+            res = await self.router.complete(msgs, kind=kind, force=force, use_cache=not srcs and not _volatile_hit(text), **self._mine(chat_id, kind))  # cache plain answers; fresh-source and volatile asks never cached
         except AllProvidersFailed:
             h.pop()  # do not keep a turn that got no answer
             return self._loc(chat_id, FAIL_TEXT)
