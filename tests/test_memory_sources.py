@@ -23,6 +23,13 @@ def mk(**kw):
     return MemoryCommands(LongMemory(b)), b
 
 
+async def test_bot_directed_source_questions_are_normal_chat():
+    m, _ = mk()
+    for t in ("من وين عرفت إنك شاطر؟", "من وين عرفت عنك كل هالحكي؟", "من وين جبت قدراتك؟"):
+        assert await m.try_handle(1, t) is None
+    assert "ما لقيت شي محفوظ" in await m.try_handle(1, "من وين عرفت إني بدرس هندسة؟")  # user-directed still works
+
+
 async def test_source_question_returns_fact_date_and_who_said_it():
     m, b = mk()
     out = await m.try_handle(1, "من وين عرفت القهوة؟")

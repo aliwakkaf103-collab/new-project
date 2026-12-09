@@ -58,6 +58,8 @@ class MemoryCommands:
         ms = SOURCE.match(t)
         if ms:
             q = (orig[ms.start(1):ms.end(1)] if len(orig) == len(t) else ms.group(1)).strip()
+            if re.match(r"^(?:[اإأ]نك|[اأ]نت|حالك|عليك|عندك|فيك|عنك|صوتك|قدراتك)\b", q):
+                return None  # a question about the BOT («من وين عرفت إنك شاطر؟»), not about a stored fact: normal chat
             found = await self.memory.sources(q, chat_id=chat_id) if hasattr(self.memory, "sources") else []
             if not found:
                 return ("ما لقيت شي محفوظ عنك بهالموضوع. يعني إذا جاوبتك عنه قبل فمو من ذاكرتي عنك: يا من معلومات عامة عندي يا من بحث وقتها. "

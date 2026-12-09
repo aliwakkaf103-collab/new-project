@@ -42,7 +42,10 @@ def should_speak(answer: str, user_sent_voice: bool) -> bool:
     return user_sent_voice and 0 < len(answer) <= VOICE_MAX_CHARS and not _LINK.search(answer)
 
 
-_ASK = re.compile(r"(جاوب\w*|ردّ?\w*|قل\w*|قول\w*|احك\w*|اقر\w*|ابعت\w*|خبّ?ر\w*|احكي\w*)[^\n]{0,15}?(بصوتك|بالصوت|بصوت|صوتيا|صوتي|voice)", re.I)
+_MANNER = r"(?:هادي|عالي|واطي|ناعم|مرتفع)"
+_ASK = re.compile(r"(جاوب\w*|ردّ?\w*|قل\w*|قول\w*|احك\w*|اقر\w*|ابعت\w*|خبّ?ر\w*|احكي\w*)[^\n]{0,15}?(بصوت\s+" + _MANNER + r"|بصوتك|بالصوت|بصوت|صوتيا|صوتي|voice)", re.I)
+_BARE_MANNER = re.compile(r"^بصوت\s+" + _MANNER + r"\s+(.+)$", re.I)
+_BARE_YOUR = re.compile(r"^بصوتك\s+((?:شو|كيف|ليش|لماذا|قديش|وين|مين|ايمتى|متى|هل|شلون)\b.+)$", re.I)
 _READ = re.compile(r"^\s*(اقرا|اقرأ|إقرأ|اسمعني|سمّعني|قولها|قوليها|ابعتها|عيدها)\w*(\s+(ها|لي|الجواب|الرد|هالجواب|هالرد|إياها))*\s*(بصوتك|بالصوت|بصوت|صوتي|صوتيا)?\s*$")
 
 
@@ -54,12 +57,18 @@ def voice_ask(text: str) -> tuple[bool, str, bool]:
         return False, text, False
     if _READ.match(t):
         return True, "", True
+    m = _BARE_MANNER.match(t)  # «بصوت هادي شو أخبارك»: no verb needed, the manner phrase is the request
+    if m:
+        return True, m.group(1).strip(), False
+    m = _BARE_YOUR.match(t)  # «بصوتك شو الأخبار» (question word guards statements like «بصوتك في نشاز»)
+    if m:
+        return True, m.group(1).strip(), False
     m = _ASK.search(t)
     if not m:
         return False, text, False
     rest = (t[:m.start(2)] + " " + t[m.end(2):]).strip(" ،,.؟")
     rest = re.sub(r"\s+", " ", rest).strip()
-    if re.fullmatch(r"(ابعت\w*|ردّ?\w*|جاوب\w*|قول\w*|اعطي\w*)\s*(ها|لي|ني|ردك|جوابك|الرد|الجواب)*", rest):
+    if re.fullmatch(r"(ابعت\w*|ردّ?\w*|جاوب\w*|قول\w*|اعطي\w*|احك\w*|احكي\w*|اقر\w*)\s*(ها|لي|ني|ردك|جوابك|الرد|الجواب)*", rest):
         return True, "", True  # "send me your answer by voice" with no new question: read the previous answer
     return True, rest, False
 
