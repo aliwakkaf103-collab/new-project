@@ -34,6 +34,31 @@ class AllProvidersFailed(Exception):
         super().__init__("all providers failed: " + "; ".join(f"{k}: {v}" for k, v in errors.items()))
 
 
+def classify_error(e: BaseException) -> str:
+    """-> 'quota' (429 / free quota finished) | 'retired' (404 / model gone) | 'auth' (401/403/no key) | 'timeout' | 'other'."""
+    name = type(e).__name__.lower()
+    code = getattr(e, "status_code", None)
+    text = str(e)[:400].lower()
+    if code == 429 or "ratelimit" in name or any(k in text for k in ("429", "quota", "rate limit", "rate_limit", "resource_exhausted", "resource exhausted", "too many requests")):
+        return "quota"
+    if code == 404 or "notfound" in name or any(k in text for k in ("404", "not found", "decommission", "deprecated", "no longer", "does not exist", "retired", "unknown model")):
+        return "retired"
+    if code in (401, 403) or "authentication" in name or "permission" in name or any(k in text for k in ("401", "403", "invalid api key", "unauthorized", "forbidden", "api key")):
+        return "auth"
+    if "timeout" in name or "timed out" in text:
+        return "timeout"
+    return "other"
+
+
+REASON_AR = {
+    "quota": "الحصة المجانية خلصت مؤقتا (429)",
+    "retired": "النموذج انسحب أو تغيّر اسمه (404)",
+    "auth": "المفتاح ما انقبل أو ما عنده صلاحية (401/403)",
+    "timeout": "ما ردّ بالوقت المحدد",
+    "other": "خطأ غير معروف من المزوّد",
+}
+
+
 class PrivateUnavailable(AllProvidersFailed):
     """Item 9: no allowed provider can take a non-public call. Nothing was sent; callers say so honestly."""
 
@@ -120,6 +145,9 @@ class ModelRouter:
         self.warn_at = warn_at or {}
         self.fail_streak = 0  # consecutive requests where every provider failed (health monitor)
         self.last: Result | None = None  # the model that produced the most recent answer
+        self.last_error: dict[str, str] = {}  # candidate key -> error class of its latest failure (cleared on success)
+        self.probe_detail: dict[str, str] = {}  # key -> redacted provider message of the latest probe failure
+        self._probe: dict[str, tuple[float, bool, str]] = {}  # key -> (clock time, ok, class) for /model
 
     @classmethod
     def from_settings(cls, s: Settings, **kw) -> ModelRouter:
@@ -133,6 +161,27 @@ class ModelRouter:
                 if c.key not in seen:
                     seen.append(c.key)
         return seen
+
+    async def probe_models(self, ttl_s: float = 600.0, timeout_s: float = 20.0, message: str = "ok") -> dict[str, tuple[bool, str]]:
+        """Live one-token probe of every selectable model (fresh results are reused for ttl_s). -> {key: (works, error class or '')}.
+        Free-tier safe: 1 tiny request per model, only when /model is asked and the cache is older than ttl_s."""
+        now = self._clock()
+        by_key = {c.key: c for kind in KINDS for c in self.chains.get(kind, [])}
+
+        async def one(c: Candidate) -> None:
+            try:
+                resp = await asyncio.wait_for(self._completion(model=c.model, messages=[{"role": "user", "content": message}],
+                                                               max_tokens=5, timeout=timeout_s, **c.kwargs), timeout_s + 5)
+                ok = bool((resp.choices[0].message.content or "").strip())
+                self._probe[c.key] = (self._clock(), ok, "" if ok else "other")
+            except Exception as e:  # noqa: BLE001
+                self._probe[c.key] = (self._clock(), False, classify_error(e))
+                self.probe_detail[c.key] = _hide_key(f"{type(e).__name__}: {str(e)[:300]}", c)
+
+        stale = [c for k, c in by_key.items() if k not in self._probe or now - self._probe[k][0] > ttl_s]
+        if stale:
+            await asyncio.gather(*(one(c) for c in stale))
+        return {k: (self._probe[k][1], self._probe[k][2]) for k in by_key if k in self._probe}
 
     def resolve(self, alias: str) -> list[Candidate]:
         """Candidates whose provider:model contains every word of the alias (case-insensitive)."""
@@ -213,6 +262,7 @@ class ModelRouter:
                 resp = await self._call(c, messages, params)
             except Exception as e:  # retries exhausted -> next provider; the owner hears only if ALL fail
                 errors[c.key] = _hide_key(f"{type(e).__name__}: {str(e)[:200]}", c)
+                self.last_error[c.key] = classify_error(e)
                 self.failures[c.key] += 1
                 self._cooldown_until[c.key] = self._clock() + self.cooldown_s
                 log.warning("provider failed, falling back: %s %s", c.key, errors[c.key])
@@ -225,6 +275,7 @@ class ModelRouter:
             tokens = int(getattr(u, "total_tokens", 0) or 0) if u else 0
             self.usage_calls[c.key] += 1
             self.usage_tokens[c.key] += tokens
+            self.last_error.pop(c.key, None)
             res = Result(text, c.model, c.provider, usage={"total_tokens": tokens})
             self.last = res
             self.fail_streak = 0

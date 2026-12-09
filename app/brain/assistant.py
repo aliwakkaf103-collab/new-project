@@ -120,12 +120,22 @@ class Assistant:
             pass  # keep the old summary; still trim so memory never grows without bound
         self._hist[chat_id] = rest if len(rest) <= self.history_len * 2 else rest[-self.history_len:]
 
-    def _pick_reply(self, chat_id: int, cmd) -> str:
+    async def _pick_reply(self, chat_id: int, cmd) -> str:
         models = self.router.all_models()
         cur = self.pinned.get(chat_id)
         if cmd.kind == "list":
-            return ("النماذج المتاحة هلق:\n" + "\n".join(f"- {m}" for m in models) +
-                    f"\n\nالمختار بهالمحادثة: {cur or 'تلقائي'}.\nاكتب /model واسم جزء منه (مثلا /model llama) أو /model auto.")
+            tail = f"\n\nالمختار بهالمحادثة: {cur or 'تلقائي'}.\nاكتب /model واسم جزء منه (مثلا /model llama) أو /model auto."
+            probe = getattr(self.router, "probe_models", None)
+            if probe is None:
+                return "النماذج المتاحة هلق:\n" + "\n".join(f"- {m}" for m in models) + tail
+            res = await probe()
+            from app.brain.router import REASON_AR
+            good = [m for m in models if res.get(m, (False, ""))[0]]
+            bad = [(m, res[m][1]) for m in models if m in res and not res[m][0]]
+            out = "النماذج يلي بتجاوب هلق (فحصتها حيا):\n" + ("\n".join(f"✓ {m}" for m in good) or "ولا نموذج ردّ على الفحص هلق.")
+            if bad:
+                out += "\n\nما اشتغلت هلق:\n" + "\n".join(f"✗ {m}: {REASON_AR.get(c, REASON_AR['other'])}" for m, c in bad)
+            return out + "\n(الفحص بنحفظه 10 دقايق، وما بيظهر بالاختيار إلا يلي ردّ.)" + tail
         if cmd.kind == "auto":
             self.pinned.pop(chat_id, None)
             return "تمام، رجعت للاختيار التلقائي."
@@ -146,7 +156,7 @@ class Assistant:
                     return f"ما لقيت نموذج اسمه «{cmd.alias}» بين المتاحين. اكتب /model لشوف القائمة."
                 force, text = cmd.alias, cmd.rest
             else:
-                return self._pick_reply(chat_id, cmd)
+                return await self._pick_reply(chat_id, cmd)
         self.router.last = None
         out = await self._reply(chat_id, text, kind, force, quoted)
         out = clean_script(text, strip_opener(out))  # F1 openers, F10 stray foreign-script runs
@@ -157,7 +167,14 @@ class Assistant:
             self.last_used[chat_id] = used
             picked = {c.model for c in self.router.resolve(force)} if force else set()
             if picked and used.model not in picked:
-                out += f"\n\n(النموذج «{force}» ما ردّ، جاوب {used.provider}: {used.model} بدله.)"
+                why = {c.key: self.router.last_error.get(c.key) for c in self.router.resolve(force)}.values() if hasattr(self.router, "last_error") else ()
+                who = f"{used.provider}: {used.model}"
+                if "quota" in why:
+                    out += f"\n\n(الحصة المجانية لنموذج «{force}» خلصت مؤقتا، فجاوبت بنموذج ثاني: {who}. بترجع لما تتجدد.)"
+                elif "retired" in why:
+                    out += f"\n\n(نموذج «{force}» ما عاد موجود عند المزوّد أو تغيّر اسمه، فجاوبت بنموذج ثاني: {who}.)"
+                else:
+                    out += f"\n\n(النموذج «{force}» ما ردّ، جاوب {who} بدله.)"
         return out
 
     def _audit(self, chat_id: int, sk) -> None:

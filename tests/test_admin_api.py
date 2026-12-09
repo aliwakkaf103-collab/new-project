@@ -99,3 +99,25 @@ def test_admin_rate_limit_closes_after_failures():
         assert c.get("/admin/status", headers={"Authorization": "Bearer wrong"}).status_code == 401
     # 11th attempt — even with the RIGHT token — is refused during the cooldown (fail-closed)
     assert c.get("/admin/status", headers={"Authorization": f"Bearer {TOKEN}"}).status_code == 429
+
+
+def test_probe_models_owner_only_and_reports_each_model():
+    class E429(Exception):
+        status_code = 429
+
+    async def comp(model, messages, **kw):
+        if model == "bad":
+            raise E429("quota exceeded for this model")
+        class R:
+            choices = [type("C", (), {"message": type("M", (), {"content": "hi"})()})()]
+            usage = None
+        return R()
+    s = Settings(telegram_webhook_secret="sec", admin_api_token=TOKEN, _env_file=None)
+    rt = ModelRouter({"fast": [Candidate("p", "good"), Candidate("p", "bad")], "deep": [Candidate("p", "good")]}, completion=comp)
+    c = TestClient(create_app(s, rt, FakeBot()))
+    assert c.post("/admin/probe-models").status_code == 401
+    j = c.post("/admin/probe-models", headers={"X-Admin-Token": TOKEN}).json()
+    by = {m["model"]: m for m in j["models"]}
+    assert by["p:good"]["status"] == "works" and by["p:bad"]["status"] == "429"
+    assert "quota exceeded" in by["p:bad"]["message"] and j["working"] == 1 and j["total"] == 2
+    assert TOKEN not in str(j)

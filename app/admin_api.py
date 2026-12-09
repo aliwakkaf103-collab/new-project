@@ -80,6 +80,24 @@ def build_admin_router(token: str, assistant, health, router, escalator, version
             log.warning("admin ask failed: %s", type(e).__name__)
             raise HTTPException(500, "ask failed") from None
 
+    @r.post("/probe-models")
+    async def probe_models(authorization: str | None = Header(default=None), x_admin_token: str | None = Header(default=None)):
+        """ONE minimal "hi" per selectable model, sent directly (no router fallback), always fresh. Keys never leave the app;
+        provider messages are redacted. Free-tier cost: one tiny request per model."""
+        auth(authorization, x_admin_token)
+        try:
+            res = await router.probe_models(ttl_s=0, message="hi")
+            rows = []
+            for key in router.all_models():
+                ok, cls = res.get(key, (False, "other"))
+                status = "works" if ok else {"quota": "429", "retired": "404"}.get(cls, cls)
+                rows.append({"model": key, "status": status, "works": ok, "class": cls,
+                             "message": "" if ok else router.probe_detail.get(key, "")})
+            return {"models": rows, "working": sum(1 for x in rows if x["works"]), "total": len(rows)}
+        except Exception as e:
+            log.warning("probe-models failed: %s", type(e).__name__)
+            raise HTTPException(500, "probe failed") from None
+
     selftest_jobs: dict[str, dict] = {}
 
     @r.post("/selftest")

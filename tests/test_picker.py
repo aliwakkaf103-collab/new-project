@@ -90,3 +90,81 @@ async def test_pinned_model_down_falls_back_and_says_so():
 async def test_who_when_no_model_used():
     r, _ = mk()
     assert "لسا ما جاوبتك" in await Assistant(r, "s").reply(1, "شو النموذج اللي جاوب")
+
+
+def mk_err(errs):
+    """errs: model substring -> exception to raise."""
+    async def comp(model, messages, **kw):
+        for k, e in errs.items():
+            if k in model:
+                raise e
+        return type("Rs", (), {"choices": [type("C", (), {"message": type("M", (), {"content": f"من {model}"})()})()],
+                               "usage": None})()
+    chains = {k: [Candidate("gemini", "gemini/flash", {}), Candidate("groq", "groq/llama-3.3-70b", {}),
+                  Candidate("github", "openai/openai/gpt-4.1", {})] for k in ("fast", "deep", "code", "vision")}
+    return ModelRouter(chains, completion=comp, cooldown_s=0)
+
+
+class E429(Exception):
+    status_code = 429
+
+
+class E404(Exception):
+    status_code = 404
+
+
+def test_classify_error():
+    from app.brain.router import classify_error
+    assert classify_error(E429("x")) == "quota"
+    assert classify_error(RuntimeError("RESOURCE_EXHAUSTED: quota")) == "quota"
+    assert classify_error(E404("x")) == "retired"
+    assert classify_error(RuntimeError("model has been decommissioned")) == "retired"
+    assert classify_error(RuntimeError("401 invalid api key")) == "auth"
+    assert classify_error(TimeoutError("timed out")) == "timeout"
+    assert classify_error(RuntimeError("boom")) == "other"
+
+
+async def test_model_list_probes_and_explains_failures():
+    r = mk_err({"llama": E429("limit"), "gpt-4.1": E404("gone")})
+    a = Assistant(r, "s")
+    out = await a.reply(1, "/model")
+    assert "✓ gemini:gemini/flash" in out
+    assert "✗ groq:groq/llama-3.3-70b: الحصة المجانية خلصت" in out
+    assert "✗ github:openai/openai/gpt-4.1: النموذج انسحب" in out
+    assert "✓ groq" not in out and "✓ github" not in out
+
+
+async def test_probe_is_cached_between_calls():
+    r = mk_err({})
+    n = {"c": 0}
+    inner = r._completion
+
+    async def counting(*a, **k):
+        n["c"] += 1
+        return await inner(*a, **k)
+    r._completion = counting
+    await Assistant(r, "s").reply(1, "/model")
+    first = n["c"]
+    await Assistant(r, "s").reply(1, "/model")
+    assert first == 3 and n["c"] == 3
+
+
+async def test_pinned_429_note_says_free_quota_finished():
+    r = mk_err({"llama": E429("limit")})
+    a = Assistant(r, "s")
+    await a.reply(1, "/model llama")
+    out = await a.reply(1, "مرحبا")
+    assert "الحصة المجانية" in out and "خلصت مؤقتا" in out and "ما ردّ" not in out and "gemini/flash" in out
+
+
+async def test_pinned_404_note_says_retired():
+    r = mk_err({"llama": E404("gone")})
+    a = Assistant(r, "s")
+    await a.reply(1, "/model llama")
+    assert "ما عاد موجود" in await a.reply(1, "مرحبا")
+
+
+async def test_all_models_failing_list_is_plain():
+    r = mk_err({"gemini": E429("l"), "llama": E429("l"), "gpt": E429("l")})
+    out = await Assistant(r, "s").reply(1, "/model")
+    assert "ولا نموذج ردّ" in out and out.count("✗") == 3
