@@ -93,7 +93,7 @@ def test_webhook_rejects_bad_secret():
 
 def test_allowed_user_gets_reply():
     c, bot = make_client()
-    assert c.post("/telegram/webhook", json=upd(7, "سلام"), headers=H).status_code == 200
+    assert c.post("/telegram/webhook", json=upd(7, "اشرحلي شو يعني احتكاك"), headers=H).status_code == 200
     assert (7, "مرحبا") in bot.sent
 
 
@@ -180,7 +180,7 @@ def test_invite_flow_end_to_end_through_the_webhook():
     c.post("/telegram/webhook", json=upd(99, "موافق"), headers=H)
     assert any(cid == 99 and "Welcome" in t for cid, t in bot.sent)
     bot.sent.clear()
-    c.post("/telegram/webhook", json=upd(99, "سلام"), headers=H)
-    assert (99, "مرحبا") in bot.sent  # now a normal user
+    c.post("/telegram/webhook", json=upd(99, "اشرحلي شو يعني احتكاك"), headers=H)
+    assert (99, "مرحبا") in bot.sent  # now a normal user: the model answer arrives
     c.post("/telegram/webhook", json=upd(98, code), headers=H)
     assert not any(cid == 98 and "I agree" in t for cid, t in bot.sent)  # the code is single-use

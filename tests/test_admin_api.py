@@ -33,7 +33,7 @@ def test_status_and_ask_with_both_header_styles():
     r = c.get("/admin/status", headers={"Authorization": f"Bearer {TOKEN}"})
     j = r.json()
     assert r.status_code == 200 and "checks" in j and "usage" in j and TOKEN not in r.text
-    r = c.post("/admin/ask", json={"message": "مرحبا"}, headers={"X-Admin-Token": TOKEN})
+    r = c.post("/admin/ask", json={"message": "اشرحلي شو يعني احتكاك"}, headers={"X-Admin-Token": TOKEN})
     assert r.status_code == 200 and r.json()["reply"] == "رد البوت"
 
 
