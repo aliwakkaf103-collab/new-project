@@ -5,12 +5,9 @@ The token is never logged and never echoed; unexpected errors return a generic m
 Admin chats use their own chat id, so they never touch Ali's history or memory."""
 import logging
 import secrets
-import sqlite3
 import time
-from contextlib import closing
-from pathlib import Path
 
-from fastapi import APIRouter, Header, HTTPException, Response
+from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from app.logging_setup import register_secret
@@ -32,36 +29,8 @@ def extract_token(authorization: str | None, x_admin_token: str | None) -> str:
     return (x_admin_token or "").strip()
 
 
-def make_key_diagnostic(settings, internal_secret):
-    admin = settings.admin_api_token
-    # Never expose the diagnostic if the affected credential also grants admin access.
-    if not admin or (internal_secret and secrets.compare_digest(admin.encode(), internal_secret.encode())):
-        return None
-
-    dedicated = settings.user_keys_secret
-    if dedicated:
-        role = "dedicated"
-        if internal_secret and secrets.compare_digest(dedicated.encode(), internal_secret.encode()):
-            role = "dedicated_reuses_internal_api_value"
-    elif settings.internal_api_secret:
-        role = "internal_api_fallback"
-    elif settings.telegram_webhook_secret:
-        role = "webhook_fallback"
-    else:
-        role = "unset"
-    uri = Path(settings.data_dir, "app.db").resolve().as_uri() + "?mode=ro"
-
-    def check():
-        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
-            db.execute("PRAGMA query_only = ON")
-            count = db.execute("SELECT COUNT(*) FROM user_keys").fetchone()[0]
-        return {"encryption_configuration": role, "credential_record_count": count}
-
-    return check
-
-
 def build_admin_router(token: str, assistant, health, router, escalator, version: str = "", convlog=None, allowlist=None, profiles=None, latency=None,
-                       companion=None, operator=None, memory=None, reminders_store=None, prefs=None, key_diagnostic=None) -> APIRouter:
+                       companion=None, operator=None, memory=None, reminders_store=None, prefs=None) -> APIRouter:
     r = APIRouter(prefix="/admin")
     if token:
         register_secret(token)
@@ -92,24 +61,6 @@ def build_admin_router(token: str, assistant, health, router, escalator, version
         except Exception as e:
             log.warning("admin status failed: %s", type(e).__name__)
             raise HTTPException(500, "status failed") from None
-
-    # In production the app factory and this router use the same cached Settings.
-    if key_diagnostic is None and token:
-        from app.config import get_settings
-
-        settings = get_settings()
-        if settings.app_env == "production" and secrets.compare_digest(token.encode(), settings.admin_api_token.encode()):
-            key_diagnostic = make_key_diagnostic(settings, settings.internal_api_secret or settings.telegram_webhook_secret)
-
-    if key_diagnostic is not None:
-        @r.get("/key-configuration-check", include_in_schema=False)
-        def key_configuration_check(response: Response, authorization: str | None = Header(default=None), x_admin_token: str | None = Header(default=None)):
-            auth(authorization, x_admin_token)
-            try:
-                response.headers["Cache-Control"] = "no-store"
-                return key_diagnostic()
-            except Exception:
-                raise HTTPException(503, "diagnostic unavailable") from None
 
     @r.get("/users")
     async def users(authorization: str | None = Header(default=None), x_admin_token: str | None = Header(default=None)):
