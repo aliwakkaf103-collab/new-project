@@ -24,6 +24,19 @@ from .calendar import (
 from .calendar_preparation import calendar_sync_contract
 from .calendar_preparation import calendar_timezone_evidence as build_timezone_evidence
 from .channels import channels_catalog, telegram_readiness
+from .document_preparation import (
+    OCR_PAGE_EVIDENCE_LIMIT,
+    SEMANTIC_QUERY_LIMIT,
+    SEMANTIC_RESULT_LIMIT,
+    DocumentPreparationError,
+    document_preparation_catalog,
+    ocr_preparation_evidence,
+    ocr_readiness_manifest,
+    office_conversion_contract,
+    plan_office_conversion,
+    semantic_search_design,
+    simulate_semantic_search,
+)
 from .documents import (
     DEFAULT_FILE_RETENTION_SECONDS,
     MAX_COMPARISON_CHANGES,
@@ -525,6 +538,18 @@ class DocumentCompareIn(BaseModel):
     model_config = {"extra": "forbid"}
 
 
+class DocumentSemanticSimulationIn(BaseModel):
+    query: str = Field(min_length=1, max_length=SEMANTIC_QUERY_LIMIT)
+    limit: int = Field(default=SEMANTIC_RESULT_LIMIT, ge=1, le=SEMANTIC_RESULT_LIMIT)
+    model_config = {"extra": "forbid"}
+
+
+class DocumentOfficeConversionPlanIn(BaseModel):
+    source_format: str = Field(min_length=1, max_length=30)
+    target_format: str = Field(min_length=1, max_length=30)
+    model_config = {"extra": "forbid"}
+
+
 class FileRetentionIn(BaseModel):
     retain_extracted_text: bool
     retention_seconds: int | None = Field(
@@ -838,6 +863,12 @@ def create_app(
     @app.exception_handler(DocumentError)
     async def document_error(_request: Request, exc: DocumentError) -> JSONResponse:
         return _json_error(415, str(exc), exc.code)
+
+    @app.exception_handler(DocumentPreparationError)
+    async def document_preparation_error(
+        _request: Request, exc: DocumentPreparationError,
+    ) -> JSONResponse:
+        return _json_error(422, str(exc), exc.code)
 
     @app.exception_handler(sqlite3.IntegrityError)
     async def integrity_error(_request: Request, _exc: sqlite3.IntegrityError) -> JSONResponse:
@@ -2468,6 +2499,64 @@ def create_app(
         else:
             counts = store.restore_data(context.user_id, payload.data, clock())
         return {"ok": True, "restored": counts, "live": False}
+
+    @router.get("/api/documents/preparation")
+    def document_preparation_surface(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return document_preparation_catalog()
+
+    @router.get("/api/documents/ocr/readiness")
+    def document_ocr_readiness(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return ocr_readiness_manifest()
+
+    @router.post("/api/files/{file_id}/ocr-preparation")
+    def document_ocr_preparation(
+        file_id: str,
+        page_limit: int = Query(default=OCR_PAGE_EVIDENCE_LIMIT, ge=1, le=OCR_PAGE_EVIDENCE_LIMIT),
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Return local structural evidence only; never execute OCR."""
+        # Do not pass a clock: this preparation read must not trigger the
+        # existing getter's expired-retention cleanup or any other write.
+        row = store.get_file(context.user_id, file_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="file not found")
+        return ocr_preparation_evidence(
+            file_id, row["name"], row["mime"], row["content"],
+            content_encoding=row.get("content_encoding") or "utf8",
+            page_limit=page_limit,
+        )
+
+    @router.get("/api/documents/semantic-search/design")
+    def document_semantic_search_design(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return semantic_search_design()
+
+    @router.post("/api/documents/semantic-search/simulate")
+    def document_semantic_search_simulation(
+        payload: DocumentSemanticSimulationIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Simulate only the built-in synthetic fixture; no user fixture input."""
+        return simulate_semantic_search(payload.query, limit=payload.limit)
+
+    @router.get("/api/documents/office-conversion/contract")
+    def document_office_conversion_contract(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return office_conversion_contract()
+
+    @router.post("/api/documents/office-conversion/plan")
+    def document_office_conversion_plan(
+        payload: DocumentOfficeConversionPlanIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Return a format-pair contract without reading or creating a document."""
+        return plan_office_conversion(payload.source_format, payload.target_format)
 
     @router.post("/api/documents/compare")
     def compare_stored_documents(
