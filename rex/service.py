@@ -676,6 +676,48 @@ class RexService:
         }
 
     @staticmethod
+    def _preference_command_parts(command: str) -> tuple[str, str] | None:
+        """Parse only an explicitly preference-marked correction command."""
+        match = re.match(
+            r"^(?:صحح|عدّل|correct)\s+(?:تفضيل|preference)\s+(.+)$",
+            command.strip(), re.IGNORECASE,
+        )
+        if match is None:
+            return None
+        expression = match.group(1).strip()
+        if ":" not in expression and "：" not in expression:
+            return None
+        key, value = re.split(r"[:：]", expression, maxsplit=1)
+        key, value = key.strip(), value.strip()
+        if not key or not value:
+            return None
+        return key, value
+
+    def _preference_correction_result(
+        self, user_id: str, key: str, value: str, now: float,
+    ) -> dict[str, Any] | None:
+        """Use the optional detector only for a recognized explicit preference key."""
+        recorder = getattr(self.store, "record_personalization_correction", None)
+        if not callable(recorder):
+            return None
+        from .personalization import (
+            PERSONALIZATION_KEYS,
+            PersonalizationError,
+            canonical_preference_key,
+        )
+
+        try:
+            if canonical_preference_key(key) not in PERSONALIZATION_KEYS:
+                raise PersonalizationError(
+                    "unsupported personalization preference", "invalid_preference_key"
+                )
+            return recorder(user_id, "personalization", key, value, now=now)
+        except PersonalizationError as exc:
+            # Do not fall through and mutate a memory after a failed preference
+            # correction.  The caller can ask for a valid explicit correction.
+            return {"error": exc}
+
+    @staticmethod
     def _memory_command_parts(command: str) -> tuple[str, str] | None:
         parts = command.strip().split(maxsplit=1)
         if len(parts) != 2 or not re.match(
@@ -1161,6 +1203,28 @@ class RexService:
                 return self._response("اكتب المفتاح والقيمة، مثلاً: تذكر اللغة: العربية.")
             row = self.store.save_memory(user_id, key[:120], value[:10_000], now=now)
             return self._response(f"حفظت: {key} = {value}", memory=row)
+
+        preference_parts = self._preference_command_parts(text)
+        if preference_parts is not None:
+            key, value = preference_parts
+            correction = self._preference_correction_result(user_id, key, value, now)
+            if correction is None:
+                return self._response("تسجيل تفضيلات التصحيح غير متاح في هذه النسخة.")
+            if "error" in correction:
+                return self._response(
+                    "تعذر تسجيل هذا التصحيح. استخدم مفتاح وقيمة تفضيل مدعومين.",
+                    clarification=True,
+                    ambiguity={"reason": "invalid_preference_correction"},
+                )
+            if correction.get("proposal") is not None:
+                return self._response(
+                    "سجلت تكرار التصحيح. الاقتراح يحتاج موافقتك وتأكيدك قبل التطبيق.",
+                    proposal=correction["proposal"], correction=correction["pattern"],
+                )
+            return self._response(
+                "سجلت التصحيح الأول. لن أغير التفضيل تلقائياً.",
+                correction=correction["pattern"],
+            )
 
         correct = re.match(r"^(?:صحح|عدّل|correct)\s+(.+)$", cleaned, re.IGNORECASE)
         if correct:
