@@ -3206,7 +3206,8 @@ def execute_local_tool(
                 "stale_cancel")
         try:
             updated = store.update_calendar_event(
-                user_id, row["id"], {"status": "cancelled"}, now)
+                user_id, row["id"], {"status": "cancelled"}, now,
+                _manage_transaction=manage_transaction)
         except CalendarError as exc:
             raise ToolError(str(exc), exc.code) from exc
         item = updated["item"]

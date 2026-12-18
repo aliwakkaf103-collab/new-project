@@ -154,3 +154,40 @@ def test_service_review_pins_event_and_rejects_ambiguous():
     missing, no_card = review({"title": "ما في هيك حدث"})
     assert missing["status"] == "rejected_local_review"
     assert no_card is None
+
+
+def test_cancel_is_atomic_with_approval_transaction():
+    # Regression: update_calendar_event used to commit on its own
+    # (with self.db) even inside execute_approval, so a failure after
+    # the write left the event cancelled while the approval stayed
+    # approved. The write must roll back with the approval.
+    store = Store(":memory:")
+    u1 = store.create_user("cal-cancel-atomic", "synthetic-password",
+                           now=NOW)["id"]
+    item = make_event(store, u1)
+    payload = {"tool": "calendar.cancel", "arguments": pinned(item)}
+    approval = store.create_approval(
+        u1, "local_tool:calendar.cancel", payload, NOW)
+    store.approve(u1, approval["id"], NOW)
+
+    def failing_executor(_action, approved):
+        execute_local_tool(
+            store, u1, "calendar.cancel", approved["arguments"], NOW,
+            manage_transaction=False)
+        raise RuntimeError("simulated failure after tool write")
+
+    with pytest.raises(RuntimeError):
+        store.execute_approval(
+            u1, approval["id"], payload, NOW, executor=failing_executor)
+    assert store.get_calendar_event(u1, item["id"])["status"] == "confirmed"
+    assert store.get_approval(u1, approval["id"])["status"] == "approved"
+
+    def executor(_action, approved):
+        return execute_local_tool(
+            store, u1, "calendar.cancel", approved["arguments"], NOW,
+            manage_transaction=False)
+
+    result = store.execute_approval(
+        u1, approval["id"], payload, NOW, executor=executor)
+    assert result["result"]["result"]["item"]["status"] == "cancelled"
+    assert store.get_calendar_event(u1, item["id"])["status"] == "cancelled"
