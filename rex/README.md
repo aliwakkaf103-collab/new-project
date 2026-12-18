@@ -161,3 +161,35 @@ State-changing API calls require the `X-Rex-CSRF` header returned by login/signu
   general ambiguous task-title resolution. Unknown wording remains unresolved and may
   use the existing honest local/model fallback; no external delivery or autonomous
   execution is added.
+
+### F6 — bounded local authentication rate limits and security headers
+
+- Authentication failures retain the existing five-attempt/15-minute fixed window, keyed
+  by a hash of client host and normalized username. Signup duplicate attempts and login
+  failures share that window; successful authentication resets only its own key.
+- Expired limiter rows are pruned on writes and by the explicit local prune helper. The
+  table is capped at 1,000 rows; overflow evicts oldest entries while protecting the
+  attempt just recorded. Indexes support window and LRU cleanup without dynamic SQL.
+- Security responses now include `X-Frame-Options: DENY` alongside the existing
+  `nosniff`, `no-referrer`, API `no-store`, CSRF, and no-cross-origin-CORS controls.
+- Evidence: **9 focused security tests**, **231 Rex tests**, and **1618 repository tests**
+  passed (**10 skipped, 16 deselected**). Ruff, Bandit, compilation, JavaScript syntax,
+  and diff checks passed.
+- Limits: this is a per-process SQLite limiter, not distributed rate limiting or a
+  production identity/abuse policy. LRU eviction can forget an active local window under
+  extreme unique-key pressure; no proxy trust, secret handling, or external service was
+  added.
+
+### F7 — PWA accessibility and offline acceptance contracts
+
+- The shell audit now checks every input/select/textarea label, duplicate IDs, button
+  types, ARIA references, local-only assets, keyboard focus, reduced-motion CSS, and
+  accessible contrast. Input/textarea and skip-link target focus outlines are visible.
+- The service-worker contract covers bare `/api` and `/api/*`, non-GET and cross-origin
+  bypasses, offline navigation fallback, and offline static assets. Cache version is
+  `rex-v1-static-v13`; no push subscription or external delivery was added.
+- Evidence on 2026-12-18 UTC (Python 3.11.2, Node v22.22.3): **3/3 focused PWA tests**,
+  **231/231 Rex tests**, and **1618/1618 repository tests** passed (**10 skipped, 16
+  deselected**). Ruff, Bandit, compilation, JavaScript syntax, and diff checks passed.
+- Limits: these are static HTML/CSS assertions and a Node VM service-worker contract,
+  not a real browser, screen-reader, declared-device install, or push-limit certification.

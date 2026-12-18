@@ -345,3 +345,31 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 - Ambiguity responses expose a reason and at most five candidate summaries. No candidate
   means no first-row fallback. This is not general NLP, unrestricted negation, or a claim
   of complete ambiguous task-title resolution; no external action was added.
+
+## F6 — bounded authentication rate-limit and security evidence
+
+- Added persistent limiter pruning with a 1,000-row cap, additive window/LRU indexes, and
+  protection for the attempt just recorded during same-timestamp eviction.
+- Added regression coverage for hashed identity isolation, persistence/expiry, bounded
+  cleanup, signup/login shared throttling, credential non-storage, and `X-Frame-Options:
+  DENY` alongside the existing security headers.
+- Evidence: **9 focused security tests**, **231 Rex tests**, and **1618 repository tests**
+  passed (**10 skipped, 16 deselected**); static checks passed.
+- Limits: local per-process fixed-window limiting only, not distributed production rate
+  limiting. LRU eviction under extreme unique-key pressure can forget a window. No real
+  proxy identity, credentials, external service, or secret handling was introduced.
+
+## F7 — PWA accessibility and offline acceptance contracts
+
+- Added a broader static shell audit for all form controls, duplicate IDs, button types,
+  ARIA references, local assets, and keyboard/reduced-motion styles. Restored visible
+  focus outlines for inputs, textareas, and the skip-link main target.
+- Expanded the Node service-worker contract to cover `/api`, `/api/*`, non-GET and
+  cross-origin bypasses, offline navigation, and offline static assets; bumped the static
+  cache to `rex-v1-static-v13`.
+- Evidence on 2026-12-18 UTC (Python 3.11.2, Node v22.22.3): **3/3 focused PWA tests**,
+  **231/231 Rex tests**, and **1618/1618 repository tests** passed (**10 skipped, 16
+  deselected**); static checks passed.
+- Limits: static assertions and Node VM evidence only. Real browser, screen-reader,
+  declared-device install/offline/push-limit testing remains outside this batch. No push
+  subscription, external delivery, or external asset was added.

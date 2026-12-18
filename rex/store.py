@@ -618,6 +618,10 @@ class Store(
                     failures INTEGER NOT NULL,
                     updated_at REAL NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS auth_rate_limits_updated
+                    ON auth_rate_limits(updated_at,key_hash);
+                CREATE INDEX IF NOT EXISTS auth_rate_limits_window
+                    ON auth_rate_limits(window_start);
                 """
             )
             file_metadata_columns = {
