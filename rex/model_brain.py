@@ -22,6 +22,8 @@ from __future__ import annotations
 import json
 import re
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Optional
@@ -195,13 +197,46 @@ def parse_tool_proposals(text: str) -> tuple[str, list[ToolProposal]]:
         if tool in FORBIDDEN_TOOLS or (tool not in READ_TOOLS
                                        and tool not in WRITE_TOOLS):
             continue  # silently drop non-allowlisted proposals
+        if len(json.dumps(args, ensure_ascii=False)) > 4000:
+            continue  # oversized arguments are not a sane proposal
+        if any(p.tool == tool and p.arguments == args for p in proposals):
+            clean = clean.replace(match, "").strip()
+            continue  # duplicate proposal: one approval card is enough
+        if len(proposals) >= 3:
+            clean = clean.replace(match, "").strip()
+            continue  # cap proposals per reply
         proposals.append(ToolProposal(
             tool=tool, arguments=args,
             reason_ar=str(raw.get("reason_ar", ""))[:200],
             requires_approval=tool in WRITE_TOOLS,
             executable_by_model=False))
         clean = clean.replace(match, "").strip()
+    if proposals and not clean:
+        clean = "عندي مقترح بدو موافقتك قبل أي تنفيذ."
     return clean, proposals
+
+
+def _retry_after_seconds(headers: dict) -> float:
+    """Parse Retry-After (delta-seconds or HTTP-date, any header case)."""
+    value = None
+    for key, val in (headers or {}).items():
+        if str(key).lower() == "retry-after":
+            value = val
+            break
+    if value is None:
+        return 60.0
+    try:
+        return max(0.0, min(float(value), 86400.0))
+    except (TypeError, ValueError):
+        pass
+    try:
+        when = parsedate_to_datetime(str(value))
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, min((when - datetime.now(timezone.utc)).total_seconds(),
+                            86400.0))
+    except (TypeError, ValueError, OverflowError):
+        return 60.0
 
 
 def _degrade(reason: str, retry_after: Optional[float] = None) -> BrainResponse:
@@ -230,6 +265,8 @@ class RexModelBrain:
              context_messages: Optional[list[dict]] = None) -> BrainResponse:
         if not self._credential or self.transport is None:
             return _degrade("no_credential")
+        if not isinstance(user_text, str) or len(user_text) > 20000:
+            return _degrade("input_too_large")
         last_reason = "unavailable"
         for provider, model in (PRIMARY, FALLBACK):
             endpoint = FREE_MODELS[provider]["endpoint"]
@@ -243,7 +280,15 @@ class RexModelBrain:
                 return _degrade("rate_limited",
                                 self._rate_limited_until[provider] - time.time())
             messages = [{"role": "system", "content": SYRIAN_SYSTEM_PROMPT}]
-            messages += (context_messages or [])[-10:]
+            # Caller context may never inject a system/tool role or oversized
+            # content; only bounded user/assistant turns pass through.
+            for item in (context_messages or [])[-10:]:
+                if (isinstance(item, dict)
+                        and item.get("role") in ("user", "assistant")
+                        and isinstance(item.get("content"), str)
+                        and len(item["content"]) <= 4000):
+                    messages.append({"role": item["role"],
+                                     "content": item["content"]})
             messages.append({"role": "user", "content": user_text})
             payload = {"model": model, "messages": messages,
                        "max_tokens": self.max_tokens, "temperature": 0.3}
@@ -260,7 +305,7 @@ class RexModelBrain:
                 last_reason = "network_error"
                 continue
             if status == 429:
-                retry = float(resp_headers.get("Retry-After", 60) or 60)
+                retry = _retry_after_seconds(resp_headers)
                 self._rate_limited_until[provider] = time.time() + retry
                 # Hard stop: no retry, no alternate key, no quota bypass.
                 return _degrade("rate_limited_429", retry)
