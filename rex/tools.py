@@ -51,7 +51,7 @@ WRITE_TOOLS = {
     "occurrence.reschedule", "notification.preferences.set",
     "conversation.preferences.set", "brief.outbox.clear",
     "conversation.clear", "task.delete", "goal.delete",
-    "longtask.delete",
+    "longtask.delete", "notification.read_all",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -347,6 +347,11 @@ TOOL_DEFINITIONS = {
     "longtask.delete": {
         "title": "حذف مهمة طويلة محلية نهائيًا", "kind": "write",
         "description": "حذف مهمة طويلة مملوكة واحدة نهائيًا مع خطواتها وروابط أدواتها بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت العنوان والحالة قبل البطاقة، فإذا تغيّرت بعدها يفشل مغلقًا، والحذف لا يُسترجع بالتراجع ولا يوقف مهمة جارية تلقائيًا.",
+    },
+    "notification.read_all": {
+        "title": "تعليم كل الإشعارات غير المقروءة مقروءة",
+        "kind": "write",
+        "description": "تعليم كل إشعارات المستخدم غير المقروءة والمملوكة مقروءة بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت عدد غير المقروء قبل البطاقة، فإذا وصل إشعار جديد أو قُرئ واحد بعدها يفشل مغلقًا، والمؤجّلة تبقى مؤجّلة ولا حذف ولا إرسال خارجي.",
     },
     "conversation.preferences.set": {
         "title": "ضبط تفضيلات سياق المحادثة المحلية", "kind": "write",
@@ -1339,6 +1344,18 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
                 1, 100000)}
         if arguments:
             raise ToolError("brief.outbox.clear needs no arguments")
+        return {}
+    if tool == "notification.read_all":
+        # Proposal form is empty: the model never names a count.
+        # Local review pins the exact current unread count into the
+        # approval payload; that normalized form is re-validated
+        # here at execution. Snoozed rows are never touched.
+        if set(arguments) == {"expected_count"}:
+            return {"expected_count": _integer(
+                arguments.get("expected_count"), "expected_count",
+                1, 100000)}
+        if arguments:
+            raise ToolError("notification.read_all needs no arguments")
         return {}
     if tool == "conversation.clear":
         # Proposal form is empty: the model never names a count.
@@ -2862,6 +2879,23 @@ def execute_local_tool(
         result = {
             "deleted": True, "title": row["title"],
             "status": row["status"], "undoable": False,
+            "live": False, "external_delivery": False,
+        }
+    elif tool == "notification.read_all":
+        # Execution requires the review-pinned unread count: a bare
+        # proposal never marks an inbox whose size the user did not
+        # approve. The store re-checks under its lock inside the
+        # approval transaction, so a notification that arrived (or
+        # was read) after the card fails closed. Snoozed stays.
+        if "expected_count" not in args:
+            raise ToolError(
+                "notification.read_all needs review-pinned arguments",
+                "not_reviewed")
+        marked = store.mark_all_notifications_read(
+            user_id, now, expected_count=args["expected_count"],
+            _manage_transaction=manage_transaction)
+        result = {
+            "marked_read": marked, "unread_remaining": 0,
             "live": False, "external_delivery": False,
         }
     elif tool == "conversation.clear":

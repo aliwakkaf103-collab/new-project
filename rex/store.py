@@ -3317,6 +3317,64 @@ class Store:
             ).fetchone()
         return self._notification_dict(updated, include_history=True)
 
+    def count_unread_notifications(self, user_id: str) -> int:
+        with self.lock:
+            return int(self.db.execute(
+                "SELECT COUNT(*) FROM notifications "
+                "WHERE user_id=? AND status='unread'",
+                (user_id,),
+            ).fetchone()[0])
+
+    def mark_all_notifications_read(
+        self, user_id: str, now: float | None = None, *,
+        expected_count: int | None = None,
+        _manage_transaction: bool = True,
+    ) -> int:
+        # Owner-scoped bulk read: only 'unread' rows change; snoozed
+        # reminders keep their snooze and read rows stay read. When
+        # expected_count is pinned by local review, an inbox that
+        # changed since the approval card (a notification arrived or
+        # was already read) fails closed instead of marking rows the
+        # user never saw counted. _manage_transaction=False lets an
+        # approval executor run inside the approval transaction.
+        if expected_count is not None and (
+                isinstance(expected_count, bool)
+                or not isinstance(expected_count, int)
+                or expected_count < 1):
+            raise NotificationError(
+                "invalid notification expected count", "invalid_count")
+        now = time.time() if now is None else float(now)
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            rows = self.db.execute(
+                "SELECT id,original_due_at,due_at FROM notifications "
+                "WHERE user_id=? AND status='unread' ORDER BY id",
+                (user_id,),
+            ).fetchall()
+            if expected_count is not None and len(rows) != expected_count:
+                raise NotificationError(
+                    "notifications changed since approval", "stale_count")
+            for row in rows:
+                self.db.execute(
+                    "UPDATE notifications SET status='read',read_at=? "
+                    "WHERE id=? AND user_id=? AND status='unread'",
+                    (now, row["id"], user_id),
+                )
+                self.db.execute(
+                    """
+                    INSERT INTO notification_history(
+                        notification_id,user_id,action,original_due_at,
+                        due_at,created_at
+                    ) VALUES(?,?,?,?,?,?)
+                    """,
+                    (row["id"], user_id, "read",
+                     row["original_due_at"], row["due_at"], now),
+                )
+            self._audit_locked(
+                user_id, "reminder.read_all",
+                {"marked_read": len(rows)}, now)
+            return len(rows)
+
     # ---- persistent long tasks and idempotent local steps -------------------
     @staticmethod
     def _long_task_dict(row: sqlite3.Row) -> dict[str, Any]:

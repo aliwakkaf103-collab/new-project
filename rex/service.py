@@ -461,6 +461,25 @@ class RexService:
             findings = findings + [
                 f"brief.outbox.clear records={count}"]
             normalized = {"expected_count": count}
+        if tool == "notification.read_all":
+            # Pin the exact current unread count now, so the
+            # approval payload names how many notifications will be
+            # marked read and an already-empty inbox is rejected
+            # visibly instead of becoming a dead card. Snoozed
+            # reminders are not counted and stay snoozed.
+            try:
+                count = self.store.count_unread_notifications(user_id)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            if count < 1:
+                item["review"]["findings"] = findings + [
+                    "notification.read_all inbox has no unread "
+                    "notifications"]
+                return item, None
+            findings = findings + [
+                f"notification.read_all unread={count}"]
+            normalized = {"expected_count": count}
         if tool == "conversation.clear":
             # Pin the exact stored-turn count now, so the approval
             # payload names how many turns will be wiped and an
