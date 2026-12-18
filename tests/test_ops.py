@@ -1,6 +1,10 @@
+import io
 import sqlite3
+import tarfile
 from datetime import datetime
 from zoneinfo import ZoneInfo
+
+import pytest
 
 from app.ops import Health, backup_data, latest_backup, restore_backup
 
@@ -32,6 +36,22 @@ def test_backup_then_restore_really_recovers(tmp_path):
     assert set(restore_backup(latest_backup(d), d)) == {"app.db", "prefs.json", "qdrant"}
     assert sqlite3.connect(str(d / "app.db")).execute("select x from t").fetchone()[0] == "مرحبا"
     assert (d / "qdrant" / "c" / "f.bin").read_bytes() == b"vec" and "never" in (d / "prefs.json").read_text()
+
+
+def test_restore_rejects_path_traversal_in_qdrant_archive(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    payload = b"must not escape"
+    with tarfile.open(backup / "qdrant.tar.gz", "w:gz") as archive:
+        member = tarfile.TarInfo("../escape.txt")
+        member.size = len(payload)
+        archive.addfile(member, io.BytesIO(payload))
+
+    with pytest.raises(ValueError, match="unsafe path"):
+        restore_backup(backup, data)
+    assert not (tmp_path / "escape.txt").exists()
 
 
 def test_backup_rotation_keeps_last_n(tmp_path):

@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 
 from app import codecheck
@@ -10,6 +12,12 @@ def test_syntax_check_finds_errors_in_several_languages_and_passes_clean_code():
         if good is None:
             pytest.skip("grammar not available offline")
         assert good == 0 and codecheck.syntax_errors(lang, bad) > 0
+
+
+def test_python_syntax_fallback_when_tree_sitter_is_unavailable(monkeypatch):
+    monkeypatch.setitem(sys.modules, "tree_sitter_language_pack", None)
+    assert codecheck.syntax_errors("python", "def f(:\n") > 0
+    assert codecheck.syntax_errors("python", "def f():\n    return 1\n") == 0
 
 
 def test_unknown_language_or_empty_or_huge_code_is_not_judged():
