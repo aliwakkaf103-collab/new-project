@@ -581,6 +581,28 @@ class RexService:
                 "task_id": resolved["task"]["id"],
                 "history_id": resolved["undo"]["history_id"],
             }
+        if tool == "goal.undo":
+            # Resolve the selector to one owned goal and pin the exact
+            # history change the card would undo. A goal with no
+            # undoable change (or whose latest change is its creation,
+            # whose undo would delete it) is rejected visibly.
+            try:
+                from .tools import resolve_undoable_goal
+
+                resolved = resolve_undoable_goal(
+                    self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                "goal.undo undoes "
+                + str(resolved["undo"].get("action"))
+                + f" current status={resolved['goal'].get('status')} "
+                + f"progress={resolved['goal'].get('progress', 0)}"]
+            normalized = {
+                "goal_id": resolved["goal"]["id"],
+                "history_id": resolved["undo"]["history_id"],
+            }
         if tool == "memory.undo":
             # Pin the exact correction history row for this key; a key
             # with no undoable correction is rejected visibly, and no

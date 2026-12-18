@@ -53,6 +53,10 @@ UNDOABLE_TASK_ACTIONS = {
     "updated", "rescheduled", "occurrence.completed",
     "occurrence.rescheduled", "occurrence.cancelled",
 }
+# Goal changes goal.undo may reverse: never "created" (undoing it
+# would delete the goal), never "deleted" (no resurrection), and
+# never "undone" itself (no redo through the undo path).
+UNDOABLE_GOAL_ACTIONS = {"updated", "completed", "archived", "reopened"}
 SNOOZE_OPTIONS = (5, 15, 30, 60)
 MAX_FILES_PER_USER = 1000
 MAX_USER_FILE_BYTES = 50 * 1024 * 1024
@@ -1126,6 +1130,128 @@ class Store:
                         item[field] = None
             result.append(item)
         return result
+
+    _GOAL_SNAPSHOT_FIELDS = (
+        "title", "description", "target_at", "status", "progress",
+        "completed_at",
+    )
+
+    def _goal_undo_candidate(self, user_id: str, goal_id: str):
+        """(history_row, before, after) for the latest goal change.
+
+        Fail-closed shared gate for peek/undo: only the latest row,
+        only an undoable action, both snapshots present and valid,
+        the goal still exists for this user, its current fields still
+        equal the after snapshot, and the change was not a no-op.
+        Returns None when any condition fails. Caller holds the lock.
+        """
+        row = self.db.execute(
+            """
+            SELECT * FROM goal_history
+            WHERE user_id=? AND goal_id=? ORDER BY id DESC LIMIT 1
+            """,
+            (user_id, goal_id),
+        ).fetchone()
+        if row is None or row["action"] not in UNDOABLE_GOAL_ACTIONS:
+            return None
+        try:
+            before = json.loads(row["before_snapshot"]) \
+                if row["before_snapshot"] else None
+            after = json.loads(row["after_snapshot"]) \
+                if row["after_snapshot"] else None
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            return None
+        current = self.get_goal(user_id, goal_id)
+        if current is None:
+            return None
+        fields = self._GOAL_SNAPSHOT_FIELDS
+        if any(current.get(f) != after.get(f) for f in fields):
+            return None
+        if all(before.get(f) == after.get(f) for f in fields):
+            return None
+        try:
+            self._goal_values(
+                before.get("title"), before.get("description", ""),
+                before.get("target_at"), before.get("status"),
+                before.get("progress"), before.get("completed_at"),
+            )
+        except GoalError:
+            return None
+        return row, before, after
+
+    def peek_goal_undo(
+        self, user_id: str, goal_id: str
+    ) -> dict[str, Any] | None:
+        """The undoable goal change, or None (fail closed).
+
+        Same conditions ``undo_goal`` enforces, checked early so
+        local review never makes a dead or destructive card.
+        Metadata only: no snapshots leave the store.
+        """
+        with self.lock:
+            candidate = self._goal_undo_candidate(user_id, goal_id)
+            if candidate is None:
+                return None
+            row = candidate[0]
+            return {"history_id": int(row["id"]), "action": row["action"],
+                    "created_at": row["created_at"]}
+
+    def undo_goal(
+        self, user_id: str, goal_id: str, now: float | None = None,
+        *, expected_history_id: int | None = None,
+        _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        """Undo only the latest goal change, pinned by history id.
+
+        A newer change after the approval card, a creation/deletion/
+        undo as the latest row, or a goal whose current fields no
+        longer match the recorded after snapshot all fail closed.
+        The reversal itself is recorded as an "undone" history row.
+        """
+        now = float(time.time() if now is None else now)
+        # _manage_transaction=False lets an approval executor undo
+        # inside the approval-consumption transaction.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            candidate = self._goal_undo_candidate(user_id, goal_id)
+            if candidate is None:
+                raise GoalError("no undo is available", "no_undo")
+            row, before, _after = candidate
+            if expected_history_id is not None \
+                    and int(row["id"]) != expected_history_id:
+                raise GoalError("goal changed; undo is unavailable",
+                                "conflict")
+            current = self.get_goal(user_id, goal_id)
+            values = self._goal_values(
+                before.get("title"), before.get("description", ""),
+                before.get("target_at"), before.get("status"),
+                before.get("progress"), before.get("completed_at"),
+            )
+            self.db.execute(
+                """
+                UPDATE goals SET title=?,description=?,target_at=?,
+                    status=?,progress=?,updated_at=?,completed_at=?
+                WHERE id=? AND user_id=?
+                """,
+                (
+                    values["title"], values["description"],
+                    values["target_at"], values["status"],
+                    values["progress"], now, values["completed_at"],
+                    goal_id, user_id,
+                ),
+            )
+            restored = self.get_goal(user_id, goal_id)
+            self._record_goal_history(
+                user_id, goal_id, "undone", current, restored, now
+            )
+            self._audit_locked(
+                user_id, "goal.undone",
+                {"goal_id": goal_id, "history_id": int(row["id"])}, now,
+            )
+            return {"item": restored, "undone": True,
+                    "action": row["action"]}
 
     def peek_memory_undo(
         self, user_id: str, key: str
@@ -5307,7 +5433,7 @@ class Store:
         if not isinstance(item, dict):
             raise StoreError("invalid goal history backup")
         action = item.get("action")
-        if action not in {"created", "updated", "completed", "archived", "reopened", "deleted"}:
+        if action not in {"created", "updated", "completed", "archived", "reopened", "deleted", "undone"}:
             raise StoreError("invalid goal history action")
         return {
             "goal_id": cls._text(item, "goal_id", 180),

@@ -35,7 +35,7 @@ WRITE_TOOLS = {
     "task.reopen", "task.rename", "task.undo",
     "reminder.create", "reminder.cancel",
     "goal.create", "goal.complete", "goal.progress", "goal.archive",
-    "goal.reopen", "goal.update", "memory.correct",
+    "goal.reopen", "goal.update", "goal.undo", "memory.correct",
     "memory.remember", "memory.forget", "memory.undo",
     "notification.snooze", "notification.read",
     "longtask.create", "longtask.pause", "longtask.resume",
@@ -172,6 +172,10 @@ TOOL_DEFINITIONS = {
     "goal.update": {
         "title": "تعديل هدف محلي", "kind": "write",
         "description": "تعديل عنوان أو وصف أو تاريخ هدف نشط ومملوك بعد موافقة تطابق الحمولة تماماً؛ لا تغيير حالة أو تقدّم.",
+    },
+    "goal.undo": {
+        "title": "التراجع عن تغيير هدف محلي", "kind": "write",
+        "description": "التراجع عن آخر تغيير قابل للتراجع على هدف مملوك (تقدّم/إكمال/أرشفة/إعادة فتح/تعديل) بعد موافقة تطابق الحمولة تماماً؛ لا يتراجع عن الإنشاء فلا يحذف هدفًا، ولا يستعيد محذوفًا.",
     },
     "memory.correct": {
         "title": "تصحيح ذاكرة محلية", "kind": "write",
@@ -809,6 +813,18 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         }
     if tool in {"goal.complete", "goal.archive", "goal.reopen"}:
         return _goal_selector(tool, arguments)
+    if tool == "goal.undo":
+        # Proposal form is one selector only: the model never names a
+        # history row. Local review resolves the goal and pins the
+        # exact history_id it would undo into the approval payload;
+        # that normalized form is re-validated here at execution.
+        if set(arguments) == {"goal_id", "history_id"}:
+            return {
+                "goal_id": _string(arguments.get("goal_id"), "goal_id", 180),
+                "history_id": _integer(
+                    arguments.get("history_id"), "history_id", 1, 10**18),
+            }
+        return _goal_selector(tool, arguments)
     if tool == "goal.progress":
         # Selector plus the exact percentage the user stated. 100 is
         # completion (goal.complete), never a progress value, so a
@@ -997,6 +1013,24 @@ def resolve_undoable_task(store: Store, user_id: str,
     if peek is None:
         raise ToolError("task has no undoable change", "no_undo")
     return {"task": row, "undo": peek}
+
+
+def resolve_undoable_goal(store: Store, user_id: str,
+                          selector: dict[str, Any]) -> dict[str, Any]:
+    """One owned goal (any status) with a pinned undoable change.
+
+    Returns {"goal": row, "undo": peek} where peek pins the exact
+    history_id/action review saw. No undoable change -- including a
+    goal whose latest change is its creation, whose undo would
+    delete it -- raises instead of making a destructive card.
+    """
+    row = _resolve_goal(
+        store, user_id, selector,
+        {"active", "completed", "archived"}, "owned")
+    peek = store.peek_goal_undo(user_id, row["id"])
+    if peek is None:
+        raise ToolError("goal has no undoable change", "no_undo")
+    return {"goal": row, "undo": peek}
 
 
 def resolve_undoable_memory(store: Store, user_id: str,
@@ -1825,6 +1859,25 @@ def execute_local_tool(
             "status": item.get("status"), "due_at": item.get("due_at"),
             "undone": True, "undone_action": undone.get("action"),
         }
+    elif tool == "goal.undo":
+        # Execution requires the review-pinned form: a bare selector
+        # has no pinned change, so it can never guess what to undo.
+        if "history_id" not in args:
+            raise ToolError(
+                "goal.undo needs a review-pinned history_id", "no_undo")
+        undone = store.undo_goal(
+            user_id, args["goal_id"], now=now,
+            expected_history_id=args["history_id"],
+            _manage_transaction=manage_transaction,
+        )
+        item = undone.get("item") or {}
+        result = {
+            "id": item.get("id"), "title": item.get("title"),
+            "status": item.get("status"),
+            "progress": item.get("progress"),
+            "target_at": item.get("target_at"),
+            "undone": True, "undone_action": undone.get("action"),
+        }
     elif tool == "memory.undo":
         if "history_id" not in args:
             raise ToolError(
@@ -2012,6 +2065,7 @@ __all__ = [
     "resolve_pausable_longtask", "resolve_reopenable_goal",
     "resolve_resumable_longtask",
     "resolve_reopenable_task", "resolve_snoozable_notification",
-    "resolve_undoable_memory", "resolve_undoable_task",
+    "resolve_undoable_goal", "resolve_undoable_memory",
+    "resolve_undoable_task",
     "resolve_unread_notification", "tool_catalog",
 ]
