@@ -145,6 +145,18 @@ class PromiseStatusIn(BaseModel):
     model_config = {"extra": "forbid"}
 
 
+class ImportIn(BaseModel):
+    content: str = Field(min_length=1, max_length=1_000_000)
+    format: str = Field(default="json", pattern="^(json|jsonl)$")
+    model_config = {"extra": "forbid"}
+
+
+class ImportApplyIn(BaseModel):
+    batch_id: str = Field(min_length=1, max_length=180)
+    confirm: bool = False
+    model_config = {"extra": "forbid"}
+
+
 class TaskIn(BaseModel):
     title: str = Field(min_length=1, max_length=500)
     due_at: str | float
@@ -397,7 +409,7 @@ def create_app(
     @app.exception_handler(ProvenanceError)
     async def provenance_error(_request: Request, exc: ProvenanceError) -> JSONResponse:
         status = 404 if exc.code == "not_found" else (
-            409 if exc.code in {"consent_required", "confirmation_required", "duplicate_identity", "identity_conflict"} else 400
+            409 if exc.code in {"consent_required", "confirmation_required", "duplicate_identity", "identity_conflict", "import_already_applied"} else 400
         )
         return _json_error(status, str(exc), exc.code)
 
@@ -652,6 +664,22 @@ def create_app(
             ),
             "mode": "local_mock", "live": False, "external_action": False,
         }
+
+    @router.post("/api/import/preview")
+    def preview_import(
+        payload: ImportIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return store.preview_import(
+            context.user_id, payload.content, payload.format, clock()
+        )
+
+    @router.post("/api/import/apply")
+    def apply_import(
+        payload: ImportApplyIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return store.apply_import(
+            context.user_id, payload.batch_id, clock(), confirm=payload.confirm
+        )
 
     @router.get("/api/tasks")
     def tasks(

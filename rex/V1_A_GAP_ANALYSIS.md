@@ -13,7 +13,20 @@ Implemented and tested together:
 
 Evidence: the focused provenance suite passed **5 tests**; the complete Rex suite passed **176 tests**; the full repository run passed **1563 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
 
-Limits: this is an API/store increment, not a new browser workflow. Open-format import preview/apply, external or unregistered derivative purges, and backup/restore coverage for the new people/preference/promise tables remain later work. No live model, linking, publishing, payment, or secret handling was added.
+Limits: this is an API/store increment, not a new browser workflow. External or unregistered derivative purges and backup/restore coverage for the new people/preference/promise tables remain later work; open-format import preview/apply is covered in B2 below. No live model, linking, publishing, payment, or secret handling was added.
+
+## Completed batch B2: bounded open-format import preview and confirmed apply
+
+Implemented and tested together:
+
+1. Local JSON and JSONL parsing with a 1 MB content bound, 200-item bound, field validation, and Unicode-preserving Arabic values.
+2. Identity-based duplicate detection, existing-memory/task conflict reporting, explicit-consent blocking for memories, and pending-task-only import scope.
+3. Persistent preview batches and an explicitly confirmed, atomic local apply. Conflicts are skipped rather than overwritten; invalid or unsupported rows never execute.
+4. Existing memory/task validators and audit/history paths are reused; import preview metadata is not an external delivery or publishing action.
+
+Evidence: the combined provenance/import focused suite passed **10 tests**; the complete Rex suite passed **181 tests**; the full repository run passed **1568 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: occurrence/history import and automatic conflict resolution are not implemented. The new provenance tables and transient import-batch metadata are not yet included in backup/restore, and there is no browser import control or external derivative purge. No live provider, payment, secret, linking, or publishing path was added.
 
 ## Completed batch: task and reminder lifecycle (schema v6)
 

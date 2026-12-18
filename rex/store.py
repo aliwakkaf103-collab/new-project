@@ -21,6 +21,7 @@ from contextlib import nullcontext, suppress
 from pathlib import Path
 from typing import Any, Callable
 
+from .importer import ImportMixin
 from .provenance import ProvenanceMixin
 from .scheduling import (
     DEFAULT_TIMEZONE,
@@ -154,7 +155,7 @@ LEFT JOIN task_metadata ON task_metadata.task_id=tasks.id
 """
 
 
-class Store(ProvenanceMixin):
+class Store(ProvenanceMixin, ImportMixin):
     """A small, thread-safe store for the local V1-A journeys.
 
     A single connection is guarded by an reentrant lock.  File-backed databases use
@@ -533,6 +534,16 @@ class Store(ProvenanceMixin):
                 );
                 CREATE INDEX IF NOT EXISTS personal_promises_user
                     ON personal_promises(user_id,category,status);
+                CREATE TABLE IF NOT EXISTS import_batches(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    preview_json TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    applied_at REAL,
+                    status TEXT NOT NULL DEFAULT 'preview'
+                );
+                CREATE INDEX IF NOT EXISTS import_batches_user
+                    ON import_batches(user_id,status,created_at);
                 """
             )
             file_metadata_columns = {
@@ -903,6 +914,7 @@ class Store(ProvenanceMixin):
         category: Any = _UNSET, person: Any = _UNSET, source_turn: Any = _UNSET,
         origin: Any = _UNSET, consent: Any = _UNSET, confirmed_at: Any = _UNSET,
         reason: Any = _UNSET, _audit_event: str = "memory.saved",
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         """Save a value and retain an immutable snapshot of every prior state."""
         now = float(time.time() if now is None else now)
@@ -913,7 +925,8 @@ class Store(ProvenanceMixin):
             raise StoreError("invalid memory fields")
         if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
             raise StoreError("invalid memory confidence")
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             before = self._memory_row_locked(user_id, key)
             prior = self._memory_snapshot(before) if before is not None else None
             category = (prior["category"] if prior else "fact") if category is _UNSET else category
