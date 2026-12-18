@@ -42,6 +42,7 @@ WRITE_TOOLS = {
     "goal.create", "goal.complete", "goal.progress", "goal.archive",
     "goal.reopen", "goal.update", "goal.undo", "memory.correct",
     "memory.remember", "memory.forget", "memory.undo",
+    "memory.review.resolve",
     "notification.snooze", "notification.read",
     "longtask.create", "longtask.pause", "longtask.resume",
     "longtask.cancel", "longtask.advance", "longtask.attach",
@@ -266,6 +267,10 @@ TOOL_DEFINITIONS = {
     "memory.undo": {
         "title": "التراجع عن تصحيح ذاكرة محلية", "kind": "write",
         "description": "التراجع عن آخر تصحيح لذاكرة مملوكة بمفتاحها الدقيق بعد موافقة تطابق الحمولة تماماً؛ إذا تغيّرت الذاكرة بعد التصحيح يفشل مغلقًا.",
+    },
+    "memory.review.resolve": {
+        "title": "حلّ مراجعة رابط ذاكرة محلي", "kind": "write",
+        "description": "حلّ رابط واحد يحتاج مراجعة بعد تصحيح ذاكرة (إبقاء يعيده نشطًا، إبطال يلغيه ويلغي مهمته/إشعاره المرتبط محليًا) بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت الرابط الدقيق قبل البطاقة، والذاكرة نفسها لا تُحذف.",
     },
     "notification.snooze": {
         "title": "تأجيل إشعار محلي", "kind": "write",
@@ -1138,6 +1143,38 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         if set(arguments) != {"key"}:
             raise ToolError("memory.undo needs only key")
         return {"key": _string(arguments.get("key"), "key", 120)}
+    if tool == "memory.review.resolve":
+        # Proposal form: exact key + kind + title as shown by
+        # memory.review + the user's explicit decision; the model
+        # never names a derivative/reference id. Local review pins
+        # the exact derivative_id into the approval payload; that
+        # normalized form is re-validated here at execution.
+        if set(arguments) == {"key", "kind", "title", "decision",
+                              "derivative_id"}:
+            result = {
+                "key": _string(arguments.get("key"), "key", 120),
+                "kind": arguments.get("kind"),
+                "title": _string(arguments.get("title"), "title", 500),
+                "decision": arguments.get("decision"),
+                "derivative_id": _string(
+                    arguments.get("derivative_id"), "derivative_id", 180),
+            }
+        elif set(arguments) == {"key", "kind", "title", "decision"}:
+            result = {
+                "key": _string(arguments.get("key"), "key", 120),
+                "kind": arguments.get("kind"),
+                "title": _string(arguments.get("title"), "title", 500),
+                "decision": arguments.get("decision"),
+            }
+        else:
+            raise ToolError(
+                "memory.review.resolve needs key, kind, title and "
+                "decision only")
+        if result["kind"] not in {"task", "notification", "brief"}:
+            raise ToolError("invalid memory.review.resolve kind")
+        if result["decision"] not in {"keep", "invalidate"}:
+            raise ToolError("invalid memory.review.resolve decision")
+        return result
     if tool == "notification.snooze":
         # Minutes must be one bounded option the user stated; any other
         # duration is rejected, never rounded into an invented schedule.
@@ -1661,6 +1698,30 @@ def _approval_argument_summary(payload: Any) -> dict[str, Any]:
         elif isinstance(value, dict):
             summary[key] = {"fields": len(value)}
     return summary
+
+
+def resolve_memory_review_item(store, user_id, args):
+    """Resolve one needs_review derivative by key+kind+title.
+
+    Fail closed on missing/foreign/ambiguous: the approval card must
+    name exactly one link, never a guess.
+    """
+    rows = store.memory_derivatives(user_id, args["key"])
+    wanted = normalise_text(args["title"])
+    matches = [
+        r for r in rows
+        if r.get("status") == "needs_review"
+        and r.get("kind") == args["kind"]
+        and normalise_text(str(r.get("title") or "")) == wanted
+    ]
+    if not matches:
+        raise ToolError(
+            "memory review item not found for this user", "not_found")
+    if len(matches) > 1:
+        raise ToolError(
+            "memory review item is ambiguous; name it more exactly",
+            "ambiguous")
+    return matches[0]
 
 
 def execute_local_tool(
@@ -2609,6 +2670,29 @@ def execute_local_tool(
         result = {
             "memory_key": args["key"], "deleted": True,
             "derivative_count": preview.get("derivative_count", 0),
+        }
+    elif tool == "memory.review.resolve":
+        # Execution requires the review-pinned form: a bare proposal
+        # never guesses which link the user approved. Re-resolve so
+        # a link already resolved (or changed) after the card fails
+        # closed, and run inside the approval transaction.
+        if "derivative_id" not in args:
+            raise ToolError(
+                "memory.review.resolve needs review-pinned arguments",
+                "not_reviewed")
+        row = resolve_memory_review_item(store, user_id, args)
+        if row.get("id") != args["derivative_id"]:
+            raise ToolError(
+                "memory review item changed since approval", "stale")
+        resolved = store.resolve_memory_review(
+            user_id, args["derivative_id"], args["decision"], now,
+            _manage_transaction=manage_transaction)
+        result = {
+            "key": resolved["memory_key"], "kind": resolved["kind"],
+            "title": resolved["title"][:200],
+            "status": resolved["status"],
+            "decision": resolved["decision"],
+            "live": False, "external_delivery": False,
         }
     elif tool in {"notification.snooze", "notification.read"}:
         # Re-resolve at execution: state may have changed after the

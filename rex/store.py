@@ -1429,7 +1429,7 @@ class Store:
         # oldest first so the longest-waiting review surfaces first.
         # Bounded in SQL: a count plus at most `limit` rows, never an
         # unbounded scan into memory. Read-only; resolving a review
-        # is a separate, future approval-gated action.
+        # is the separate approval-gated resolve_memory_review.
         if isinstance(limit, bool) or not isinstance(limit, int) \
                 or not 1 <= limit <= 50:
             raise StoreError("invalid memory review limit")
@@ -1447,6 +1447,54 @@ class Store:
                 (user_id, limit),
             ).fetchall()
         return {"total": int(total), "items": [dict(r) for r in rows]}
+
+    def resolve_memory_review(
+        self, user_id: str, derivative_id: str, decision: str,
+        now: float | None = None, *, _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        # Resolve exactly one owner-scoped needs_review link: "keep"
+        # returns it to active; "invalidate" marks it invalidated and
+        # cancels the linked task/notification exactly like memory
+        # deletion does. Anything else (missing, foreign, already
+        # resolved) fails closed; the memory itself is never touched.
+        if decision not in {"keep", "invalidate"}:
+            raise StoreError("invalid memory review decision")
+        now = float(time.time() if now is None else now)
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            row = self.db.execute(
+                """SELECT * FROM memory_derivatives
+                   WHERE id=? AND user_id=? AND status='needs_review'""",
+                (derivative_id, user_id),
+            ).fetchone()
+            if row is None:
+                raise StoreError("memory review item not found")
+            status = "active" if decision == "keep" else "invalidated"
+            self.db.execute(
+                """UPDATE memory_derivatives SET status=?,updated_at=?
+                   WHERE id=? AND user_id=? AND status='needs_review'""",
+                (status, now, derivative_id, user_id),
+            )
+            if decision == "invalidate":
+                if row["kind"] == "task":
+                    self._cancel_memory_task_locked(
+                        user_id, row["reference_id"], now)
+                elif row["kind"] == "notification":
+                    notification = self.db.execute(
+                        "SELECT * FROM notifications WHERE id=? AND user_id=?",
+                        (row["reference_id"], user_id),
+                    ).fetchone()
+                    if notification is not None:
+                        self._set_occurrence_notification_state(
+                            user_id, notification["task_id"],
+                            notification["occurrence_key"], "cancelled", now)
+            self._audit_locked(
+                user_id, "memory.review.resolved",
+                {"derivative_id": derivative_id, "kind": row["kind"],
+                 "decision": decision}, now)
+            return {"memory_key": row["memory_key"], "kind": row["kind"],
+                    "title": row["title"], "status": status,
+                    "decision": decision}
 
     def preview_memory_deletion(self, user_id: str, key: str) -> dict[str, Any]:
         with self.lock:

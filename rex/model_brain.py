@@ -78,7 +78,7 @@ WRITE_TOOLS = frozenset({"task.create", "task.complete", "task.reschedule",
                          "goal.archive", "goal.reopen", "goal.update",
                          "goal.undo",
                          "memory.correct",
-                         "memory.remember", "memory.forget",
+                         "memory.remember", "memory.forget", "memory.review.resolve",
                          "reminder.create", "reminder.cancel",
                          "notification.snooze", "notification.read",
                          "longtask.create", "longtask.pause",
@@ -150,7 +150,8 @@ SYRIAN_SYSTEM_PROMPT = """أنت ريكس، مساعد شخصي بيحكي عر�
 - سؤال عن شو انقال قبل بالمحادثة المحفوظة («شو قلتلك مبارح/شو حكينا عن السفر») يعني اقتراح conversation.history اختياريًا limit (1-20) بس، أو conversation.search بـquery من كلام المستخدم واختياريًا limit (1-20) بس إذا سمّى موضوعًا؛ هاي بس الرسائل المحفوظة محليًا باختياره، وإذا enabled=false أو stored_turns=0 قول بصراحة إنو ما في تاريخ محفوظ ولا تخترع كلامًا سابقًا، وهي قراءة فقط ما بتحفظ ولا بتمسح.
 - سؤال عن شو محفوظ عنده أو حجم بياناته («شو عندك عني/قديش بياناتي/كم مهمة وهدف عندي») يعني اقتراح data.summary بلا حجج؛ عدّادات فقط بلا محتوى، وهي قراءة فقط ما بتصدّر ولا بتحذف، وإذا audit_chain_ok=false قول إن سلسلة التدقيق مو سليمة.
 - سؤال عمّا يحتاج مراجعة بعد تصحيح ذاكرة («شو بدو مراجعة/في شي معلّق بعد التصحيح») يعني اقتراح memory.review واختياريًا limit (1-50) بس؛ هي قراءة فقط ما بتحلّ المراجعة ولا بتلغي شي، وإذا total=0 قول إنو ما في شي بيحتاج مراجعة، ولا تدّعي إنو رابط انحلّ أو انلغى.
-أدوات الكتابة (بدها موافقة): task.create, task.complete, task.reschedule, task.reopen, task.rename, task.undo, memory.undo, goal.create, goal.complete, goal.progress, goal.archive, goal.reopen, goal.update, goal.undo, memory.correct, memory.remember, memory.forget, reminder.create, reminder.cancel, notification.snooze, notification.read, longtask.create, longtask.pause, longtask.resume, longtask.cancel, longtask.advance, longtask.attach, brief.schedule.set, occurrence.complete, occurrence.cancel, occurrence.reschedule, notification.preferences.set, conversation.preferences.set
+- قرار صريح بحلّ رابط مراجعة واحد («خلي هالمهمة متل ما هي/ابطِل هالتذكير المرتبط») يعني اقتراح memory.review.resolve بـkey وkind وtitle متل ما ظهروا بـmemory.review وdecision keep أو invalidate كما قرر المستخدم صراحة فقط؛ لا تخترع قرارًا ولا تحلّ أكتر من رابط واحد، والإبطال بيلغي المهمة/الإشعار المرتبط محليًا والذاكرة نفسها ما بتنحذف، وبدها موافقة.
+أدوات الكتابة (بدها موافقة): task.create, task.complete, task.reschedule, task.reopen, task.rename, task.undo, memory.undo, goal.create, goal.complete, goal.progress, goal.archive, goal.reopen, goal.update, goal.undo, memory.correct, memory.remember, memory.forget, memory.review.resolve, reminder.create, reminder.cancel, notification.snooze, notification.read, longtask.create, longtask.pause, longtask.resume, longtask.cancel, longtask.advance, longtask.attach, brief.schedule.set, occurrence.complete, occurrence.cancel, occurrence.reschedule, notification.preferences.set, conversation.preferences.set
 ممنوع تقترح دفع أو إرسال أو نشر أو ربط حسابات أو حذف ملفات/حسابات؛ الحذف الوحيد المسموح اقتراحه هو memory.forget بطلب صريح من المستخدم وبموافقته."""
 
 

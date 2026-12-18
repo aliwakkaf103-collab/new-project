@@ -426,6 +426,24 @@ class RexService:
                     item["review"]["findings"] = findings + [
                         "memory.forget preview failed"]
                     return item, None
+        if tool == "memory.review.resolve":
+            # Resolve key+kind+title to exactly one needs_review link
+            # now, so the approval payload pins its derivative_id and
+            # a missing/ambiguous/already-resolved item is rejected
+            # visibly instead of becoming a dead or wrong card.
+            try:
+                from .tools import resolve_memory_review_item
+
+                row = resolve_memory_review_item(
+                    self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                "memory.review.resolve decision="
+                + normalized["decision"] + " kind=" + row["kind"]
+                + " title=" + str(row.get("title") or "")[:120]]
+            normalized = {**normalized, "derivative_id": row["id"]}
         if tool == "memory.correct":
             # A correction for a key the user does not have can never
             # execute; reject visibly instead of a dead approval card.
