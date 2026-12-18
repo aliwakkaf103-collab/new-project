@@ -23,6 +23,9 @@ class StubStore:
     def list_goals(self, user_id):
         return list(self.goals)
 
+    def get_goal(self, user_id, goal_id):
+        return next((r for r in self.goals if r["id"] == goal_id), None)
+
     def list_memories(self, user_id, query=None):
         rows = [{"memory_key": "الاسم", "value": "علاء",
                  "category": "fact", "updated_at": 1.0}]
@@ -151,6 +154,8 @@ def test_invalid_write_arguments_rejected_without_approval():
 
 def test_model_cannot_waive_approval_for_write_tool():
     store = StubStore()
+    store.goals.append({"id": "g1", "title": "هدف", "status": "active",
+                        "progress": 0})
     proposal = ToolProposal(
         tool="goal.complete", arguments={"goal_id": "g1"},
         reason_ar="إنجاز", requires_approval=False)  # model lies; catalog decides

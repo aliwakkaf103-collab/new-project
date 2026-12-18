@@ -424,6 +424,20 @@ class RexService:
             normalized = {"task_id": row["id"]}
             if tool == "task.reschedule":
                 normalized["due_at"] = reviewed_due_at
+        if tool == "goal.complete":
+            # Same gate as task lifecycle tools: resolve title/query (or
+            # verify the id) against this user's active goals now, so the
+            # approval payload carries the exact goal_id and an ambiguous,
+            # missing, or already-completed goal is rejected visibly
+            # instead of becoming a dead or wrong approval card.
+            try:
+                from .tools import resolve_active_goal
+
+                row = resolve_active_goal(self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            normalized = {"goal_id": row["id"]}
         requires_approval = tool in WRITE_TOOLS
         item.update({
             "arguments": normalized,

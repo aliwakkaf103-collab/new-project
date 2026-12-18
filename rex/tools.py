@@ -65,7 +65,7 @@ TOOL_DEFINITIONS = {
     },
     "goal.complete": {
         "title": "إكمال هدف محلي", "kind": "write",
-        "description": "إكمال هدف مملوك بعد موافقة تطابق الحمولة تماماً.",
+        "description": "إكمال هدف نشط ومملوك بعد موافقة تطابق الحمولة تماماً.",
     },
     "memory.correct": {
         "title": "تصحيح ذاكرة محلية", "kind": "write",
@@ -109,6 +109,24 @@ def _task_selector(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if keys == {"query"}:
         return {"query": _string(arguments.get("query"), "query", 500)}
     raise ToolError(f"{tool} needs exactly one of task_id, title, query")
+
+
+def _goal_selector(arguments: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one selector: a known goal_id, or a title/query to resolve.
+
+    Same discipline as task selectors: the model must never invent an id;
+    when it does not know one it proposes the title as the user said it,
+    and resolution (unique active owned goal) happens locally before any
+    approval card is created.
+    """
+    keys = set(arguments)
+    if keys == {"goal_id"}:
+        return {"goal_id": _string(arguments.get("goal_id"), "goal_id", 180)}
+    if keys == {"title"}:
+        return {"title": _string(arguments.get("title"), "title", 500)}
+    if keys == {"query"}:
+        return {"query": _string(arguments.get("query"), "query", 500)}
+    raise ToolError("goal.complete needs exactly one of goal_id, title, query")
 
 
 def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
@@ -263,9 +281,7 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "target_at": target_at,
         }
     if tool == "goal.complete":
-        if set(arguments) != {"goal_id"}:
-            raise ToolError("goal.complete needs only goal_id")
-        return {"goal_id": _string(arguments.get("goal_id"), "goal_id", 180)}
+        return _goal_selector(arguments)
     if tool == "memory.correct":
         # Only the key and the new value: the model must never set
         # provenance/consent/confidence metadata for a correction.
@@ -325,6 +341,41 @@ def resolve_open_task(store: Store, user_id: str,
         raise ToolError(
             f"task selector matched {len(matches)} open tasks",
             "ambiguous_task" if matches else "not_found",
+        )
+    return matches[0]
+
+
+def resolve_active_goal(store: Store, user_id: str,
+                        selector: dict[str, Any]) -> dict[str, Any]:
+    """Resolve a selector to exactly one active owned goal, fail closed.
+
+    Missing, foreign, already-completed/archived, or ambiguous (zero or
+    several title matches) selectors raise instead of guessing, so an
+    approval card can never point at the wrong goal or re-complete one.
+    """
+    goal_id = selector.get("goal_id")
+    if goal_id:
+        row = store.get_goal(user_id, goal_id)
+        if row is None:
+            raise ToolError("goal not found for this user", "not_found")
+        if row.get("status") != "active":
+            raise ToolError("goal is not active", "not_active")
+        return row
+    wanted = normalise_text(selector.get("title") or selector.get("query") or "")
+    if not wanted:
+        raise ToolError("goal selector is empty")
+    active_rows = [
+        row for row in store.list_goals(user_id)
+        if row.get("status") == "active"
+    ]
+    exact = [r for r in active_rows if normalise_text(r.get("title", "")) == wanted]
+    matches = exact or [
+        r for r in active_rows if wanted in normalise_text(r.get("title", ""))
+    ]
+    if len(matches) != 1:
+        raise ToolError(
+            f"goal selector matched {len(matches)} active goals",
+            "ambiguous_goal" if matches else "not_found",
         )
     return matches[0]
 
@@ -419,8 +470,9 @@ def execute_local_tool(
             _manage_transaction=manage_transaction,
         )
     elif tool == "goal.complete":
+        row = resolve_active_goal(store, user_id, args)
         result = store.complete_goal(
-            user_id, args["goal_id"], now, _manage_transaction=manage_transaction
+            user_id, row["id"], now, _manage_transaction=manage_transaction
         )
     elif tool == "memory.correct":
         # patch_memory fails closed when the key does not exist, so a
@@ -448,5 +500,5 @@ def execute_local_tool(
 __all__ = [
     "OPEN_TASK_STATUSES", "READ_ONLY_TOOLS", "TOOL_DEFINITIONS",
     "WRITE_TOOLS", "ToolError", "execute_local_tool", "normalize_tool_call",
-    "resolve_open_task", "tool_catalog",
+    "resolve_active_goal", "resolve_open_task", "tool_catalog",
 ]
