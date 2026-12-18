@@ -44,6 +44,13 @@ from .google_readonly import (
     google_scope_manifest,
     synthetic_fixture_evidence,
 )
+from .google_write import (
+    execute_write_proposal,
+    google_write_evidence,
+    google_write_proposal,
+    google_write_proposal_catalog,
+    google_write_scope_blockers,
+)
 from .integration_factory import (
     FACTORY_ACTION_PREFIX,
     create_integration,
@@ -196,6 +203,17 @@ class WhatsAppTemplateTransitionIn(BaseModel):
     template_id: str = Field(min_length=1, max_length=80)
     from_state: str = Field(min_length=1, max_length=40)
     to_state: str = Field(min_length=1, max_length=40)
+    approved: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class GoogleWriteProposalIn(BaseModel):
+    operation: str = Field(min_length=1, max_length=80)
+    model_config = {"extra": "forbid"}
+
+
+class GoogleWriteExecuteIn(BaseModel):
+    proposal: dict[str, Any]
     approved: bool = False
     model_config = {"extra": "forbid"}
 
@@ -2019,6 +2037,48 @@ def create_app(
     ) -> dict[str, Any]:
         """Synthetic fixture evidence: local fixtures are the only data source."""
         return synthetic_fixture_evidence(clock())
+
+    @router.get("/api/integrations/google/write-proposals")
+    def google_write_proposals(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Approval-gated write proposal contracts; execution blocked."""
+        return google_write_proposal_catalog()
+
+    @router.post("/api/integrations/google/write-proposals/propose")
+    def google_write_propose(
+        payload: GoogleWriteProposalIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Create one pending, owner-bound write proposal (a contract only)."""
+        return google_write_proposal(
+            payload.operation,
+            owner_user_id=context.user_id,
+            now=clock(),
+        )
+
+    @router.post("/api/integrations/google/write-proposals/execute")
+    def google_write_execute(
+        payload: GoogleWriteExecuteIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Always refuses: no approval flag executes a Google write."""
+        return execute_write_proposal(payload.proposal, approved=payload.approved)
+
+    @router.get("/api/integrations/google/write-scopes")
+    def google_write_scopes(
+        scope: str | None = Query(default=None, max_length=200),
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Scope escalation blockers; any supplied scope fails closed."""
+        return google_write_scope_blockers(scope)
+
+    @router.get("/api/integrations/google/write-evidence")
+    def google_write_evidence_route(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Refusal evidence for every proposal over synthetic fixtures."""
+        return google_write_evidence(clock())
 
     @router.post("/api/integrations/factory/proposals", status_code=201)
     def create_factory_proposal(
