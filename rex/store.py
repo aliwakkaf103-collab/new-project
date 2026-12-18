@@ -35,9 +35,11 @@ APPROVAL_TTL = 15 * 60
 MAX_REPEAT_MINUTES = 7 * 24 * 60
 LONG_TASK_STATUSES = {"pending", "running", "paused", "interrupted", "completed", "cancelled"}
 NOTIFICATION_STATUSES = {"unread", "snoozed", "read", "cancelled"}
+GOAL_STATUSES = {"active", "completed", "archived"}
 SNOOZE_OPTIONS = (5, 15, 30, 60)
 MAX_FILES_PER_USER = 1000
 MAX_USER_FILE_BYTES = 50 * 1024 * 1024
+MAX_GOALS_PER_USER = 1000
 
 
 class StoreError(ValueError):
@@ -64,6 +66,12 @@ class NotificationError(StoreError):
 
 class TaskError(StoreError):
     def __init__(self, message: str, code: str = "invalid_task"):
+        super().__init__(message)
+        self.code = code
+
+
+class GoalError(StoreError):
+    def __init__(self, message: str, code: str = "invalid_goal"):
         super().__init__(message)
         self.code = code
 
@@ -237,6 +245,19 @@ class Store:
                     last_fired_at REAL
                 );
                 CREATE INDEX IF NOT EXISTS tasks_user_due ON tasks(user_id, status, due_at);
+                CREATE TABLE IF NOT EXISTS goals(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    target_at REAL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    progress INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    completed_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS goals_user ON goals(user_id, status, updated_at);
                 CREATE TABLE IF NOT EXISTS approvals(
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -2948,6 +2969,169 @@ class Store:
             previous = row["hash"]
         return True
 
+    # ---- personal goals -----------------------------------------------------
+    @staticmethod
+    def _goal_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        return {
+            "id": row["id"],
+            "user_id": row["user_id"],
+            "title": row["title"],
+            "description": row["description"],
+            "target_at": row["target_at"],
+            "status": row["status"],
+            "progress": row["progress"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "completed_at": row["completed_at"],
+        }
+
+    @classmethod
+    def _goal_values(
+        cls, title: Any, description: Any, target_at: Any, status: Any,
+        progress: Any, completed_at: Any,
+    ) -> dict[str, Any]:
+        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 500:
+            raise GoalError("invalid goal title")
+        if not isinstance(description, str) or len(description) > 5000:
+            raise GoalError("invalid goal description")
+        if target_at is not None and (
+            isinstance(target_at, bool) or not isinstance(target_at, (int, float))
+            or not math.isfinite(target_at)
+        ):
+            raise GoalError("invalid goal target")
+        if status not in GOAL_STATUSES:
+            raise GoalError("invalid goal status")
+        if isinstance(progress, bool) or not isinstance(progress, int) or not 0 <= progress <= 100:
+            raise GoalError("invalid goal progress")
+        if completed_at is not None and (
+            isinstance(completed_at, bool) or not isinstance(completed_at, (int, float))
+            or not math.isfinite(completed_at)
+        ):
+            raise GoalError("invalid goal completion time")
+        if status == "completed" and (progress != 100 or completed_at is None):
+            raise GoalError("completed goals need 100 percent and a completion time")
+        if status == "active" and completed_at is not None:
+            raise GoalError("active goals cannot have a completion time")
+        return {
+            "title": title.strip(), "description": description,
+            "target_at": float(target_at) if target_at is not None else None,
+            "status": status, "progress": progress,
+            "completed_at": float(completed_at) if completed_at is not None else None,
+        }
+
+    def create_goal(
+        self, user_id: str, title: str, description: str = "",
+        target_at: float | None = None, now: float | None = None,
+    ) -> dict[str, Any]:
+        now = time.time() if now is None else now
+        values = self._goal_values(title, description, target_at, "active", 0, None)
+        goal_id = _new_id()
+        with self.lock, self.db:
+            goal_count = self.db.execute(
+                "SELECT COUNT(*) FROM goals WHERE user_id=?", (user_id,)
+            ).fetchone()[0]
+            if goal_count >= MAX_GOALS_PER_USER:
+                raise GoalError("goal storage limit reached", "storage_limit")
+            self.db.execute(
+                """
+                INSERT INTO goals(
+                    id,user_id,title,description,target_at,status,progress,created_at,updated_at,completed_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    goal_id, user_id, values["title"], values["description"], values["target_at"],
+                    values["status"], values["progress"], now, now, None,
+                ),
+            )
+            self._audit_locked(user_id, "goal.created", {"goal_id": goal_id}, now)
+            row = self.db.execute(
+                "SELECT * FROM goals WHERE id=? AND user_id=?", (goal_id, user_id)
+            ).fetchone()
+        return self._goal_dict(row) or {}
+
+    def get_goal(self, user_id: str, goal_id: str) -> dict[str, Any] | None:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM goals WHERE id=? AND user_id=?", (goal_id, user_id)
+            ).fetchone()
+        return self._goal_dict(row)
+
+    def list_goals(self, user_id: str, status: str | None = None) -> list[dict[str, Any]]:
+        if status is not None and status not in GOAL_STATUSES:
+            raise GoalError("invalid goal status")
+        with self.lock:
+            if status is None:
+                rows = self.db.execute(
+                    "SELECT * FROM goals WHERE user_id=? ORDER BY updated_at DESC,created_at",
+                    (user_id,),
+                ).fetchall()
+            else:
+                rows = self.db.execute(
+                    "SELECT * FROM goals WHERE user_id=? AND status=? ORDER BY updated_at DESC,created_at",
+                    (user_id, status),
+                ).fetchall()
+        return [self._goal_dict(row) or {} for row in rows]
+
+    def update_goal(
+        self, user_id: str, goal_id: str, changes: dict[str, Any], now: float | None = None
+    ) -> dict[str, Any]:
+        now = time.time() if now is None else now
+        current = self.get_goal(user_id, goal_id)
+        if current is None:
+            raise GoalError("goal not found", "not_found")
+        allowed = {"title", "description", "target_at", "status", "progress"}
+        if not isinstance(changes, dict) or not changes or any(key not in allowed for key in changes):
+            raise GoalError("no valid goal changes")
+        if "progress" in changes and (
+            isinstance(changes["progress"], bool)
+            or not isinstance(changes["progress"], int)
+            or not 0 <= changes["progress"] <= 100
+        ):
+            raise GoalError("invalid goal progress")
+        title = changes.get("title", current["title"])
+        description = changes.get("description", current["description"])
+        target_at = changes.get("target_at", current["target_at"])
+        status = changes.get("status", current["status"])
+        progress = changes.get("progress", current["progress"])
+        completed_at = current["completed_at"]
+        if status == "completed":
+            if current["status"] != "completed" or completed_at is None:
+                completed_at = now
+            progress = 100
+        elif status == "active":
+            completed_at = None
+        values = self._goal_values(title, description, target_at, status, progress, completed_at)
+        with self.lock, self.db:
+            self.db.execute(
+                """
+                UPDATE goals SET title=?,description=?,target_at=?,status=?,progress=?,
+                    updated_at=?,completed_at=? WHERE id=? AND user_id=?
+                """,
+                (
+                    values["title"], values["description"], values["target_at"], values["status"],
+                    values["progress"], now, values["completed_at"], goal_id, user_id,
+                ),
+            )
+            event = "goal.completed" if status == "completed" and current["status"] != "completed" else "goal.updated"
+            self._audit_locked(user_id, event, {"goal_id": goal_id, "status": status}, now)
+            row = self.db.execute(
+                "SELECT * FROM goals WHERE id=? AND user_id=?", (goal_id, user_id)
+            ).fetchone()
+        return self._goal_dict(row) or {}
+
+    def complete_goal(self, user_id: str, goal_id: str, now: float | None = None) -> dict[str, Any]:
+        return self.update_goal(user_id, goal_id, {"status": "completed"}, now)
+
+    def delete_goal(self, user_id: str, goal_id: str, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        with self.lock, self.db:
+            cur = self.db.execute("DELETE FROM goals WHERE id=? AND user_id=?", (goal_id, user_id))
+            if cur.rowcount:
+                self._audit_locked(user_id, "goal.deleted", {"goal_id": goal_id}, now)
+            return bool(cur.rowcount)
+
     # ---- user-owned inert files --------------------------------------------
     def add_file(
         self, user_id: str, name: str, mime: str, content: str, now: float | None = None,
@@ -3225,6 +3409,20 @@ class Store:
             {key: row[key] for key in notification_fields}
             for row in self.list_notifications(user_id)
         ]
+        goals = [
+            {
+                "id": row["id"],
+                "title": row["title"],
+                "description": row["description"],
+                "target_at": row["target_at"],
+                "status": row["status"],
+                "progress": row["progress"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "completed_at": row["completed_at"],
+            }
+            for row in self.list_goals(user_id)
+        ]
         files = []
         for metadata in self.list_files(user_id):
             row = self.get_file(user_id, metadata["id"])
@@ -3257,6 +3455,7 @@ class Store:
             "long_tasks": long_tasks,
             "notifications": notifications,
             "files": files,
+            "goals": goals,
             "notification_preferences": {
                 key: preferences[key]
                 for key in (
@@ -3280,7 +3479,7 @@ class Store:
             name: data.get(name, [])
             for name in (
                 "memories", "memory_history", "memory_derivatives", "tasks", "task_history",
-                "approvals", "long_tasks", "notifications", "files"
+                "approvals", "long_tasks", "notifications", "files", "goals"
             )
         }
         if any(not isinstance(items, list) or len(items) > 1000 for items in sections.values()):
@@ -3303,6 +3502,7 @@ class Store:
             self._validate_backup_notification(item) for item in sections["notifications"]
         ]
         files = [self._validate_backup_file(item) for item in sections["files"]]
+        goals = [self._validate_backup_goal(item) for item in sections["goals"]]
         if sum(item["size_bytes"] for item in files) > MAX_USER_FILE_BYTES:
             raise StoreError("backup file content exceeds the restore limit")
         preferences = (
@@ -3323,6 +3523,7 @@ class Store:
             self.db.execute("DELETE FROM approvals WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM long_tasks WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM files WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM goals WHERE user_id=?", (user_id,))
             for item in memories:
                 self.db.execute(
                     """
@@ -3642,6 +3843,20 @@ class Store:
                         item["size_bytes"], item["sha256"], "safe", canonical_json(item["overview"]),
                     ),
                 )
+            for item in goals:
+                self.db.execute(
+                    """
+                    INSERT INTO goals(
+                        id,user_id,title,description,target_at,status,progress,
+                        created_at,updated_at,completed_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        _new_id(), user_id, item["title"], item["description"], item["target_at"],
+                        item["status"], item["progress"], item["created_at"], item["updated_at"],
+                        item["completed_at"],
+                    ),
+                )
             counts = {
                 "memories": len(memories),
                 "tasks": len(tasks),
@@ -3649,6 +3864,7 @@ class Store:
                 "long_tasks": len(long_tasks),
                 "notifications": len(notifications),
                 "files": len(files),
+                "goals": len(goals),
             }
             self._audit_locked(user_id, "backup.restored", counts, now)
         return counts
@@ -3967,6 +4183,35 @@ class Store:
             "quiet_start": start,
             "quiet_end": end,
             "updated_at": cls._number(item, "updated_at", optional=True),
+        }
+
+    @classmethod
+    def _validate_backup_goal(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid goal backup")
+        title = cls._text(item, "title", 500)
+        description = item.get("description", "")
+        if not isinstance(description, str) or len(description) > 5000:
+            raise StoreError("invalid goal description backup")
+        status = item.get("status", "active")
+        if not isinstance(status, str) or status not in GOAL_STATUSES:
+            raise StoreError("invalid goal status backup")
+        progress = item.get("progress", 0)
+        if isinstance(progress, bool) or not isinstance(progress, int):
+            raise StoreError("invalid goal progress backup")
+        target_at = cls._number(item, "target_at", optional=True)
+        completed_at = cls._number(item, "completed_at", optional=True)
+        values = cls._goal_values(title, description, target_at, status, progress, completed_at)
+        goal_id = item.get("id")
+        if goal_id is not None and (
+            not isinstance(goal_id, str) or not goal_id or len(goal_id) > 180
+        ):
+            raise StoreError("invalid goal id backup")
+        return {
+            "id": goal_id,
+            **values,
+            "created_at": cls._number(item, "created_at"),
+            "updated_at": cls._number(item, "updated_at"),
         }
 
     @classmethod

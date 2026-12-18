@@ -41,11 +41,24 @@ Acceptance focus: CAP-A-035 structural intake, CAP-A-036 tenant-scoped verbatim 
 
 Evidence: the complete Rex suite passed **86 tests in 10.66s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1468 passed, 10 skipped, 16 deselected, 3 failed in 165.06s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-frozen-documents.log`. This is a partial V1-A milestone, not full V1-A completion.
 
+## Completed batch: goals and proactive personal briefs (additive v7 goals)
+
+Implemented and tested together:
+
+1. Tenant-scoped goal CRUD with title, description, optional target time, progress, completion, archiving, deletion, validation, a 1,000-goal per-user cap, and metadata-only audit events.
+2. Syrian Arabic chat commands for creating, listing, completing, and deleting goals, plus a local proactive-brief request.
+3. A read-only proactive brief combining goals, upcoming/overdue tasks, due reminders, resumable long tasks, and recent file metadata. It never contacts a provider or performs an external action.
+4. Goals in export/restore with fresh IDs, ownership checks, status/progress/timestamp validation, and tamper rejection. The additive goals table preserves the existing v7 migration assertions.
+
+Acceptance focus: an integrated personal workflow rather than isolated goal storage; Arabic/Syrian RTL chat, goals, tasks, reminders, files, long tasks, audit, and backup/restore remain connected through the same user-scoped product.
+
+Evidence: the complete Rex suite passed **91 tests in 13.72s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed. The full repository run reached **1473 passed, 10 skipped, 16 deselected, 3 failed in 167.97s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-goals-final.log`. This is a partial V1-A milestone, not a claim of complete product parity.
+
 ## Remaining V1-A batches
 
 ### B — Memory, provenance, and deletion (partial)
 
-- People registry with name variants and confirmed merges; goals, promises, and preferences with explicit consent and category filters (the v7 batch has basic category/person/consent metadata, not the full registry or goal/promise model).
+- People registry with name variants and confirmed merges; promises and preferences with explicit consent and category filters (the v7 batch has basic category/person/consent metadata, not the full registry or promise model). Goals now have a separate additive CRUD/brief batch, not a full goal-planning or commitment engine.
 - Verified purge for external or otherwise unregistered derivative stores; v7 covers registered local task/notification/brief links and backup round trips, not external services.
 - Open-format memory/task import preview, identity deduplication, conflict handling, and lossless Arabic round trips.
 - Memory undo is intentionally limited to corrections; deletion undo and automatic natural-language derivation of task/brief links remain unimplemented. Brief derivative rows are local registrations, not external brief mutations.
@@ -62,7 +75,8 @@ Evidence: the complete Rex suite passed **86 tests in 10.66s**; Ruff, Bandit, Py
 - Persistent conversation state, Arabic/Arabizi negation/correction/ellipsis handling, ordinal references, and one-question clarification.
 - Consent-based tone/preference proposals and rollback; no silent durable learning.
 - Open conversation export/branching without system prompts, cross-user data, or inherited external approvals.
-- Live free-model routing remains declared degradation until an authorized provider and quota are available.
+- Live free-model routing remains declared degradation. The environment probe found no local `transformers`/`torch`/`ollama` runtime, LiteLLM could not reach its model-cost endpoint, and no authorized free provider credential is available; no paid fallback or real account connection is enabled.
+- Proactive briefs are on-demand, read-only snapshots of local state; background scheduling, push delivery, channels, and specialist-agent orchestration remain later batches.
 
 ### E — Calendar, follow-up, and notification control
 

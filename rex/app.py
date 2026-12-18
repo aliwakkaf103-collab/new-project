@@ -31,6 +31,7 @@ from .integrations import (
     build_briefing,
     fetch_provider,
 )
+from .personal import build_local_brief
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, parse_clock
 from .service import RexService, local_label, parse_datetime, parse_reminder
 from .store import (
@@ -39,6 +40,7 @@ from .store import (
     SESSION_TTL,
     SNOOZE_OPTIONS,
     ApprovalError,
+    GoalError,
     LongTaskError,
     NotificationError,
     Store,
@@ -114,6 +116,20 @@ class TaskPatch(BaseModel):
 
 class OccurrenceRescheduleIn(BaseModel):
     due_at: str | float
+
+
+class GoalIn(BaseModel):
+    title: str = Field(min_length=1, max_length=500)
+    description: str = Field(default="", max_length=5000)
+    target_at: str | float | None = None
+
+
+class GoalPatch(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=500)
+    description: str | None = Field(default=None, max_length=5000)
+    target_at: str | float | None = None
+    status: str | None = None
+    progress: int | None = Field(default=None, ge=0, le=100)
 
 
 class LongTaskIn(BaseModel):
@@ -255,6 +271,11 @@ def create_app(
     @app.exception_handler(TaskError)
     async def task_error(_request: Request, exc: TaskError) -> JSONResponse:
         status = 404 if exc.code == "not_found" else 409
+        return _json_error(status, str(exc), exc.code)
+
+    @app.exception_handler(GoalError)
+    async def goal_error(_request: Request, exc: GoalError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else 400
         return _json_error(status, str(exc), exc.code)
 
     @app.exception_handler(StoreError)
@@ -649,6 +670,56 @@ def create_app(
             "web_search": False,
         }
 
+    @router.get("/api/goals")
+    def goals(
+        status: str | None = None, context: AuthContext = Depends(current_user)
+    ) -> dict[str, Any]:
+        return {"items": store.list_goals(context.user_id, status), "live": False}
+
+    @router.post("/api/goals", status_code=201)
+    def create_goal(payload: GoalIn, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        now = clock()
+        target_at = (
+            parse_datetime(payload.target_at, now)
+            if isinstance(payload.target_at, str) else payload.target_at
+        )
+        return {
+            "item": store.create_goal(
+                context.user_id, payload.title.strip(), payload.description, target_at, now
+            ),
+            "live": False,
+        }
+
+    @router.get("/api/goals/{goal_id}")
+    def get_goal(goal_id: str, context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        row = store.get_goal(context.user_id, goal_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="goal not found")
+        return {"item": row}
+
+    @router.patch("/api/goals/{goal_id}")
+    def patch_goal(
+        goal_id: str, payload: GoalPatch, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        now = clock()
+        changes = payload.model_dump(exclude_unset=True)
+        if isinstance(changes.get("target_at"), str):
+            changes["target_at"] = parse_datetime(changes["target_at"], now)
+        return {
+            "item": store.update_goal(context.user_id, goal_id, changes, now),
+            "live": False,
+        }
+
+    @router.post("/api/goals/{goal_id}/complete")
+    def complete_goal(goal_id: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        return {"item": store.complete_goal(context.user_id, goal_id, clock()), "live": False}
+
+    @router.delete("/api/goals/{goal_id}")
+    def delete_goal(goal_id: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        if not store.delete_goal(context.user_id, goal_id, clock()):
+            raise HTTPException(status_code=404, detail="goal not found")
+        return {"ok": True, "deleted": True}
+
     @router.get("/api/long-tasks")
     def long_tasks(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
         return {"items": store.list_long_tasks(context.user_id), "live": False}
@@ -718,6 +789,22 @@ def create_app(
             clock(),
         )
         return result
+
+    @router.post("/api/briefs/proactive")
+    @router.post("/api/briefing/local")
+    def proactive_brief(context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        result = build_local_brief(store, context.user_id, clock())
+        store.record_event(
+            context.user_id,
+            "brief.generated",
+            {"sections": len(result["sections"]), "proactive": len(result["proactive"])},
+            clock(),
+        )
+        return result
+
+    @router.get("/api/briefs/proactive")
+    def current_proactive_brief(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return build_local_brief(store, context.user_id, clock())
 
     @router.get("/api/approvals")
     def approvals(context: AuthContext = Depends(current_user)) -> dict[str, Any]:

@@ -81,7 +81,8 @@
               <option value="rate_limited">حد معدل</option>
               <option value="unavailable">المصدر غير متاح</option>
             </select>
-            <button id="briefing-button" class="secondary" type="button">أنشئ الملخص</button>
+            <button id="briefing-button" class="secondary" type="button">أنشئ الملخص التجريبي</button>
+            <button id="proactive-brief-button" class="text-button" type="button">ملخص شخصي استباقي</button>
           </div>
           <div id="briefing-output" class="briefing-output" aria-live="polite"></div>
         </section>
@@ -106,6 +107,18 @@
             <button type="submit" class="secondary">حفظ / تصحيح</button>
           </form>
           <div id="memory-list" class="item-list"></div>
+        </section>
+
+        <section class="card" aria-labelledby="goals-title">
+          <div class="card-heading"><h3 id="goals-title">أهدافي</h3><span class="tag">per user</span></div>
+          <form id="goal-form" class="stack compact">
+            <label>الهدف <input name="title" required maxlength="500" placeholder="أتعلّم العربية"></label>
+            <label>تفاصيل (اختياري) <textarea name="description" rows="2" maxlength="5000"></textarea></label>
+            <label>الموعد المستهدف (اختياري) <input name="target_at" type="datetime-local"></label>
+            <button type="submit" class="secondary">إضافة الهدف</button>
+          </form>
+          <p class="hint">يمكنك إكمال الهدف أو حذفه؛ الملخص الشخصي يقرأ أهدافك دون إرسال أي إجراء.</p>
+          <div id="goal-list" class="item-list"></div>
         </section>
 
         <section class="card" aria-labelledby="tasks-title">

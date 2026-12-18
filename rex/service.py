@@ -286,11 +286,76 @@ class RexService:
     def _response(text: str, **extra: Any) -> dict[str, Any]:
         return {"text": text, "mode": "local_mock", "live": False, **extra}
 
+    def _goal_matches(self, user_id: str, query: str) -> list[dict[str, Any]]:
+        normalized = normalise_text(query)
+        return [
+            row for row in self.store.list_goals(user_id)
+            if normalise_text(row["title"]) == normalized or normalized in normalise_text(row["title"])
+        ]
+
     def chat(self, user_id: str, text: str) -> dict[str, Any]:
         now = self._now()
         cleaned = normalise_text(text)
         if not cleaned:
             return self._response("اكتب رسالتك من فضلك.")
+
+        goal_save = re.match(
+            r"^(?:هدفي|اريد هدف|أريد هدف|goal)\s*(?::|：)?\s*(.+)$", cleaned, re.IGNORECASE
+        )
+        if goal_save:
+            title = re.sub(
+                r"^(?:هدفي|اريد هدف|أريد هدف|goal)\s*(?::|：)?\s*", "", text.strip(),
+                count=1, flags=re.IGNORECASE,
+            ).strip(" .!?؟")
+            if not title:
+                return self._response("اكتب هدفك، مثلاً: هدفي: تعلم العربية.")
+            row = self.store.create_goal(user_id, title[:500], now=now)
+            return self._response(f"حفظت هدفك: {row['title']}", goal=row)
+
+        if re.match(r"^(?:شو اهدافي|شنو اهدافي|اهدافي|my goals|goals)$", cleaned):
+            goals = self.store.list_goals(user_id)
+            if not goals:
+                return self._response("ما في أهدافي محفوظة هلق.")
+            lines = [f"• {row['title']} — {row['status']} ({row['progress']}%)" for row in goals]
+            return self._response("أهدافي:\n" + "\n".join(lines), goals=goals)
+
+        complete_goal = re.match(r"^(?:انجز|أنجز|complete)\s+هدف\s+(.+)$", cleaned, re.IGNORECASE)
+        if complete_goal:
+            query = re.sub(
+                r"^(?:انجز|أنجز|complete)\s+هدف\s+", "", text.strip(), count=1, flags=re.IGNORECASE
+            ).strip()
+            matches = self._goal_matches(user_id, query or complete_goal.group(1))
+            if not matches:
+                return self._response("ما لقيت هدف بهذا الاسم.")
+            if len(matches) > 1:
+                return self._response("في عدة أهداف مطابقة. اكتب اسم الهدف بالضبط.")
+            try:
+                row = self.store.complete_goal(user_id, matches[0]["id"], now=now)
+            except StoreError:
+                return self._response("تعذر إكمال الهدف. جرّب من واجهة الأهداف.")
+            return self._response(f"أنجزت هدف: {row['title']}", goal=row)
+
+        delete_goal = re.match(r"^(?:احذف|حذف|delete)\s+هدف\s+(.+)$", cleaned, re.IGNORECASE)
+        if delete_goal:
+            query = re.sub(
+                r"^(?:احذف|حذف|delete)\s+هدف\s+", "", text.strip(), count=1, flags=re.IGNORECASE
+            ).strip()
+            matches = self._goal_matches(user_id, query or delete_goal.group(1))
+            if not matches:
+                return self._response("ما لقيت هدف بهذا الاسم.")
+            if len(matches) > 1:
+                return self._response("في عدة أهداف مطابقة. اكتب اسم الهدف بالضبط.")
+            self.store.delete_goal(user_id, matches[0]["id"], now=now)
+            return self._response(f"حذفت هدف: {matches[0]['title']}")
+
+        if re.match(
+            r"^(?:شو بدك تعمل هلق|شنو بدك تعمل هلق|شو خطتي|شنو الخطة|what should i do|plan)$",
+            cleaned,
+        ):
+            from .personal import build_local_brief, local_brief_text
+
+            brief = build_local_brief(self.store, user_id, now)
+            return self._response(local_brief_text(brief), brief=brief)
 
         if re.search(r"^(?:شو|وشو|ما هي|what do you remember|memory)\b.*(?:تذكر|تحفظ|remember)|^(?:what do you remember|memory)$", cleaned):
             memories = self.store.list_memories(user_id)
@@ -399,7 +464,7 @@ class RexService:
 
         if re.match(r"^(?:help|مساعدة|شو فيك تعمل)$", cleaned):
             return self._response(
-                "أقدر أحفظ وأصحح وأحذف الذاكرة، وأضيف مهام وتذكيرات، وأعرض المحفوظات. "
+                "أقدر أحفظ وأصحح وأحذف الذاكرة، وأضيف مهام وتذكيرات وأهدافاً، وأعرض ملخصاً شخصياً محلياً. "
                 "هذا build محلي تجريبي؛ لا يوجد نموذج حي أو ربط حسابات."
             )
 
