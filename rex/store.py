@@ -378,6 +378,17 @@ class Store:
                     completed_at REAL
                 );
                 CREATE INDEX IF NOT EXISTS long_tasks_user ON long_tasks(user_id, status);
+                CREATE TABLE IF NOT EXISTS long_task_history(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    long_task_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    before_snapshot TEXT,
+                    after_snapshot TEXT,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS long_task_history_task
+                    ON long_task_history(user_id, long_task_id, id);
                 CREATE TABLE IF NOT EXISTS long_task_effects(
                     task_id TEXT NOT NULL REFERENCES long_tasks(id) ON DELETE CASCADE,
                     step_index INTEGER NOT NULL,
@@ -3194,6 +3205,10 @@ class Store:
             row = self.db.execute(
                 "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
             ).fetchone()
+            self._record_long_task_history(
+                user_id, task_id, "created", None,
+                self._long_task_snapshot(row), now,
+            )
         return self._long_task_dict(row)
 
     def get_long_task(self, user_id: str, task_id: str) -> dict[str, Any] | None:
@@ -3209,6 +3224,84 @@ class Store:
                 "SELECT * FROM long_tasks WHERE user_id=? ORDER BY created_at DESC", (user_id,)
             ).fetchall()
         return [self._long_task_dict(row) for row in rows]
+
+    @staticmethod
+    def _long_task_snapshot(row: Any) -> dict[str, Any]:
+        """Bounded provenance snapshot: no step texts, no user id."""
+        steps = row["steps"]
+        if isinstance(steps, str):
+            try:
+                steps = json.loads(steps)
+            except (ValueError, TypeError):
+                steps = []
+        return {
+            "title": row["title"],
+            "status": row["status"],
+            "current_step": row["current_step"],
+            "total_steps": len(steps) if isinstance(steps, list) else 0,
+        }
+
+    def _record_long_task_history(
+        self,
+        user_id: str,
+        long_task_id: str,
+        action: str,
+        before: dict[str, Any] | None,
+        after: dict[str, Any] | None,
+        now: float,
+    ) -> None:
+        self.db.execute(
+            """
+            INSERT INTO long_task_history(
+                user_id,long_task_id,action,before_snapshot,after_snapshot,created_at
+            ) VALUES(?,?,?,?,?,?)
+            """,
+            (
+                user_id,
+                long_task_id,
+                action,
+                canonical_json(before) if before is not None else None,
+                canonical_json(after) if after is not None else None,
+                now,
+            ),
+        )
+
+    def list_long_task_history(
+        self, user_id: str, long_task_id: str
+    ) -> list[dict[str, Any]]:
+        """Owner-scoped long-task provenance rows, chronological.
+
+        Fails closed when the long task is not this user's, so a
+        foreign or invented id can never read another owner's
+        history. A task created before history tracking honestly
+        returns an empty list. Snapshots are decoded dicts or None.
+        """
+        with self.lock:
+            owned = self.db.execute(
+                "SELECT 1 FROM long_tasks WHERE id=? AND user_id=?",
+                (long_task_id, user_id),
+            ).fetchone()
+            if owned is None:
+                raise StoreError("long task history not found")
+            rows = self.db.execute(
+                """
+                SELECT * FROM long_task_history
+                WHERE user_id=? AND long_task_id=? ORDER BY id
+                """,
+                (user_id, long_task_id),
+            ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            for field in ("before_snapshot", "after_snapshot"):
+                raw = item.get(field)
+                if isinstance(raw, str):
+                    try:
+                        item[field] = json.loads(raw)
+                    except (ValueError, TypeError):
+                        item[field] = None
+            result.append(item)
+        return result
 
     def _change_long_task_status(
         self, user_id: str, task_id: str, target: str, now: float,
@@ -3249,6 +3342,11 @@ class Store:
             updated = self.db.execute(
                 "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
             ).fetchone()
+            self._record_long_task_history(
+                user_id, task_id, target,
+                self._long_task_snapshot(row),
+                self._long_task_snapshot(updated), now,
+            )
         return self._long_task_dict(updated)
 
     def start_long_task(
@@ -3283,7 +3381,7 @@ class Store:
         now = time.time() if now is None else now
         with self.lock, self.db:
             rows = self.db.execute(
-                "SELECT id,user_id FROM long_tasks WHERE status='running'"
+                "SELECT * FROM long_tasks WHERE status='running'"
             ).fetchall()
             for row in rows:
                 self.db.execute(
@@ -3295,6 +3393,14 @@ class Store:
                     "long_task.interrupted",
                     {"long_task_id": row["id"]},
                     now,
+                )
+                updated = self.db.execute(
+                    "SELECT * FROM long_tasks WHERE id=?", (row["id"],)
+                ).fetchone()
+                self._record_long_task_history(
+                    row["user_id"], row["id"], "interrupted",
+                    self._long_task_snapshot(row),
+                    self._long_task_snapshot(updated), now,
                 )
             return len(rows)
 
@@ -3400,6 +3506,17 @@ class Store:
                     self._audit_locked(
                         user_id, "long_task.completed", {"long_task_id": task_id}, now
                     )
+                    self._record_long_task_history(
+                        user_id, task_id, "completed",
+                        self._long_task_snapshot(row),
+                        self._long_task_snapshot(
+                            self.db.execute(
+                                "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
+                                (task_id, user_id),
+                            ).fetchone()
+                        ),
+                        now,
+                    )
                     self.db.commit()
                     return {
                         "task": self._long_task_dict(
@@ -3472,6 +3589,12 @@ class Store:
                 updated = self.db.execute(
                     "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
                 ).fetchone()
+                self._record_long_task_history(
+                    user_id, task_id,
+                    "completed" if status == "completed" else "step_completed",
+                    self._long_task_snapshot(row),
+                    self._long_task_snapshot(updated), now,
+                )
                 self.db.commit()
                 return {
                     "task": self._long_task_dict(updated),
@@ -4410,6 +4533,7 @@ class Store:
                 ).fetchall()
                 long_tasks.append(
                     {
+                        "id": row["id"],
                         "title": row["title"],
                         "steps": json.loads(row["steps"]),
                         "current_step": row["current_step"],
@@ -4468,6 +4592,26 @@ class Store:
             }
             for row in goal_history_rows
         ]
+        with self.lock:
+            long_task_history_rows = self.db.execute(
+                """
+                SELECT long_task_id,action,before_snapshot,after_snapshot,created_at
+                FROM long_task_history WHERE user_id=? ORDER BY id
+                """,
+                (user_id,),
+            ).fetchall()
+        long_task_history = [
+            {
+                "long_task_id": row["long_task_id"],
+                "action": row["action"],
+                "before_snapshot": json.loads(row["before_snapshot"])
+                if row["before_snapshot"] else None,
+                "after_snapshot": json.loads(row["after_snapshot"])
+                if row["after_snapshot"] else None,
+                "created_at": row["created_at"],
+            }
+            for row in long_task_history_rows
+        ]
         goals = [
             {
                 "id": row["id"],
@@ -4520,6 +4664,7 @@ class Store:
             "task_history": task_history,
             "approvals": approvals,
             "long_tasks": long_tasks,
+            "long_task_history": long_task_history,
             "notifications": notifications,
             "files": files,
             "goals": goals,
@@ -4563,7 +4708,8 @@ class Store:
             name: data.get(name, [])
             for name in (
                 "memories", "memory_history", "memory_derivatives", "tasks", "task_history",
-                "approvals", "long_tasks", "notifications", "files", "goals", "goal_history",
+                "approvals", "long_tasks", "long_task_history", "notifications", "files",
+                "goals", "goal_history",
                 "conversation_turns", "brief_outbox"
             )
         }
@@ -4583,6 +4729,10 @@ class Store:
         ]
         approvals = [self._validate_backup_approval(item) for item in sections["approvals"]]
         long_tasks = [self._validate_backup_long_task(item) for item in sections["long_tasks"]]
+        long_task_histories = [
+            self._validate_backup_long_task_history(item)
+            for item in sections["long_task_history"]
+        ]
         notifications = [
             self._validate_backup_notification(item) for item in sections["notifications"]
         ]
@@ -4628,6 +4778,7 @@ class Store:
             self.db.execute("DELETE FROM memories WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM tasks WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM approvals WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM long_task_history WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM long_tasks WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM files WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM goal_history WHERE user_id=?", (user_id,))
@@ -4787,8 +4938,11 @@ class Store:
             }
             if len(file_id_map) != sum(1 for item in files if item.get("id")):
                 raise StoreError("duplicate file id in backup")
+            long_task_id_map: dict[str, str] = {}
             for item in long_tasks:
                 task_id = _new_id()
+                if item.get("id"):
+                    long_task_id_map[item["id"]] = task_id
                 self.db.execute(
                     """
                     INSERT INTO long_tasks(
@@ -4833,6 +4987,24 @@ class Store:
                             tool["created_at"], tool["updated_at"],
                         ),
                     )
+            for item in long_task_histories:
+                self.db.execute(
+                    """
+                    INSERT INTO long_task_history(
+                        user_id,long_task_id,action,before_snapshot,after_snapshot,created_at
+                    ) VALUES(?,?,?,?,?,?)
+                    """,
+                    (
+                        user_id,
+                        long_task_id_map.get(item["long_task_id"], item["long_task_id"]),
+                        item["action"],
+                        canonical_json(item["before_snapshot"])
+                        if item["before_snapshot"] is not None else None,
+                        canonical_json(item["after_snapshot"])
+                        if item["after_snapshot"] is not None else None,
+                        item["created_at"],
+                    ),
+                )
             for item in notifications:
                 old_notification_id = item.get("id")
                 notification_id = _new_id()
@@ -5462,6 +5634,53 @@ class Store:
         return item
 
     @classmethod
+    def _validate_backup_long_task_history(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid long-task history backup")
+        action = item.get("action")
+        if action not in {
+            "created", "running", "paused", "cancelled",
+            "interrupted", "step_completed", "completed",
+        }:
+            raise StoreError("invalid long-task history action")
+        return {
+            "long_task_id": cls._text(item, "long_task_id", 180),
+            "action": action,
+            "before_snapshot": cls._validate_backup_long_task_snapshot(
+                item.get("before_snapshot")),
+            "after_snapshot": cls._validate_backup_long_task_snapshot(
+                item.get("after_snapshot")),
+            "created_at": cls._number(item, "created_at"),
+        }
+
+    @classmethod
+    def _validate_backup_long_task_snapshot(
+        cls, item: Any
+    ) -> dict[str, Any] | None:
+        if item is None:
+            return None
+        if not isinstance(item, dict):
+            raise StoreError("invalid long-task snapshot")
+        if item.get("status") not in LONG_TASK_STATUSES:
+            raise StoreError("invalid long-task snapshot status")
+        current_step = item.get("current_step")
+        total_steps = item.get("total_steps")
+        if (
+            isinstance(current_step, bool)
+            or not isinstance(current_step, int)
+            or isinstance(total_steps, bool)
+            or not isinstance(total_steps, int)
+            or not 0 <= current_step <= total_steps <= 20
+        ):
+            raise StoreError("invalid long-task snapshot progress")
+        return {
+            "title": cls._text(item, "title", 200),
+            "status": item["status"],
+            "current_step": current_step,
+            "total_steps": total_steps,
+        }
+
+    @classmethod
     def _validate_backup_brief_schedule(cls, item: Any) -> dict[str, Any]:
         if not isinstance(item, dict):
             raise StoreError("invalid brief schedule backup")
@@ -5708,7 +5927,13 @@ class Store:
                 "created_at": cls._number(tool, "created_at"),
                 "updated_at": cls._number(tool, "updated_at"),
             })
+        item_id = item.get("id")
+        if item_id is not None and (
+            not isinstance(item_id, str) or not item_id or len(item_id) > 180
+        ):
+            raise StoreError("invalid long-task backup id")
         return {
+            "id": item_id,
             "title": cls._text(item, "title", 200),
             "steps": steps,
             "current_step": current_step,

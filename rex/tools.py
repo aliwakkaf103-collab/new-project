@@ -31,6 +31,7 @@ READ_ONLY_TOOLS = {
     "goal.history", "longtask.detail", "audit.list",
     "task.detail", "goal.detail", "memory.detail", "file.detail",
     "notification.detail", "approval.detail", "brief.outbox",
+    "longtask.history",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -154,6 +155,10 @@ TOOL_DEFINITIONS = {
     "brief.outbox": {
         "title": "عرض سجل موجزات محلية", "kind": "read",
         "description": "عرض أحدث سجلات الموجز المحلي المملوكة (حالة وموعد واستلام) بحد أقصى محدود ودون معرّفات؛ لا إرسال خارجي ولا محتوى موجز محفوظ.",
+    },
+    "longtask.history": {
+        "title": "عرض تاريخ مهمة طويلة محلية", "kind": "read",
+        "description": "عرض أحدث أحداث مهمة طويلة مملوكة واحدة (إنشاء/بدء/إيقاف/خطوة/إكمال/إلغاء) مع الحالة والتقدّم قبل/بعد، بحد أقصى محدود ودون نص الخطوات أو معرّفات داخلية؛ قراءة فقط لا تبدأ ولا تنفّذ خطوات.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -541,6 +546,17 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         # model can never name another user or turn a detail read
         # into starting/advancing steps.
         return _longtask_selector(tool, arguments)
+    if tool == "longtask.history":
+        # Read-only provenance: one owned long-task selector +
+        # bounded limit only. The model can never name another
+        # user, a history id, or turn a history read into a step.
+        if not set(arguments) <= {"longtask_id", "title", "query", "limit"}:
+            raise ToolError("invalid longtask.history arguments")
+        selector = _longtask_selector(
+            tool, {k: v for k, v in arguments.items()
+                   if k in {"longtask_id", "title", "query"}})
+        limit = _integer(arguments.get("limit", 20), "limit", 1, 20)
+        return {**selector, "limit": limit}
     if tool == "task.detail":
         # Read-only detail: one owned task selector only, any status.
         # The model can never name another user or turn a detail read
@@ -1852,6 +1868,45 @@ def execute_local_tool(
             ],
             "created_at": row.get("created_at"),
             "updated_at": row.get("updated_at"),
+            "citation_scope": "owner_only",
+        }
+    elif tool == "longtask.history":
+        # Latest bounded slice, presented chronologically. Snapshot
+        # projection is title/status/current_step/total_steps only
+        # -- no step texts, history ids, or user ids.
+        # list_long_task_history is owner-scoped and fails closed
+        # for a foreign or invented id; a task created before
+        # history tracking honestly returns zero items.
+        row = resolve_any_longtask(store, user_id, args)
+        rows = store.list_long_task_history(user_id, row["id"])
+        def _longtask_snap(snapshot):
+            if not isinstance(snapshot, dict):
+                return None
+            title = snapshot.get("title")
+            return {
+                "title": title[:200] if isinstance(title, str) else None,
+                "status": snapshot.get("status"),
+                "current_step": snapshot.get("current_step"),
+                "total_steps": snapshot.get("total_steps"),
+            }
+        result = {
+            "longtask": {
+                "id": row["id"], "title": row["title"],
+                "status": row["status"],
+                "current_step": row.get("current_step", 0),
+                "total_steps": row.get("total_steps", 0),
+            },
+            "items": [
+                {
+                    "action": r.get("action"),
+                    "created_at": r.get("created_at"),
+                    "before": _longtask_snap(r.get("before_snapshot")),
+                    "after": _longtask_snap(r.get("after_snapshot")),
+                }
+                for r in rows[-args["limit"]:]
+            ],
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
             "citation_scope": "owner_only",
         }
     elif tool == "task.detail":
