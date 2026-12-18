@@ -560,6 +560,44 @@ class RexService:
                 f"step={row.get('current_step', 0)}/"
                 f"{row.get('total_steps', 0)}"]
             normalized = {"longtask_id": row["id"]}
+        if tool == "task.undo":
+            # Resolve the selector to one owned task and pin the exact
+            # history change the card would undo. A task with no
+            # undoable change (or whose latest change is its creation,
+            # whose undo would delete it) is rejected visibly.
+            try:
+                from .tools import resolve_undoable_task
+
+                resolved = resolve_undoable_task(
+                    self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                "task.undo undoes "
+                + str(resolved["undo"].get("action"))
+                + f" current status={resolved['task'].get('status')}"]
+            normalized = {
+                "task_id": resolved["task"]["id"],
+                "history_id": resolved["undo"]["history_id"],
+            }
+        if tool == "memory.undo":
+            # Pin the exact correction history row for this key; a key
+            # with no undoable correction is rejected visibly, and no
+            # memory value enters the findings or the card.
+            try:
+                from .tools import resolve_undoable_memory
+
+                peek = resolve_undoable_memory(
+                    self.store, user_id, normalized["key"])
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                "memory.undo undoes corrected key="
+                + str(normalized["key"])]
+            normalized = {"key": normalized["key"],
+                          "history_id": peek["history_id"]}
         requires_approval = tool in WRITE_TOOLS
         item.update({
             "arguments": normalized,

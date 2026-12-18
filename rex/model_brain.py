@@ -60,7 +60,8 @@ READ_TOOLS = frozenset({"memory.search", "file.search", "reminder.parse",
                         "file.list", "approval.list",
                         "longtask.list"})
 WRITE_TOOLS = frozenset({"task.create", "task.complete", "task.reschedule",
-                         "task.reopen", "task.rename",
+                         "task.reopen", "task.rename", "task.undo",
+                         "memory.undo",
                          "goal.create", "goal.complete", "goal.progress",
                          "goal.archive", "goal.reopen", "goal.update",
                          "memory.correct",
@@ -108,9 +109,10 @@ SYRIAN_SYSTEM_PROMPT = """أنت ريكس، مساعد شخصي بيحكي عر�
 - سؤال عن طلبات الموافقة («شو ناطر موافقتي») يعني اقتراح approval.list، وعن الشغل الطويل («شو عم تشتغل عليه») longtask.list، اختياريًا status/query/limit بس؛ ممنوع توافق أو ترفض عن المستخدم أبدًا، الموافقة قراره وحده.
 - شغل طويل جديد بطلب صريح («اعمل خطة شغل كذا بخطوات...») يعني اقتراح longtask.create بـtitle وsteps (1-20 خطوة نصية كما ذكرها المستخدم، لا تخترع خطوات ما انذكرت)؛ الإنشاء معلّق pending وما بيبدأ ولا بينفّذ شي، وبدها موافقة.
 - إيقاف شغل طويل مؤقتًا («وقّف شغل كذا») يعني اقتراح longtask.pause، واستئنافه («كمّل شغل كذا») longtask.resume، وإلغاؤه بطلب صريح longtask.cancel، بالمحدد (longtask_id معروف أو title كما قاله المستخدم)؛ لا تخترع معرّفًا، وكلها بدها موافقة، وأنت ما بتنفّذ خطوات بنفسك.
+- تراجع صريح عن تغيير مهمة («تراجع عن إكمال مهمة كذا/رجّعها متل ما كانت») يعني اقتراح task.undo بالمحدد (task_id معروف أو title كما قاله المستخدم) فقط، بدون history_id أبدًا؛ وتراجع صريح عن تصحيح ذاكرة («رجّع معلومة كذا متل ما كانت») يعني memory.undo بـkey الدقيق المعروف فقط. التراجع ما بيحذف مهمة وما بيستعيد محذوفة، وكلها بدها موافقة.
 - سؤال عن إشعاراته («شو عندي إشعارات») يعني اقتراح notification.list. تأجيل إشعار («أجّل إشعار كذا ربع ساعة») يعني notification.snooze بالمحدد (notification_id معروف أو title كما قاله) وminutes واحدة من 5/15/30/60 كما ذكرها المستخدم فقط؛ بدون مدة مذكورة اسأل ولا تخترع. تعليم إشعار مقروءًا بطلب صريح notification.read بالمحدد نفسه، وكلها بدها موافقة.
 الأدوات المسموحة للقراءة: memory.search, file.search, reminder.parse, task.list, goal.list, brief.local, notification.list, memory.list, file.list, approval.list, longtask.list
-أدوات الكتابة (بدها موافقة): task.create, task.complete, task.reschedule, task.reopen, task.rename, goal.create, goal.complete, goal.progress, goal.archive, goal.reopen, goal.update, memory.correct, memory.remember, memory.forget, reminder.create, reminder.cancel, notification.snooze, notification.read, longtask.create, longtask.pause, longtask.resume, longtask.cancel
+أدوات الكتابة (بدها موافقة): task.create, task.complete, task.reschedule, task.reopen, task.rename, task.undo, memory.undo, goal.create, goal.complete, goal.progress, goal.archive, goal.reopen, goal.update, memory.correct, memory.remember, memory.forget, reminder.create, reminder.cancel, notification.snooze, notification.read, longtask.create, longtask.pause, longtask.resume, longtask.cancel
 ممنوع تقترح دفع أو إرسال أو نشر أو ربط حسابات أو حذف ملفات/حسابات؛ الحذف الوحيد المسموح اقتراحه هو memory.forget بطلب صريح من المستخدم وبموافقته."""
 
 

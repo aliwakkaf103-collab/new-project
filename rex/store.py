@@ -46,6 +46,13 @@ MAX_REPEAT_MINUTES = 7 * 24 * 60
 LONG_TASK_STATUSES = {"pending", "running", "paused", "interrupted", "completed", "cancelled"}
 NOTIFICATION_STATUSES = {"unread", "snoozed", "read", "cancelled"}
 GOAL_STATUSES = {"active", "completed", "archived"}
+# Task-history actions a model-proposed undo may reverse. "created"
+# is excluded (undoing it would delete the task) and so is
+# "deleted" (restoring a deleted task is not a model proposal).
+UNDOABLE_TASK_ACTIONS = {
+    "updated", "rescheduled", "occurrence.completed",
+    "occurrence.rescheduled", "occurrence.cancelled",
+}
 SNOOZE_OPTIONS = (5, 15, 30, 60)
 MAX_FILES_PER_USER = 1000
 MAX_USER_FILE_BYTES = 50 * 1024 * 1024
@@ -1039,15 +1046,57 @@ class Store:
             raise StoreError("memory history not found")
         return [self._decode_memory_history(row) for row in rows]
 
-    def undo_memory(self, user_id: str, history_id: int, now: float | None = None) -> dict[str, Any]:
+    def peek_memory_undo(
+        self, user_id: str, key: str
+    ) -> dict[str, Any] | None:
+        """The undoable correction for ``key``, or None (fail closed).
+
+        Only the latest history row can be undone, only when it is a
+        not-yet-undone correction whose after-revision is still the
+        current revision -- the same conditions ``undo_memory``
+        enforces, checked early so review never makes a dead card.
+        Returns metadata only, never memory values.
+        """
+        with self.lock:
+            row = self.db.execute(
+                """
+                SELECT * FROM memory_history
+                WHERE user_id=? AND memory_key=? ORDER BY id DESC LIMIT 1
+                """,
+                (user_id, key),
+            ).fetchone()
+            if row is None or row["action"] != "corrected" \
+                    or row["undone_at"] is not None:
+                return None
+            current = self._memory_row_locked(user_id, key)
+            after = json.loads(row["after_snapshot"]) \
+                if row["after_snapshot"] else None
+            before = json.loads(row["before_snapshot"]) \
+                if row["before_snapshot"] else None
+            if current is None or after is None or before is None \
+                    or int(after["revision"]) != int(current["revision"]):
+                return None
+            return {"history_id": int(row["id"]), "action": row["action"],
+                    "created_at": row["created_at"]}
+
+    def undo_memory(
+        self, user_id: str, history_id: int, now: float | None = None,
+        *, expected_key: str | None = None,
+        _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
         """Undo only a correction when no later correction has superseded it."""
         now = float(time.time() if now is None else now)
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor undo
+        # inside the approval-consumption transaction.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM memory_history WHERE id=? AND user_id=?", (history_id, user_id)
             ).fetchone()
             if row is None:
                 raise StoreError("memory history not found")
+            if expected_key is not None and row["memory_key"] != expected_key:
+                raise StoreError("memory history does not match key")
             if row["action"] != "corrected":
                 raise StoreError("only correction history can be undone")
             if row["undone_at"] is not None:
@@ -2613,9 +2662,55 @@ class Store:
                     ),
                 )
 
-    def undo_task(self, user_id: str, task_id: str, now: float | None = None) -> dict[str, Any]:
+    def peek_task_undo(
+        self, user_id: str, task_id: str
+    ) -> dict[str, Any] | None:
+        """The undoable change for a task, or None (fail closed).
+
+        Mirrors ``undo_task`` history selection (latest not-undone,
+        ignoring memory invalidations), then refuses actions outside
+        UNDOABLE_TASK_ACTIONS -- undoing "created" would delete the
+        task -- and refuses when the task has changed since, so local
+        review never creates a dead or destructive approval card.
+        Metadata only: no snapshots leave the store.
+        """
+        with self.lock:
+            history = self.db.execute(
+                """
+                SELECT * FROM task_history
+                WHERE user_id=? AND task_id=? AND undone_at IS NULL
+                    AND action!='memory.invalidated'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (user_id, task_id),
+            ).fetchone()
+            if history is None \
+                    or history["action"] not in UNDOABLE_TASK_ACTIONS:
+                return None
+            before = json.loads(history["before_snapshot"]) \
+                if history["before_snapshot"] else None
+            after = json.loads(history["after_snapshot"]) \
+                if history["after_snapshot"] else None
+            if before is None or after is None:
+                return None
+            current = self._task_snapshot(user_id, task_id)
+            if canonical_json(current) != canonical_json(after):
+                return None
+            return {"history_id": int(history["id"]),
+                    "action": history["action"],
+                    "created_at": history["created_at"]}
+
+    def undo_task(
+        self, user_id: str, task_id: str, now: float | None = None,
+        *, expected_history_id: int | None = None,
+        allowed_actions: set[str] | None = None,
+        _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor undo
+        # inside the approval-consumption transaction.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             history = self.db.execute(
                 """
                 SELECT * FROM task_history
@@ -2626,6 +2721,14 @@ class Store:
                 (user_id, task_id),
             ).fetchone()
             if history is None:
+                raise TaskError("no undo is available", "no_undo")
+            if expected_history_id is not None \
+                    and int(history["id"]) != expected_history_id:
+                # The card pinned one change; a newer change since the
+                # card must fail closed, never be undone instead.
+                raise TaskError("task changed; undo is unavailable", "conflict")
+            if allowed_actions is not None \
+                    and history["action"] not in allowed_actions:
                 raise TaskError("no undo is available", "no_undo")
             before = json.loads(history["before_snapshot"]) if history["before_snapshot"] else None
             after = json.loads(history["after_snapshot"]) if history["after_snapshot"] else None
@@ -2639,7 +2742,8 @@ class Store:
             self._audit_locked(
                 user_id, "task.undone", {"task_id": task_id, "history_id": history["id"]}, now
             )
-            return {"item": self.get_task(user_id, task_id), "undone": True}
+            return {"item": self.get_task(user_id, task_id),
+                    "undone": True, "action": history["action"]}
 
     def follow_up(self, user_id: str, days: int = 7, now: float | None = None) -> dict[str, Any]:
         now = float(time.time() if now is None else now)

@@ -13,6 +13,7 @@ from .scheduling import DEFAULT_TIMEZONE, ScheduleError, get_zone
 from .service import RexService, normalise_text, parse_datetime, parse_reminder
 from .store import (
     MAX_REPEAT_MINUTES,
+    UNDOABLE_TASK_ACTIONS,
     SNOOZE_OPTIONS,
     MAX_TOOL_RESULT_BYTES,
     Store,
@@ -28,11 +29,11 @@ READ_ONLY_TOOLS = {
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
-    "task.reopen", "task.rename",
+    "task.reopen", "task.rename", "task.undo",
     "reminder.create", "reminder.cancel",
     "goal.create", "goal.complete", "goal.progress", "goal.archive",
     "goal.reopen", "goal.update", "memory.correct",
-    "memory.remember", "memory.forget",
+    "memory.remember", "memory.forget", "memory.undo",
     "notification.snooze", "notification.read",
     "longtask.create", "longtask.pause", "longtask.resume",
     "longtask.cancel",
@@ -102,6 +103,10 @@ TOOL_DEFINITIONS = {
         "title": "إعادة تسمية مهمة محلية", "kind": "write",
         "description": "تغيير عنوان مهمة مفتوحة ومملوكة بعد موافقة تطابق الحمولة تماماً؛ لا تغيير موعد أو حالة.",
     },
+    "task.undo": {
+        "title": "التراجع عن تغيير مهمة محلية", "kind": "write",
+        "description": "التراجع عن آخر تغيير قابل للتراجع على مهمة مملوكة (إكمال/تأجيل/إعادة تسمية/حدث متكرر) بعد موافقة تطابق الحمولة تماماً؛ لا يتراجع عن الإنشاء فلا يحذف مهمة، ولا يستعيد محذوفة.",
+    },
     "reminder.create": {
         "title": "إنشاء تذكير محلي", "kind": "write",
         "description": "إنشاء تذكير SQLite من نص المستخدم بعد موافقة تطابق الحمولة تماماً؛ الوقت يحسمه المحلل المحلي لا النموذج.",
@@ -145,6 +150,10 @@ TOOL_DEFINITIONS = {
     "memory.forget": {
         "title": "نسيان ذاكرة محلية", "kind": "write",
         "description": "حذف ذاكرة موجودة ومملوكة ومشتقاتها المرتبطة محلياً بعد موافقة تطابق الحمولة تماماً؛ لا حذف خارجي.",
+    },
+    "memory.undo": {
+        "title": "التراجع عن تصحيح ذاكرة محلية", "kind": "write",
+        "description": "التراجع عن آخر تصحيح لذاكرة مملوكة بمفتاحها الدقيق بعد موافقة تطابق الحمولة تماماً؛ إذا تغيّرت الذاكرة بعد التصحيح يفشل مغلقًا.",
     },
     "notification.snooze": {
         "title": "تأجيل إشعار محلي", "kind": "write",
@@ -447,6 +456,18 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         }
     if tool in {"task.complete", "reminder.cancel"}:
         return _task_selector(tool, arguments)
+    if tool == "task.undo":
+        # Proposal form is one selector only: the model never names a
+        # history row. Local review resolves the task and pins the
+        # exact history_id it would undo into the approval payload;
+        # that normalized form is re-validated here at execution.
+        if set(arguments) == {"task_id", "history_id"}:
+            return {
+                "task_id": _string(arguments.get("task_id"), "task_id", 180),
+                "history_id": _integer(
+                    arguments.get("history_id"), "history_id", 1, 10**18),
+            }
+        return _task_selector(tool, arguments)
     if tool == "task.reschedule":
         allowed = {"task_id", "title", "query", "due_at"}
         if not set(arguments) <= allowed or "due_at" not in arguments:
@@ -572,6 +593,19 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         if set(arguments) != {"key"}:
             raise ToolError("memory.forget needs only key")
         return {"key": _string(arguments.get("key"), "key", 120)}
+    if tool == "memory.undo":
+        # Proposal form is the exact key only; local review pins the
+        # correction history_id into the approval payload, and that
+        # normalized form is re-validated here at execution.
+        if set(arguments) == {"key", "history_id"}:
+            return {
+                "key": _string(arguments.get("key"), "key", 120),
+                "history_id": _integer(
+                    arguments.get("history_id"), "history_id", 1, 10**18),
+            }
+        if set(arguments) != {"key"}:
+            raise ToolError("memory.undo needs only key")
+        return {"key": _string(arguments.get("key"), "key", 120)}
     if tool == "notification.snooze":
         # Minutes must be one bounded option the user stated; any other
         # duration is rejected, never rounded into an invented schedule.
@@ -668,6 +702,34 @@ def resolve_reopenable_task(store: Store, user_id: str,
     """Exactly one done/cancelled owned task (reopen), fail closed."""
     return _resolve_task(
         store, user_id, selector, FINISHED_TASK_STATUSES, "done or cancelled")
+
+
+ALL_TASK_STATUSES = OPEN_TASK_STATUSES | FINISHED_TASK_STATUSES
+
+
+def resolve_undoable_task(store: Store, user_id: str,
+                          selector: dict[str, Any]) -> dict[str, Any]:
+    """One owned task (any status) with a pinned undoable change.
+
+    Returns {"task": row, "undo": peek} where peek pins the exact
+    history_id/action review saw. No undoable change -- including a
+    task whose latest change is its creation, whose undo would
+    delete it -- raises instead of making a destructive card.
+    """
+    row = _resolve_task(store, user_id, selector, ALL_TASK_STATUSES, "owned")
+    peek = store.peek_task_undo(user_id, row["id"])
+    if peek is None:
+        raise ToolError("task has no undoable change", "no_undo")
+    return {"task": row, "undo": peek}
+
+
+def resolve_undoable_memory(store: Store, user_id: str,
+                            key: str) -> dict[str, Any]:
+    """Pinned undoable correction for an exact owned key, fail closed."""
+    peek = store.peek_memory_undo(user_id, key)
+    if peek is None:
+        raise ToolError("memory has no undoable correction", "no_undo")
+    return peek
 
 
 def _resolve_goal(store: Store, user_id: str, selector: dict[str, Any],
@@ -1246,6 +1308,39 @@ def execute_local_tool(
             "total_steps": updated.get("total_steps", 0),
             "progress": updated.get("progress", 0),
         }
+    elif tool == "task.undo":
+        # Execution requires the review-pinned form: a bare selector
+        # has no pinned change, so it can never guess what to undo.
+        if "history_id" not in args:
+            raise ToolError(
+                "task.undo needs a review-pinned history_id", "no_undo")
+        undone = store.undo_task(
+            user_id, args["task_id"], now=now,
+            expected_history_id=args["history_id"],
+            allowed_actions=set(UNDOABLE_TASK_ACTIONS),
+            _manage_transaction=manage_transaction,
+        )
+        item = undone.get("item") or {}
+        result = {
+            "id": item.get("id"), "title": item.get("title"),
+            "status": item.get("status"), "due_at": item.get("due_at"),
+            "undone": True, "undone_action": undone.get("action"),
+        }
+    elif tool == "memory.undo":
+        if "history_id" not in args:
+            raise ToolError(
+                "memory.undo needs a review-pinned history_id", "no_undo")
+        undone = store.undo_memory(
+            user_id, args["history_id"], now=now,
+            expected_key=args["key"],
+            _manage_transaction=manage_transaction,
+        )
+        memory = undone.get("memory") or {}
+        result = {
+            "memory_key": memory.get("memory_key", args["key"]),
+            "value": memory.get("value"),
+            "undone": True,
+        }
     elif tool == "memory.correct":
         # patch_memory fails closed when the key does not exist, so a
         # correction can never silently create a new memory; prior value
@@ -1277,5 +1372,6 @@ __all__ = [
     "resolve_pausable_longtask", "resolve_reopenable_goal",
     "resolve_resumable_longtask",
     "resolve_reopenable_task", "resolve_snoozable_notification",
+    "resolve_undoable_memory", "resolve_undoable_task",
     "resolve_unread_notification", "tool_catalog",
 ]
