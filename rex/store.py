@@ -4456,6 +4456,82 @@ class Store:
                 self._audit_locked(user_id, "file.deleted", {"file_id": file_id}, now)
             return bool(cur.rowcount)
 
+    def data_summary(self, user_id: str, now: float | None = None) -> dict[str, Any]:
+        """Owner-scoped counts only -- never content, ids, or an export.
+
+        Lets chat answer "what do you hold for me / how much" and gives
+        an honest pre-backup picture without widening into export_data.
+        Unknown statuses are reported under "other" rather than dropped,
+        so totals always reconcile with the per-status counts.
+        """
+        now = time.time() if now is None else float(now)
+        if self.user(user_id) is None:
+            raise StoreError("user not found")
+
+        def grouped(table: str, known: tuple[str, ...]) -> dict[str, int]:
+            rows = self.db.execute(
+                f"SELECT status,COUNT(*) AS n FROM {table} "
+                "WHERE user_id=? GROUP BY status",
+                (user_id,),
+            ).fetchall()
+            counts = {status: 0 for status in known}
+            other = 0
+            for row in rows:
+                if row["status"] in counts:
+                    counts[row["status"]] = int(row["n"])
+                else:
+                    other += int(row["n"])
+            counts["other"] = other
+            counts["total"] = sum(counts.values())
+            return counts
+
+        def scalar(sql: str, params: tuple = (user_id,)) -> int:
+            return int(self.db.execute(sql, params).fetchone()[0] or 0)
+
+        with self.lock:
+            summary = {
+                "memories": scalar(
+                    "SELECT COUNT(*) FROM memories WHERE user_id=?"),
+                "tasks": grouped(
+                    "tasks", ("pending", "fired", "done", "cancelled")),
+                "goals": grouped(
+                    "goals", ("active", "completed", "archived")),
+                "files": {
+                    "total": scalar(
+                        "SELECT COUNT(*) FROM files WHERE user_id=?"),
+                    "bytes": scalar(
+                        "SELECT COALESCE(SUM(m.size_bytes),0) FROM files f "
+                        "LEFT JOIN file_metadata m ON m.file_id=f.id "
+                        "WHERE f.user_id=?"),
+                },
+                "notifications": grouped(
+                    "notifications", ("unread", "snoozed", "read")),
+                "long_tasks": grouped(
+                    "long_tasks",
+                    ("pending", "running", "paused", "interrupted",
+                     "completed", "cancelled")),
+                "approvals": {
+                    # Actionable only: a past-expiry pending row is not
+                    # presented as still awaiting a decision.
+                    "pending": scalar(
+                        "SELECT COUNT(*) FROM approvals WHERE user_id=? "
+                        "AND status='pending' AND expires_at>?",
+                        (user_id, now)),
+                    "total": scalar(
+                        "SELECT COUNT(*) FROM approvals WHERE user_id=?"),
+                },
+                "conversation_turns": scalar(
+                    "SELECT COUNT(*) FROM conversation_turns WHERE user_id=?"),
+                "brief_outbox_pending": scalar(
+                    "SELECT COUNT(*) FROM brief_outbox WHERE user_id=? "
+                    "AND status='pending'"),
+                "audit_events": scalar(
+                    "SELECT COUNT(*) FROM audit WHERE user_id=?"),
+            }
+        summary["storage_encrypted"] = bool(self.storage_encrypted)
+        summary["audit_chain_ok"] = bool(self.verify_audit(user_id))
+        return summary
+
     # ---- encrypted backup envelopes ---------------------------------------
     def export_encrypted_data(self, user_id: str, now: float | None = None) -> dict[str, Any]:
         if self.storage_key is None:

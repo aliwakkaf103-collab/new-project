@@ -33,7 +33,7 @@ READ_ONLY_TOOLS = {
     "notification.detail", "approval.detail", "brief.outbox",
     "longtask.history", "memory.derivatives", "followup.local",
     "upcoming.local", "conversation.history",
-    "conversation.search",
+    "conversation.search", "data.summary",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -182,6 +182,10 @@ TOOL_DEFINITIONS = {
     "conversation.search": {
         "title": "البحث في تاريخ المحادثة المحفوظ", "kind": "read",
         "description": "بحث نصي محدود داخل رسائل المحادثة المحفوظة محليًا باختيار المستخدم فقط (دور ونص مقصوص ووقت) دون معرّفات أو سياق خام؛ قراءة فقط لا تحفظ ولا تمسح شيئًا.",
+    },
+    "data.summary": {
+        "title": "ملخص البيانات المحلية", "kind": "read",
+        "description": "عرض عدّادات بيانات المستخدم المملوكة فقط (ذاكرة/مهام/أهداف/ملفات وحجمها/إشعارات/مهام طويلة/موافقات معلّقة/رسائل محفوظة) وحالة التشفير وسلامة التدقيق، دون أي محتوى أو معرّفات؛ قراءة فقط لا تصدّر ولا تحذف شيئًا.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -691,7 +695,7 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
         return {"query": query, "limit": limit}
     if tool in {"brief.local", "brief.schedule", "notification.preferences",
-                "conversation.preferences"}:
+                "conversation.preferences", "data.summary"}:
         if arguments:
             raise ToolError(f"{tool} takes no arguments")
         return {}
@@ -2370,6 +2374,15 @@ def execute_local_tool(
             "matched": matched,
             "items": [_turn(r) for r in rows],
             "truncated": matched > len(rows),
+            "live": False,
+            "external_delivery": False,
+            "citation_scope": "owner_only",
+        }
+    elif tool == "data.summary":
+        # Counts only from the store; no content, ids, titles, or
+        # export payload can leave through this read.
+        result = {
+            **store.data_summary(user_id, now),
             "live": False,
             "external_delivery": False,
             "citation_scope": "owner_only",
