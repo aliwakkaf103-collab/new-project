@@ -1,0 +1,3228 @@
+"""SQLite persistence for the isolated Rex V1 local prototype.
+
+The store deliberately contains no provider credentials and no network clients.  All
+queries are scoped by user id; session tokens are stored only as hashes.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import math
+import secrets
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from .scheduling import (
+    DEFAULT_TIMEZONE,
+    RECURRENCE_KINDS,
+    ScheduleError,
+    get_zone,
+    make_recurrence_anchor,
+    next_occurrence,
+    parse_recurrence_anchor,
+    quiet_info,
+)
+
+SESSION_TTL = 8 * 60 * 60
+APPROVAL_TTL = 15 * 60
+MAX_REPEAT_MINUTES = 7 * 24 * 60
+LONG_TASK_STATUSES = {"pending", "running", "paused", "interrupted", "completed", "cancelled"}
+NOTIFICATION_STATUSES = {"unread", "snoozed", "read", "cancelled"}
+SNOOZE_OPTIONS = (5, 15, 30, 60)
+
+
+class StoreError(ValueError):
+    """A domain error that can be shown without exposing internals."""
+
+
+class ApprovalError(StoreError):
+    def __init__(self, message: str, code: str = "invalid_approval"):
+        super().__init__(message)
+        self.code = code
+
+
+class LongTaskError(StoreError):
+    def __init__(self, message: str, code: str = "invalid_long_task"):
+        super().__init__(message)
+        self.code = code
+
+
+class NotificationError(StoreError):
+    def __init__(self, message: str, code: str = "invalid_notification"):
+        super().__init__(message)
+        self.code = code
+
+
+class TaskError(StoreError):
+    def __init__(self, message: str, code: str = "invalid_task"):
+        super().__init__(message)
+        self.code = code
+
+
+def canonical_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def sha256(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _password_record(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 210_000)
+    return f"{salt.hex()}${digest.hex()}"
+
+
+def _password_matches(password: str, record: str) -> bool:
+    try:
+        salt_hex, expected_hex = record.split("$", 1)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(expected_hex)
+    except (ValueError, TypeError):
+        return False
+    actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 210_000)
+    return hmac.compare_digest(actual, expected)
+
+
+def _new_id() -> str:
+    return secrets.token_urlsafe(12)
+
+
+def _as_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    return dict(row) if row is not None else None
+
+
+_TASK_SELECT = """
+SELECT tasks.*,
+    COALESCE(task_metadata.list_name,'personal') AS list_name,
+    COALESCE(task_metadata.priority,0) AS priority,
+    COALESCE(task_metadata.position,0) AS position,
+    task_metadata.idempotency_key,
+    task_metadata.completed_at,
+    task_metadata.review_reason
+FROM tasks
+LEFT JOIN task_metadata ON task_metadata.task_id=tasks.id
+"""
+
+
+class Store:
+    """A small, thread-safe store for the local V1-A journeys.
+
+    A single connection is guarded by an reentrant lock.  File-backed databases use
+    WAL and a busy timeout; ``:memory:`` is supported for isolated unit tests.
+    """
+
+    def __init__(self, path: str | Path = ":memory:"):
+        self.path = str(path)
+        if self.path != ":memory:":
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(self.path, check_same_thread=False, timeout=10)
+        self.db.row_factory = sqlite3.Row
+        self.lock = threading.RLock()
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.execute("PRAGMA busy_timeout=5000")
+        if self.path != ":memory:":
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA synchronous=NORMAL")
+        self._migrate()
+
+    def _migrate(self) -> None:
+        version = self.db.execute("PRAGMA user_version").fetchone()[0]
+        if version > 6:
+            raise StoreError("unsupported database version")
+        with self.lock, self.db:
+            self.db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS users(
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    password TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS sessions(
+                    token_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    csrf TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+                CREATE TABLE IF NOT EXISTS memories(
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    memory_key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    confidence REAL NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY(user_id, memory_key)
+                );
+                CREATE TABLE IF NOT EXISTS tasks(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    due_at REAL NOT NULL,
+                    status TEXT NOT NULL,
+                    repeat_minutes INTEGER NOT NULL DEFAULT 0,
+                    recurrence TEXT NOT NULL DEFAULT 'interval',
+                    timezone TEXT NOT NULL DEFAULT 'Asia/Damascus',
+                    recurrence_anchor TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    last_fired_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS tasks_user_due ON tasks(user_id, status, due_at);
+                CREATE TABLE IF NOT EXISTS approvals(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    action TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    used_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS approvals_user ON approvals(user_id);
+                CREATE TABLE IF NOT EXISTS audit(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    event TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    prev_hash TEXT NOT NULL,
+                    hash TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS audit_user ON audit(user_id, id);
+                CREATE TABLE IF NOT EXISTS files(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    mime TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS files_user ON files(user_id);
+                CREATE TABLE IF NOT EXISTS long_tasks(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    steps TEXT NOT NULL,
+                    current_step INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    started_at REAL,
+                    completed_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS long_tasks_user ON long_tasks(user_id, status);
+                CREATE TABLE IF NOT EXISTS long_task_effects(
+                    task_id TEXT NOT NULL REFERENCES long_tasks(id) ON DELETE CASCADE,
+                    step_index INTEGER NOT NULL,
+                    effect_id TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY(task_id, step_index)
+                );
+                CREATE TABLE IF NOT EXISTS notifications(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    task_id TEXT NOT NULL,
+                    occurrence_key TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    original_due_at REAL NOT NULL,
+                    due_at REAL NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    read_at REAL,
+                    snoozed_until REAL,
+                    UNIQUE(user_id, occurrence_key)
+                );
+                CREATE INDEX IF NOT EXISTS notifications_user_due
+                    ON notifications(user_id, status, due_at);
+                CREATE TABLE IF NOT EXISTS notification_history(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    notification_id TEXT NOT NULL REFERENCES notifications(id) ON DELETE CASCADE,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    action TEXT NOT NULL,
+                    original_due_at REAL NOT NULL,
+                    due_at REAL NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS notification_history_user
+                    ON notification_history(user_id, notification_id, id);
+                CREATE TABLE IF NOT EXISTS notification_preferences(
+                    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    timezone TEXT NOT NULL,
+                    quiet_enabled INTEGER NOT NULL DEFAULT 0,
+                    quiet_start INTEGER,
+                    quiet_end INTEGER,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS task_metadata(
+                    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    list_name TEXT NOT NULL DEFAULT 'personal',
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    position INTEGER NOT NULL DEFAULT 0,
+                    idempotency_key TEXT,
+                    completed_at REAL,
+                    review_reason TEXT
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS task_metadata_idempotency
+                    ON task_metadata(user_id, idempotency_key);
+                CREATE INDEX IF NOT EXISTS task_metadata_list
+                    ON task_metadata(user_id, list_name, position);
+                CREATE TABLE IF NOT EXISTS task_occurrences(
+                    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    occurrence_key TEXT NOT NULL,
+                    due_at REAL NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    completed_at REAL,
+                    PRIMARY KEY(task_id, occurrence_key)
+                );
+                CREATE INDEX IF NOT EXISTS task_occurrences_due
+                    ON task_occurrences(task_id, status, due_at);
+                CREATE TABLE IF NOT EXISTS task_history(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    task_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    before_snapshot TEXT,
+                    after_snapshot TEXT,
+                    created_at REAL NOT NULL,
+                    undone_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS task_history_task
+                    ON task_history(user_id, task_id, id);
+                """
+            )
+            task_columns = {
+                row["name"] for row in self.db.execute("PRAGMA table_info(tasks)").fetchall()
+            }
+            added_recurrence = False
+            if "recurrence" not in task_columns:
+                self.db.execute(
+                    "ALTER TABLE tasks ADD COLUMN recurrence TEXT NOT NULL DEFAULT 'interval'"
+                )
+                added_recurrence = True
+            if "timezone" not in task_columns:
+                self.db.execute(
+                    "ALTER TABLE tasks ADD COLUMN timezone TEXT NOT NULL DEFAULT 'Asia/Damascus'"
+                )
+            if "recurrence_anchor" not in task_columns:
+                self.db.execute("ALTER TABLE tasks ADD COLUMN recurrence_anchor TEXT")
+            if added_recurrence:
+                self.db.execute("UPDATE tasks SET recurrence='none' WHERE repeat_minutes=0")
+            positions: dict[str, int] = {}
+            for row in self.db.execute(
+                """
+                SELECT tasks.id,tasks.user_id FROM tasks
+                JOIN users ON users.id=tasks.user_id
+                ORDER BY tasks.created_at,tasks.id
+                """
+            ).fetchall():
+                position = positions.get(row["user_id"], 0)
+                positions[row["user_id"]] = position + 1
+                self.db.execute(
+                    """
+                    INSERT OR IGNORE INTO task_metadata(
+                        task_id,user_id,list_name,priority,position,idempotency_key
+                    ) VALUES(?,?, 'personal',0,?,NULL)
+                    """,
+                    (row["id"], row["user_id"], position),
+                )
+            for row in self.db.execute(
+                "SELECT id,due_at,status,created_at FROM tasks"
+            ).fetchall():
+                occurrence_status = {
+                    "pending": "pending",
+                    "fired": "fired",
+                    "done": "completed",
+                    "cancelled": "cancelled",
+                }.get(row["status"], "pending")
+                self.db.execute(
+                    """
+                    INSERT OR IGNORE INTO task_occurrences(
+                        task_id,occurrence_key,due_at,status,created_at,completed_at
+                    ) VALUES(?,?,?,?,?,?)
+                    """,
+                    (
+                        row["id"],
+                        f"{row['id']}:{float(row['due_at']):.6f}",
+                        row["due_at"],
+                        occurrence_status,
+                        row["created_at"],
+                        row["created_at"] if occurrence_status != "pending" else None,
+                    ),
+                )
+            self.db.execute("PRAGMA user_version=6")
+
+    def close(self) -> None:
+        with self.lock:
+            self.db.close()
+
+    # ---- users and sessions -------------------------------------------------
+    def create_user(self, name: str, password: str, now: float | None = None) -> dict[str, str]:
+        now = time.time() if now is None else now
+        user_id = _new_id()
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT INTO users(id,name,password,created_at) VALUES(?,?,?,?)",
+                (user_id, name, _password_record(password), now),
+            )
+            self._audit_locked(user_id, "user.created", {}, now)
+        token, csrf, _ = self.new_session(user_id, now)
+        return {"id": user_id, "name": name, "token": token, "csrf": csrf}
+
+    def login(self, name: str, password: str, now: float | None = None) -> dict[str, str] | None:
+        now = time.time() if now is None else now
+        with self.lock:
+            row = self.db.execute("SELECT * FROM users WHERE name=?", (name,)).fetchone()
+        if row is None or not _password_matches(password, row["password"]):
+            return None
+        token, csrf, _ = self.new_session(row["id"], now)
+        return {"id": row["id"], "name": row["name"], "token": token, "csrf": csrf}
+
+    def user(self, user_id: str) -> dict[str, str] | None:
+        with self.lock:
+            row = self.db.execute("SELECT id,name FROM users WHERE id=?", (user_id,)).fetchone()
+        return _as_dict(row)
+
+    def new_session(self, user_id: str, now: float | None = None) -> tuple[str, str, float]:
+        now = time.time() if now is None else now
+        token = secrets.token_urlsafe(32)
+        csrf = secrets.token_urlsafe(24)
+        expires = now + SESSION_TTL
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM sessions WHERE expires_at<=?", (now,))
+            self.db.execute(
+                "INSERT INTO sessions(token_hash,user_id,csrf,expires_at,created_at) VALUES(?,?,?,?,?)",
+                (sha256(token), user_id, csrf, expires, now),
+            )
+        return token, csrf, expires
+
+    def session(self, token: str | None, now: float | None = None) -> dict[str, Any] | None:
+        if not token:
+            return None
+        now = time.time() if now is None else now
+        with self.lock, self.db:
+            row = self.db.execute(
+                "SELECT user_id,csrf,expires_at FROM sessions WHERE token_hash=?", (sha256(token),)
+            ).fetchone()
+            if row is None:
+                return None
+            if row["expires_at"] <= now:
+                self.db.execute("DELETE FROM sessions WHERE token_hash=?", (sha256(token),))
+                return None
+            return dict(row)
+
+    def drop_session(self, token: str | None) -> None:
+        if not token:
+            return
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM sessions WHERE token_hash=?", (sha256(token),))
+
+    # ---- memories -----------------------------------------------------------
+    def save_memory(
+        self,
+        user_id: str,
+        key: str,
+        value: str,
+        source: str = "user",
+        confidence: float = 1.0,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        now = time.time() if now is None else now
+        with self.lock, self.db:
+            row = self.db.execute(
+                "SELECT created_at FROM memories WHERE user_id=? AND memory_key=?", (user_id, key)
+            ).fetchone()
+            created = row["created_at"] if row else now
+            self.db.execute(
+                """
+                INSERT INTO memories(user_id,memory_key,value,source,confidence,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(user_id,memory_key) DO UPDATE SET
+                    value=excluded.value, source=excluded.source,
+                    confidence=excluded.confidence, updated_at=excluded.updated_at
+                """,
+                (user_id, key, value, source, confidence, created, now),
+            )
+            # Memory keys and values stay out of the audit trail; the event is
+            # intentionally metadata-only.
+            self._audit_locked(user_id, "memory.saved", {}, now)
+            saved = self.db.execute(
+                "SELECT * FROM memories WHERE user_id=? AND memory_key=?", (user_id, key)
+            ).fetchone()
+        return dict(saved)
+
+    def update_memory(
+        self, user_id: str, key: str, value: str, source: str, confidence: float, now: float | None = None
+    ) -> dict[str, Any] | None:
+        now = time.time() if now is None else now
+        with self.lock, self.db:
+            row = self.db.execute(
+                "SELECT * FROM memories WHERE user_id=? AND memory_key=?", (user_id, key)
+            ).fetchone()
+            if row is None:
+                return None
+            self.db.execute(
+                """
+                UPDATE memories SET value=?,source=?,confidence=?,updated_at=?
+                WHERE user_id=? AND memory_key=?
+                """,
+                (value, source, confidence, now, user_id, key),
+            )
+            self._audit_locked(user_id, "memory.corrected", {}, now)
+            updated = self.db.execute(
+                "SELECT * FROM memories WHERE user_id=? AND memory_key=?", (user_id, key)
+            ).fetchone()
+        return dict(updated)
+
+    def list_memories(self, user_id: str) -> list[dict[str, Any]]:
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM memories WHERE user_id=? ORDER BY updated_at DESC,memory_key", (user_id,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def delete_memory(self, user_id: str, key: str, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        with self.lock, self.db:
+            cur = self.db.execute(
+                "DELETE FROM memories WHERE user_id=? AND memory_key=?", (user_id, key)
+            )
+            if cur.rowcount:
+                self._audit_locked(user_id, "memory.deleted", {}, now)
+            return bool(cur.rowcount)
+
+    # ---- tasks and local reminders -----------------------------------------
+    def _task_snapshot(self, user_id: str, task_id: str) -> dict[str, Any] | None:
+        task = self.get_task(user_id, task_id)
+        if task is None:
+            return None
+        with self.lock:
+            occurrences = self.db.execute(
+                "SELECT * FROM task_occurrences WHERE task_id=? ORDER BY due_at,occurrence_key",
+                (task_id,),
+            ).fetchall()
+            notifications = self.db.execute(
+                "SELECT * FROM notifications WHERE task_id=? AND user_id=? ORDER BY created_at,id",
+                (task_id, user_id),
+            ).fetchall()
+        return {
+            "task": task,
+            "occurrences": [dict(row) for row in occurrences],
+            "notifications": [
+                self._notification_dict(row, include_history=True) for row in notifications
+            ],
+        }
+
+    def _record_task_history(
+        self,
+        user_id: str,
+        task_id: str,
+        action: str,
+        before: dict[str, Any] | None,
+        after: dict[str, Any] | None,
+        now: float,
+    ) -> None:
+        self.db.execute(
+            """
+            INSERT INTO task_history(
+                user_id,task_id,action,before_snapshot,after_snapshot,created_at,undone_at
+            ) VALUES(?,?,?,?,?,?,NULL)
+            """,
+            (
+                user_id,
+                task_id,
+                action,
+                canonical_json(before) if before is not None else None,
+                canonical_json(after) if after is not None else None,
+                now,
+            ),
+        )
+
+    @staticmethod
+    def _validated_repeat(value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_REPEAT_MINUTES:
+            raise StoreError("invalid recurrence interval")
+        return value
+
+    @classmethod
+    def _recurrence_values(
+        cls,
+        due_at: float,
+        repeat_minutes: int,
+        recurrence: str | None,
+        timezone_name: str,
+    ) -> tuple[int, str, str, str | None]:
+        repeat = cls._validated_repeat(repeat_minutes)
+        if recurrence is None:
+            recurrence = "none" if repeat == 0 else "interval"
+        if not isinstance(recurrence, str) or recurrence not in RECURRENCE_KINDS:
+            raise StoreError("invalid recurrence kind")
+        try:
+            get_zone(timezone_name)
+        except ScheduleError as exc:
+            raise StoreError(str(exc)) from exc
+        timezone_name = timezone_name.strip()
+        anchor: str | None = None
+        if recurrence == "none":
+            if repeat != 0:
+                raise StoreError("a one-time task cannot have a recurrence interval")
+        elif recurrence == "interval":
+            if repeat <= 0:
+                raise StoreError("interval recurrence needs a positive minute count")
+        else:
+            expected = 1440 if recurrence == "daily" else 10_080
+            if repeat == 0:
+                repeat = expected
+            if repeat != expected:
+                raise StoreError("daily/weekly recurrence has an invalid minute count")
+            try:
+                anchor = make_recurrence_anchor(due_at, timezone_name)
+            except ScheduleError as exc:
+                raise StoreError(str(exc)) from exc
+        return repeat, recurrence, timezone_name, anchor
+
+    def create_task(
+        self,
+        user_id: str,
+        title: str,
+        due_at: float,
+        repeat_minutes: int = 0,
+        now: float | None = None,
+        recurrence: str | None = None,
+        timezone_name: str = DEFAULT_TIMEZONE,
+        list_name: str = "personal",
+        priority: int = 0,
+        position: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        now = float(time.time() if now is None else now)
+        title = title.strip()
+        list_name = list_name.strip()
+        if not title or len(title) > 500:
+            raise StoreError("invalid task title")
+        if not list_name or len(list_name) > 80:
+            raise StoreError("invalid task list")
+        if isinstance(priority, bool) or not isinstance(priority, int) or not -100 <= priority <= 100:
+            raise StoreError("invalid task priority")
+        if position is not None and (
+            isinstance(position, bool) or not isinstance(position, int) or position < 0
+        ):
+            raise StoreError("invalid task position")
+        if idempotency_key is not None:
+            if not isinstance(idempotency_key, str) or not idempotency_key.strip() or len(idempotency_key) > 200:
+                raise StoreError("invalid idempotency key")
+            idempotency_key = idempotency_key.strip()
+        repeat, recurrence, timezone_name, anchor = self._recurrence_values(
+            due_at, repeat_minutes, recurrence, timezone_name
+        )
+        with self.lock, self.db:
+            if idempotency_key:
+                existing_meta = self.db.execute(
+                    """
+                    SELECT task_id FROM task_metadata
+                    WHERE user_id=? AND idempotency_key=?
+                    """,
+                    (user_id, idempotency_key),
+                ).fetchone()
+                if existing_meta:
+                    existing = self.get_task(user_id, existing_meta["task_id"])
+                    same_payload = (
+                        existing["title"] == title
+                        and float(existing["due_at"]) == float(due_at)
+                        and int(existing["repeat_minutes"]) == repeat
+                        and existing["recurrence"] == recurrence
+                        and existing["timezone"] == timezone_name
+                        and existing["list_name"] == list_name
+                        and int(existing["priority"]) == priority
+                        and (position is None or int(existing["position"]) == position)
+                    )
+                    if not same_payload:
+                        raise StoreError("idempotency key reused with a different task")
+                    existing["idempotent_replay"] = True
+                    return existing
+            if position is None:
+                position = self.db.execute(
+                    """
+                    SELECT COALESCE(MAX(position)+1,0) AS next_position
+                    FROM task_metadata WHERE user_id=? AND list_name=?
+                    """,
+                    (user_id, list_name),
+                ).fetchone()["next_position"]
+            task_id = _new_id()
+            self.db.execute(
+                """
+                INSERT INTO tasks(
+                    id,user_id,title,due_at,status,repeat_minutes,recurrence,timezone,
+                    recurrence_anchor,created_at,updated_at
+                ) VALUES(?,?,?,?,'pending',?,?,?,?,?,?)
+                """,
+                (
+                    task_id,
+                    user_id,
+                    title,
+                    due_at,
+                    repeat,
+                    recurrence,
+                    timezone_name,
+                    anchor,
+                    now,
+                    now,
+                ),
+            )
+            self.db.execute(
+                """
+                INSERT INTO task_metadata(
+                    task_id,user_id,list_name,priority,position,idempotency_key,
+                    completed_at,review_reason
+                ) VALUES(?,?,?,?,?,?,NULL,NULL)
+                """,
+                (task_id, user_id, list_name, priority, position, idempotency_key),
+            )
+            self.db.execute(
+                """
+                INSERT INTO task_occurrences(
+                    task_id,occurrence_key,due_at,status,created_at,completed_at
+                ) VALUES(?,?,?,'pending',?,NULL)
+                """,
+                (task_id, self._occurrence_key(task_id, due_at), due_at, now),
+            )
+            after = self._task_snapshot(user_id, task_id)
+            self._record_task_history(user_id, task_id, "created", None, after, now)
+            self._audit_locked(
+                user_id,
+                "task.created",
+                {
+                    "task_id": task_id,
+                    "recurrence": recurrence,
+                    "timezone": timezone_name,
+                    "list_name": list_name,
+                    "priority": priority,
+                },
+                now,
+            )
+            row = self.get_task(user_id, task_id)
+            row["idempotent_replay"] = False
+            return row
+
+    def get_task(self, user_id: str, task_id: str) -> dict[str, Any] | None:
+        with self.lock:
+            row = self.db.execute(
+                _TASK_SELECT + " WHERE tasks.id=? AND tasks.user_id=?",
+                (task_id, user_id),
+            ).fetchone()
+        return _as_dict(row)
+
+    def list_tasks(
+        self,
+        user_id: str,
+        *,
+        list_name: str | None = None,
+        sort: str = "due",
+        overdue: bool = False,
+        include_cancelled: bool = True,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        if sort not in {"due", "priority", "manual"}:
+            raise StoreError("invalid task sort")
+        now = time.time() if now is None else float(now)
+        clauses = ["tasks.user_id=?"]
+        values: list[Any] = [user_id]
+        if list_name is not None:
+            clauses.append("task_metadata.list_name=?")
+            values.append(list_name)
+        if not include_cancelled:
+            clauses.append("tasks.status!='cancelled'")
+        if overdue:
+            clauses.append("tasks.status IN ('pending','fired') AND tasks.due_at<?")
+            values.append(now)
+        order = "tasks.due_at,tasks.created_at" if sort == "due" else "tasks.created_at,tasks.id"
+        with self.lock:
+            rows = self.db.execute(
+                _TASK_SELECT + " WHERE " + " AND ".join(clauses) + " ORDER BY " + order,
+                values,
+            ).fetchall()
+        items = [dict(row) for row in rows]
+        if sort == "manual":
+            items.sort(key=lambda row: (row["position"], row["created_at"], row["id"]))
+        elif sort == "priority":
+            for row in items:
+                is_overdue = row["status"] in {"pending", "fired"} and row["due_at"] < now
+                reasons = []
+                if is_overdue:
+                    reasons.append("overdue_first")
+                if row["priority"]:
+                    reasons.append(f"priority_{row['priority']}")
+                if not reasons:
+                    reasons.append("due_time")
+                row["rank_reason"] = "+".join(reasons)
+            items.sort(
+                key=lambda row: (
+                    not (row["status"] in {"pending", "fired"} and row["due_at"] < now),
+                    -row["priority"],
+                    row["due_at"],
+                    row["position"],
+                    row["created_at"],
+                )
+            )
+        return items
+
+    def update_task(
+        self,
+        user_id: str,
+        task_id: str,
+        *,
+        title: str | None = None,
+        due_at: float | None = None,
+        status: str | None = None,
+        repeat_minutes: int | None = None,
+        recurrence: str | None = None,
+        timezone_name: str | None = None,
+        list_name: str | None = None,
+        priority: int | None = None,
+        position: int | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        now = float(time.time() if now is None else now)
+        if status is not None and status not in {"pending", "done", "cancelled"}:
+            raise StoreError("invalid task status")
+        if title is not None and (not title.strip() or len(title.strip()) > 500):
+            raise StoreError("invalid task title")
+        if title is not None:
+            title = title.strip()
+        with self.lock, self.db:
+            current = self.db.execute(
+                _TASK_SELECT + " WHERE tasks.id=? AND tasks.user_id=?",
+                (task_id, user_id),
+            ).fetchone()
+            if current is None:
+                return None
+            before = self._task_snapshot(user_id, task_id)
+            task_requested = any(value is not None for value in (title, due_at, status))
+            scheduling_requested = any(
+                value is not None
+                for value in (due_at, repeat_minutes, recurrence, timezone_name)
+            )
+            new_due = due_at if due_at is not None else current["due_at"]
+            new_repeat = current["repeat_minutes"] if repeat_minutes is None else repeat_minutes
+            new_recurrence = current["recurrence"] if recurrence is None else recurrence
+            new_timezone = current["timezone"] if timezone_name is None else timezone_name
+            new_anchor = current["recurrence_anchor"]
+            if scheduling_requested:
+                if recurrence is None and repeat_minutes is not None:
+                    new_recurrence = "none" if new_repeat == 0 else "interval"
+                new_repeat, new_recurrence, new_timezone, new_anchor = self._recurrence_values(
+                    new_due, new_repeat, new_recurrence, new_timezone
+                )
+
+            metadata_requested = any(
+                value is not None for value in (list_name, priority, position, status)
+            )
+            if list_name is not None:
+                list_name = list_name.strip()
+                if not list_name or len(list_name) > 80:
+                    raise StoreError("invalid task list")
+                self.db.execute(
+                    "UPDATE task_metadata SET list_name=? WHERE task_id=? AND user_id=?",
+                    (list_name, task_id, user_id),
+                )
+            if priority is not None:
+                if isinstance(priority, bool) or not isinstance(priority, int) or not -100 <= priority <= 100:
+                    raise StoreError("invalid task priority")
+                self.db.execute(
+                    "UPDATE task_metadata SET priority=? WHERE task_id=? AND user_id=?",
+                    (priority, task_id, user_id),
+                )
+            if position is not None:
+                if isinstance(position, bool) or not isinstance(position, int) or position < 0:
+                    raise StoreError("invalid task position")
+                self.db.execute(
+                    "UPDATE task_metadata SET position=? WHERE task_id=? AND user_id=?",
+                    (position, task_id, user_id),
+                )
+            if status is not None:
+                self.db.execute(
+                    "UPDATE task_metadata SET completed_at=? WHERE task_id=? AND user_id=?",
+                    (now if status in {"done", "cancelled"} else None, task_id, user_id),
+                )
+            if due_at is not None:
+                self.db.execute(
+                    """
+                    UPDATE task_occurrences SET due_at=?
+                    WHERE task_id=? AND due_at=? AND status='pending'
+                    """,
+                    (due_at, task_id, current["due_at"]),
+                )
+                self._ensure_occurrence(task_id, due_at, now)
+            if status is not None:
+                target_due = due_at if due_at is not None else current["due_at"]
+                occurrence = self.db.execute(
+                    """
+                    SELECT * FROM task_occurrences
+                    WHERE task_id=? AND due_at=? ORDER BY created_at,occurrence_key LIMIT 1
+                    """,
+                    (task_id, target_due),
+                ).fetchone()
+                occurrence_status = {
+                    "pending": "pending", "done": "completed", "cancelled": "cancelled"
+                }[status]
+                if occurrence is None:
+                    occurrence = self._ensure_occurrence(
+                        task_id, target_due, now, occurrence_status
+                    )
+                else:
+                    self.db.execute(
+                        """
+                        UPDATE task_occurrences SET status=?,completed_at=?
+                        WHERE task_id=? AND occurrence_key=?
+                        """,
+                        (
+                            occurrence_status,
+                            now if occurrence_status != "pending" else None,
+                            task_id,
+                            occurrence["occurrence_key"],
+                        ),
+                    )
+                if occurrence_status in {"completed", "cancelled"}:
+                    self._set_occurrence_notification_state(
+                        user_id,
+                        task_id,
+                        occurrence["occurrence_key"],
+                        "read" if occurrence_status == "completed" else "cancelled",
+                        now,
+                    )
+            if not task_requested and not scheduling_requested and not metadata_requested:
+                return dict(current)
+            self.db.execute(
+                """
+                UPDATE tasks SET title=?,due_at=?,status=?,repeat_minutes=?,recurrence=?,
+                    timezone=?,recurrence_anchor=?,updated_at=?
+                WHERE id=? AND user_id=?
+                """,
+                (
+                    title if title is not None else current["title"],
+                    new_due,
+                    status if status is not None else current["status"],
+                    new_repeat,
+                    new_recurrence,
+                    new_timezone,
+                    new_anchor,
+                    now,
+                    task_id,
+                    user_id,
+                ),
+            )
+            after = self._task_snapshot(user_id, task_id)
+            action = "rescheduled" if due_at is not None else "updated"
+            self._record_task_history(user_id, task_id, action, before, after, now)
+            self._audit_locked(
+                user_id,
+                "task.updated",
+                {
+                    "task_id": task_id,
+                    "recurrence": new_recurrence,
+                    "before_due_at": current["due_at"],
+                    "after_due_at": due_at if due_at is not None else current["due_at"],
+                    "before_status": current["status"],
+                    "after_status": status if status is not None else current["status"],
+                    "list_name": list_name if list_name is not None else current["list_name"],
+                    "priority": priority if priority is not None else current["priority"],
+                },
+                now,
+            )
+            return self.get_task(user_id, task_id)
+
+    def delete_task(self, user_id: str, task_id: str, now: float | None = None) -> bool:
+        now = float(time.time() if now is None else now)
+        with self.lock, self.db:
+            if self.get_task(user_id, task_id) is None:
+                return False
+            before = self._task_snapshot(user_id, task_id)
+            self.db.execute(
+                "DELETE FROM notifications WHERE task_id=? AND user_id=?", (task_id, user_id)
+            )
+            cur = self.db.execute("DELETE FROM tasks WHERE id=? AND user_id=?", (task_id, user_id))
+            if not cur.rowcount:
+                return False
+            self._record_task_history(user_id, task_id, "deleted", before, None, now)
+            self._audit_locked(user_id, "task.deleted", {"task_id": task_id}, now)
+            return True
+
+    @staticmethod
+    def _occurrence_key(task_id: str, due_at: float) -> str:
+        """Stable identity for one occurrence, independent of later snoozes."""
+        return f"{task_id}:{float(due_at):.6f}"
+
+    @staticmethod
+    def _remap_occurrence_key(key: str, task_id_map: dict[str, str]) -> str:
+        prefix, separator, suffix = key.partition(":")
+        if not separator:
+            return key
+        return f"{task_id_map.get(prefix, prefix)}:{suffix}"
+
+    @classmethod
+    def _remap_snapshot(
+        cls,
+        value: Any,
+        task_id_map: dict[str, str],
+        notification_id_map: dict[str, str],
+        user_id: str | None = None,
+    ) -> Any:
+        if isinstance(value, list):
+            return [
+                cls._remap_snapshot(item, task_id_map, notification_id_map, user_id)
+                for item in value
+            ]
+        if not isinstance(value, dict):
+            return value
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            if key == "user_id" and user_id is not None:
+                item = user_id
+            elif key == "task_id" and isinstance(item, str):
+                item = task_id_map.get(item, item)
+            elif key == "id" and isinstance(item, str):
+                item = task_id_map.get(item, notification_id_map.get(item, item))
+            elif key == "occurrence_key" and isinstance(item, str):
+                item = cls._remap_occurrence_key(item, task_id_map)
+            else:
+                item = cls._remap_snapshot(item, task_id_map, notification_id_map, user_id)
+            result[key] = item
+        return result
+
+    def _ensure_occurrence(
+        self,
+        task_id: str,
+        due_at: float,
+        now: float,
+        status: str = "pending",
+        occurrence_key: str | None = None,
+    ) -> dict[str, Any]:
+        if occurrence_key is not None:
+            existing = self.db.execute(
+                "SELECT * FROM task_occurrences WHERE task_id=? AND occurrence_key=?",
+                (task_id, occurrence_key),
+            ).fetchone()
+        else:
+            existing = self.db.execute(
+                """
+                SELECT * FROM task_occurrences WHERE task_id=? AND due_at=?
+                ORDER BY created_at,occurrence_key LIMIT 1
+                """,
+                (task_id, due_at),
+            ).fetchone()
+        if existing is not None:
+            return dict(existing)
+        base_key = occurrence_key or self._occurrence_key(task_id, due_at)
+        key = base_key
+        suffix = 2
+        while self.db.execute(
+            "SELECT 1 FROM task_occurrences WHERE task_id=? AND occurrence_key=?",
+            (task_id, key),
+        ).fetchone():
+            key = f"{base_key}:{suffix}"
+            suffix += 1
+        self.db.execute(
+            """
+            INSERT INTO task_occurrences(
+                task_id,occurrence_key,due_at,status,created_at,completed_at
+            ) VALUES(?,?,?,?,?,?)
+            """,
+            (
+                task_id,
+                key,
+                due_at,
+                status,
+                now,
+                now if status != "pending" else None,
+            ),
+        )
+        return self.db.execute(
+            "SELECT * FROM task_occurrences WHERE task_id=? AND occurrence_key=?",
+            (task_id, key),
+        ).fetchone()
+
+    def _notification_dict(
+        self, row: sqlite3.Row, *, include_history: bool = False
+    ) -> dict[str, Any]:
+        result = dict(row)
+        if include_history:
+            history = self.db.execute(
+                """
+                SELECT action,original_due_at,due_at,created_at
+                FROM notification_history WHERE notification_id=? ORDER BY id
+                """,
+                (row["id"],),
+            ).fetchall()
+            result["history"] = [dict(item) for item in history]
+        return result
+
+    def get_notification_preferences(self, user_id: str) -> dict[str, Any]:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM notification_preferences WHERE user_id=?", (user_id,)
+            ).fetchone()
+        if row is None:
+            return {
+                "user_id": user_id,
+                "timezone": DEFAULT_TIMEZONE,
+                "quiet_enabled": False,
+                "quiet_start": None,
+                "quiet_end": None,
+                "updated_at": None,
+            }
+        result = dict(row)
+        result["quiet_enabled"] = bool(result["quiet_enabled"])
+        return result
+
+    @staticmethod
+    def _preference_minute(value: Any, field: str) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 1439:
+            raise StoreError(f"invalid {field}")
+        return value
+
+    def update_notification_preferences(
+        self,
+        user_id: str,
+        timezone_name: str,
+        quiet_enabled: bool | int,
+        quiet_start: int | None,
+        quiet_end: int | None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        now = time.time() if now is None else float(now)
+        try:
+            get_zone(timezone_name)
+        except ScheduleError as exc:
+            raise StoreError(str(exc)) from exc
+        if isinstance(quiet_enabled, bool):
+            enabled = quiet_enabled
+        elif quiet_enabled in (0, 1):
+            enabled = bool(quiet_enabled)
+        else:
+            raise StoreError("invalid quiet-enabled preference")
+        start = self._preference_minute(quiet_start, "quiet_start")
+        end = self._preference_minute(quiet_end, "quiet_end")
+        if (start is None) != (end is None):
+            raise StoreError("quiet start and end must be provided together")
+        if enabled and (start is None or end is None or start == end):
+            raise StoreError("enabled quiet hours need two different times")
+        with self.lock, self.db:
+            self.db.execute(
+                """
+                INSERT INTO notification_preferences(
+                    user_id,timezone,quiet_enabled,quiet_start,quiet_end,updated_at
+                ) VALUES(?,?,?,?,?,?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    timezone=excluded.timezone,
+                    quiet_enabled=excluded.quiet_enabled,
+                    quiet_start=excluded.quiet_start,
+                    quiet_end=excluded.quiet_end,
+                    updated_at=excluded.updated_at
+                """,
+                (user_id, timezone_name.strip(), int(enabled), start, end, now),
+            )
+            self._audit_locked(
+                user_id,
+                "notification_preferences.updated",
+                {
+                    "timezone": timezone_name.strip(),
+                    "quiet_enabled": enabled,
+                    "quiet_start": start,
+                    "quiet_end": end,
+                },
+                now,
+            )
+        return self.get_notification_preferences(user_id)
+
+    def notification_quiet_status(self, user_id: str, now: float | None = None) -> dict[str, Any]:
+        now = time.time() if now is None else float(now)
+        preferences = self.get_notification_preferences(user_id)
+        if not preferences["quiet_enabled"]:
+            return {"quiet": False, "deliver_at": None}
+        try:
+            return quiet_info(
+                now,
+                preferences["timezone"],
+                preferences["quiet_start"],
+                preferences["quiet_end"],
+            )
+        except ScheduleError as exc:
+            raise StoreError(str(exc)) from exc
+
+    def deliver_due(self, user_id: str, now: float | None = None) -> dict[str, Any]:
+        """Persist due in-app reminders exactly once per task occurrence.
+
+        Task state changes and notification inserts share one SQLite transaction.
+        Snoozed notifications are delivered independently of their original task,
+        while ``original_due_at`` remains available for history and auditing.
+        No external message is sent.
+        """
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                claimed: list[dict[str, Any]] = []
+                delivered: list[dict[str, Any]] = []
+                quiet = self.notification_quiet_status(user_id, now)
+                if quiet["quiet"]:
+                    deferred_snoozed = self.db.execute(
+                        """
+                        SELECT * FROM notifications
+                        WHERE user_id=? AND status='snoozed' AND due_at<=?
+                        ORDER BY due_at,created_at
+                        """,
+                        (user_id, now),
+                    ).fetchall()
+                    deferred_tasks = self.db.execute(
+                        """
+                        SELECT * FROM tasks
+                        WHERE user_id=? AND status='pending' AND due_at<=?
+                        ORDER BY due_at,created_at
+                        """,
+                        (user_id, now),
+                    ).fetchall()
+                    deferred = [
+                        {
+                            "kind": "notification",
+                            "id": row["id"],
+                            "task_id": row["task_id"],
+                            "title": row["title"],
+                            "due_at": row["due_at"],
+                            "deliver_at": quiet["deliver_at"],
+                            "reason": "quiet_hours",
+                        }
+                        for row in deferred_snoozed
+                    ] + [
+                        {
+                            "kind": "task",
+                            "id": row["id"],
+                            "task_id": row["id"],
+                            "title": row["title"],
+                            "due_at": row["due_at"],
+                            "deliver_at": quiet["deliver_at"],
+                            "reason": "quiet_hours",
+                        }
+                        for row in deferred_tasks
+                    ]
+                    self.db.commit()
+                    return {
+                        "claimed": [],
+                        "notifications": [],
+                        "deferred": deferred,
+                        "quiet_hours": True,
+                        "remaining_due": len(deferred_tasks),
+                    }
+
+                snoozed = self.db.execute(
+                    """
+                    SELECT * FROM notifications
+                    WHERE user_id=? AND status='snoozed' AND due_at<=?
+                    ORDER BY due_at,created_at
+                    """,
+                    (user_id, now),
+                ).fetchall()
+                for row in snoozed:
+                    cursor = self.db.execute(
+                        """
+                        UPDATE notifications
+                        SET status='unread',read_at=NULL,snoozed_until=NULL
+                        WHERE id=? AND user_id=? AND status='snoozed'
+                        """,
+                        (row["id"], user_id),
+                    )
+                    if cursor.rowcount != 1:
+                        continue
+                    self.db.execute(
+                        """
+                        INSERT INTO notification_history(
+                            notification_id,user_id,action,original_due_at,due_at,created_at
+                        ) VALUES(?,?,?,?,?,?)
+                        """,
+                        (
+                            row["id"],
+                            user_id,
+                            "snooze_delivered",
+                            row["original_due_at"],
+                            row["due_at"],
+                            now,
+                        ),
+                    )
+                    self._audit_locked(
+                        user_id,
+                        "reminder.snooze_delivered",
+                        {"notification_id": row["id"], "task_id": row["task_id"]},
+                        now,
+                    )
+                    updated = self.db.execute(
+                        "SELECT * FROM notifications WHERE id=? AND user_id=?",
+                        (row["id"], user_id),
+                    ).fetchone()
+                    delivered.append(self._notification_dict(updated))
+
+                rows = self.db.execute(
+                    """
+                    SELECT * FROM tasks
+                    WHERE user_id=? AND status='pending' AND due_at<=?
+                    ORDER BY due_at,created_at
+                    """,
+                    (user_id, now),
+                ).fetchall()
+                for row in rows:
+                    occurrence = self._ensure_occurrence(row["id"], row["due_at"], now)
+                    occurrence_key = occurrence["occurrence_key"]
+                    existing = self.db.execute(
+                        """
+                        SELECT id FROM notifications
+                        WHERE user_id=? AND occurrence_key=?
+                        """,
+                        (user_id, occurrence_key),
+                    ).fetchone()
+                    notification_id = existing["id"] if existing else _new_id()
+                    if existing is None:
+                        self.db.execute(
+                            """
+                            INSERT INTO notifications(
+                                id,user_id,task_id,occurrence_key,title,original_due_at,
+                                due_at,status,created_at,read_at,snoozed_until
+                            ) VALUES(?,?,?,?,?,?,?,'unread',?,NULL,NULL)
+                            """,
+                            (
+                                notification_id,
+                                user_id,
+                                row["id"],
+                                occurrence_key,
+                                row["title"],
+                                row["due_at"],
+                                row["due_at"],
+                                now,
+                            ),
+                        )
+                        self._audit_locked(
+                            user_id,
+                            "reminder.notification_created",
+                            {
+                                "task_id": row["id"],
+                                "notification_id": notification_id,
+                                "occurrence_key": occurrence_key,
+                            },
+                            now,
+                        )
+                        notification = self.db.execute(
+                            "SELECT * FROM notifications WHERE id=? AND user_id=?",
+                            (notification_id, user_id),
+                        ).fetchone()
+                        delivered.append(self._notification_dict(notification))
+
+                    if occurrence["status"] == "pending":
+                        self.db.execute(
+                            """
+                            UPDATE task_occurrences SET status='fired',completed_at=?
+                            WHERE task_id=? AND occurrence_key=? AND status='pending'
+                            """,
+                            (now, row["id"], occurrence_key),
+                        )
+                    repeat = int(row["repeat_minutes"])
+                    recurrence = row["recurrence"]
+                    next_due: float | None = None
+                    if recurrence == "none" or repeat == 0:
+                        self.db.execute(
+                            """
+                            UPDATE tasks SET status='fired',last_fired_at=?,updated_at=?
+                            WHERE id=? AND user_id=?
+                            """,
+                            (now, now, row["id"], user_id),
+                        )
+                    else:
+                        try:
+                            next_due, next_anchor = next_occurrence(
+                                row["due_at"],
+                                recurrence,
+                                row["timezone"],
+                                row["recurrence_anchor"],
+                                repeat,
+                            )
+                        except ScheduleError as exc:
+                            raise StoreError(str(exc)) from exc
+                        self._ensure_occurrence(row["id"], next_due, now)
+                        self.db.execute(
+                            """
+                            UPDATE tasks
+                            SET due_at=?,recurrence_anchor=?,last_fired_at=?,updated_at=?
+                            WHERE id=? AND user_id=?
+                            """,
+                            (next_due, next_anchor, now, now, row["id"], user_id),
+                        )
+                    claimed_row = dict(row)
+                    claimed_row["notification_id"] = notification_id
+                    claimed_row["occurrence_key"] = occurrence_key
+                    claimed_row["next_due_at"] = next_due
+                    claimed.append(claimed_row)
+                    if existing is None:
+                        self._audit_locked(
+                            user_id,
+                            "reminder.claimed",
+                            {"task_id": row["id"], "notification_id": notification_id},
+                            now,
+                        )
+                remaining_due = self.db.execute(
+                    """
+                    SELECT count(*) AS count FROM tasks
+                    WHERE user_id=? AND status='pending' AND due_at<=?
+                    """,
+                    (user_id, now),
+                ).fetchone()["count"]
+                self.db.commit()
+                return {
+                    "claimed": claimed,
+                    "notifications": delivered,
+                    "deferred": [],
+                    "quiet_hours": False,
+                    "remaining_due": remaining_due,
+                }
+            except Exception:
+                self.db.rollback()
+                raise
+
+    def claim_due(self, user_id: str, now: float | None = None) -> list[dict[str, Any]]:
+        """Compatibility wrapper returning claimed task rows only."""
+        return self.deliver_due(user_id, now)["claimed"]
+
+    def _task_occurrence(
+        self, user_id: str, task_id: str, occurrence_key: str
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        task = self.get_task(user_id, task_id)
+        if task is None:
+            raise TaskError("task not found", "not_found")
+        row = self.db.execute(
+            "SELECT * FROM task_occurrences WHERE task_id=? AND occurrence_key=?",
+            (task_id, occurrence_key),
+        ).fetchone()
+        if row is None:
+            raise TaskError("occurrence not found", "not_found")
+        return task, dict(row)
+
+    def _set_occurrence_notification_state(
+        self, user_id: str, task_id: str, occurrence_key: str, state: str, now: float
+    ) -> None:
+        rows = self.db.execute(
+            """
+            SELECT * FROM notifications
+            WHERE user_id=? AND task_id=? AND occurrence_key=?
+            """,
+            (user_id, task_id, occurrence_key),
+        ).fetchall()
+        for row in rows:
+            if state == "read" and row["status"] in {"unread", "snoozed"}:
+                self.db.execute(
+                    """
+                    UPDATE notifications SET status='read',read_at=?,snoozed_until=NULL
+                    WHERE id=? AND user_id=?
+                    """,
+                    (now, row["id"], user_id),
+                )
+                action = "read"
+            elif state == "cancelled" and row["status"] in {"unread", "snoozed"}:
+                self.db.execute(
+                    """
+                    UPDATE notifications SET status='cancelled',read_at=NULL,snoozed_until=NULL
+                    WHERE id=? AND user_id=?
+                    """,
+                    (row["id"], user_id),
+                )
+                action = "cancelled"
+            else:
+                continue
+            self.db.execute(
+                """
+                INSERT INTO notification_history(
+                    notification_id,user_id,action,original_due_at,due_at,created_at
+                ) VALUES(?,?,?,?,?,?)
+                """,
+                (row["id"], user_id, action, row["original_due_at"], row["due_at"], now),
+            )
+
+    def _advance_after_occurrence(
+        self, task: dict[str, Any], occurrence: dict[str, Any], now: float, *, completed: bool
+    ) -> None:
+        task_id = task["id"]
+        repeat = int(task["repeat_minutes"])
+        if task["recurrence"] == "none" or repeat == 0:
+            status = "done" if completed else "cancelled"
+            self.db.execute(
+                "UPDATE tasks SET status=?,updated_at=? WHERE id=?",
+                (status, now, task_id),
+            )
+            self.db.execute(
+                "UPDATE task_metadata SET completed_at=? WHERE task_id=?",
+                (now, task_id),
+            )
+            return
+        if float(occurrence["due_at"]) != float(task["due_at"]):
+            return
+        next_due, next_anchor = next_occurrence(
+            task["due_at"],
+            task["recurrence"],
+            task["timezone"],
+            task["recurrence_anchor"],
+            repeat,
+        )
+        for _ in range(10_000):
+            next_occurrence_row = self._ensure_occurrence(task_id, next_due, now)
+            if next_occurrence_row["status"] not in {"fired", "completed", "cancelled"}:
+                break
+            next_due, next_anchor = next_occurrence(
+                next_due, task["recurrence"], task["timezone"], next_anchor, repeat
+            )
+        else:
+            raise TaskError("cannot advance recurrence", "invalid_state")
+        self.db.execute(
+            """
+            UPDATE tasks SET due_at=?,recurrence_anchor=?,status='pending',updated_at=?
+            WHERE id=?
+            """,
+            (next_due, next_anchor, now, task_id),
+        )
+        self.db.execute(
+            """
+            UPDATE task_metadata SET completed_at=NULL,review_reason=NULL WHERE task_id=?
+            """,
+            (task_id,),
+        )
+
+    def list_task_occurrences(self, user_id: str, task_id: str) -> list[dict[str, Any]]:
+        if self.get_task(user_id, task_id) is None:
+            raise TaskError("task not found", "not_found")
+        with self.lock:
+            rows = self.db.execute(
+                """
+                SELECT * FROM task_occurrences WHERE task_id=?
+                ORDER BY due_at,occurrence_key
+                """,
+                (task_id,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def complete_occurrence(
+        self, user_id: str, task_id: str, occurrence_key: str, now: float | None = None
+    ) -> dict[str, Any]:
+        now = float(time.time() if now is None else now)
+        with self.lock, self.db:
+            task, occurrence = self._task_occurrence(user_id, task_id, occurrence_key)
+            if occurrence["status"] in {"completed", "cancelled"}:
+                raise TaskError("occurrence is already resolved", "invalid_state")
+            before = self._task_snapshot(user_id, task_id)
+            self.db.execute(
+                """
+                UPDATE task_occurrences SET status='completed',completed_at=?
+                WHERE task_id=? AND occurrence_key=?
+                """,
+                (now, task_id, occurrence_key),
+            )
+            self._set_occurrence_notification_state(
+                user_id, task_id, occurrence_key, "read", now
+            )
+            self._advance_after_occurrence(task, occurrence, now, completed=True)
+            after = self._task_snapshot(user_id, task_id)
+            self._record_task_history(
+                user_id, task_id, "occurrence.completed", before, after, now
+            )
+            self._audit_locked(
+                user_id,
+                "task.occurrence_completed",
+                {
+                    "task_id": task_id,
+                    "occurrence_key": occurrence_key,
+                    "series_preserved": task["recurrence"] != "none",
+                },
+                now,
+            )
+            return {
+                "task": after["task"],
+                "occurrence": next(
+                    row for row in after["occurrences"] if row["occurrence_key"] == occurrence_key
+                ),
+                "series_preserved": task["recurrence"] != "none",
+            }
+
+    def reschedule_occurrence(
+        self,
+        user_id: str,
+        task_id: str,
+        occurrence_key: str,
+        due_at: float,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        now = float(time.time() if now is None else now)
+        if isinstance(due_at, bool) or not isinstance(due_at, (int, float)) or not math.isfinite(due_at):
+            raise TaskError("invalid occurrence date", "invalid_occurrence")
+        due_at = float(due_at)
+        with self.lock, self.db:
+            task, occurrence = self._task_occurrence(user_id, task_id, occurrence_key)
+            if occurrence["status"] not in {"pending", "fired"}:
+                raise TaskError("only a pending or fired occurrence can be rescheduled", "invalid_state")
+            conflict = self.db.execute(
+                """
+                SELECT occurrence_key FROM task_occurrences
+                WHERE task_id=? AND due_at=? AND occurrence_key<>? LIMIT 1
+                """,
+                (task_id, due_at, occurrence_key),
+            ).fetchone()
+            if conflict is not None:
+                raise TaskError("another occurrence already uses this date", "invalid_state")
+            before = self._task_snapshot(user_id, task_id)
+            old_due = occurrence["due_at"]
+            self.db.execute(
+                """
+                UPDATE task_occurrences SET due_at=?,status='pending',completed_at=NULL
+                WHERE task_id=? AND occurrence_key=?
+                """,
+                (due_at, task_id, occurrence_key),
+            )
+            if float(old_due) == float(task["due_at"]):
+                anchor = (
+                    make_recurrence_anchor(due_at, task["timezone"])
+                    if task["recurrence"] in {"daily", "weekly"}
+                    else None
+                )
+                self.db.execute(
+                    """
+                    UPDATE tasks SET due_at=?,recurrence_anchor=?,status='pending',updated_at=?
+                    WHERE id=?
+                    """,
+                    (due_at, anchor, now, task_id),
+                )
+                self.db.execute(
+                    "UPDATE task_metadata SET completed_at=NULL WHERE task_id=?", (task_id,)
+                )
+            notes = self.db.execute(
+                """
+                SELECT * FROM notifications
+                WHERE user_id=? AND task_id=? AND occurrence_key=?
+                """,
+                (user_id, task_id, occurrence_key),
+            ).fetchall()
+            for note in notes:
+                if note["status"] == "cancelled":
+                    continue
+                self.db.execute(
+                    """
+                    UPDATE notifications
+                    SET due_at=?,status='unread',read_at=NULL,snoozed_until=NULL
+                    WHERE id=? AND user_id=?
+                    """,
+                    (due_at, note["id"], user_id),
+                )
+                self.db.execute(
+                    """
+                    INSERT INTO notification_history(
+                        notification_id,user_id,action,original_due_at,due_at,created_at
+                    ) VALUES(?,?,?,?,?,?)
+                    """,
+                    (
+                        note["id"],
+                        user_id,
+                        "rescheduled",
+                        note["original_due_at"],
+                        due_at,
+                        now,
+                    ),
+                )
+            after = self._task_snapshot(user_id, task_id)
+            self._record_task_history(
+                user_id, task_id, "occurrence.rescheduled", before, after, now
+            )
+            self._audit_locked(
+                user_id,
+                "task.occurrence_rescheduled",
+                {
+                    "task_id": task_id,
+                    "occurrence_key": occurrence_key,
+                    "before_due_at": old_due,
+                    "after_due_at": due_at,
+                },
+                now,
+            )
+            return {
+                "task": after["task"],
+                "occurrence": next(
+                    row for row in after["occurrences"] if row["occurrence_key"] == occurrence_key
+                ),
+                "series_preserved": task["recurrence"] != "none",
+            }
+
+    def cancel_occurrence(
+        self, user_id: str, task_id: str, occurrence_key: str, now: float | None = None
+    ) -> dict[str, Any]:
+        now = float(time.time() if now is None else now)
+        with self.lock, self.db:
+            task, occurrence = self._task_occurrence(user_id, task_id, occurrence_key)
+            if occurrence["status"] in {"completed", "cancelled"}:
+                raise TaskError("occurrence is already resolved", "invalid_state")
+            before = self._task_snapshot(user_id, task_id)
+            self.db.execute(
+                """
+                UPDATE task_occurrences SET status='cancelled',completed_at=?
+                WHERE task_id=? AND occurrence_key=?
+                """,
+                (now, task_id, occurrence_key),
+            )
+            self._set_occurrence_notification_state(
+                user_id, task_id, occurrence_key, "cancelled", now
+            )
+            self._advance_after_occurrence(task, occurrence, now, completed=False)
+            after = self._task_snapshot(user_id, task_id)
+            self._record_task_history(
+                user_id, task_id, "occurrence.cancelled", before, after, now
+            )
+            self._audit_locked(
+                user_id,
+                "task.occurrence_cancelled",
+                {
+                    "task_id": task_id,
+                    "occurrence_key": occurrence_key,
+                    "series_preserved": task["recurrence"] != "none",
+                },
+                now,
+            )
+            return {
+                "task": after["task"],
+                "occurrence": next(
+                    row for row in after["occurrences"] if row["occurrence_key"] == occurrence_key
+                ),
+                "series_preserved": task["recurrence"] != "none",
+            }
+
+    def _restore_task_snapshot(
+        self, user_id: str, task_id: str, snapshot: dict[str, Any] | None
+    ) -> None:
+        self.db.execute(
+            "DELETE FROM notifications WHERE task_id=? AND user_id=?", (task_id, user_id)
+        )
+        self.db.execute("DELETE FROM task_occurrences WHERE task_id=?", (task_id,))
+        if snapshot is None:
+            self.db.execute("DELETE FROM tasks WHERE id=? AND user_id=?", (task_id, user_id))
+            return
+        task = snapshot["task"]
+        current = self.get_task(user_id, task_id)
+        task_values = (
+            task["title"],
+            task["due_at"],
+            task["status"],
+            task["repeat_minutes"],
+            task["recurrence"],
+            task["timezone"],
+            task["recurrence_anchor"],
+            task["created_at"],
+            task["updated_at"],
+            task["last_fired_at"],
+        )
+        if current is None:
+            self.db.execute(
+                """
+                INSERT INTO tasks(
+                    id,user_id,title,due_at,status,repeat_minutes,recurrence,timezone,
+                    recurrence_anchor,created_at,updated_at,last_fired_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (task_id, user_id, *task_values),
+            )
+        else:
+            self.db.execute(
+                """
+                UPDATE tasks SET title=?,due_at=?,status=?,repeat_minutes=?,recurrence=?,
+                    timezone=?,recurrence_anchor=?,created_at=?,updated_at=?,last_fired_at=?
+                WHERE id=? AND user_id=?
+                """,
+                (*task_values, task_id, user_id),
+            )
+        self.db.execute(
+            """
+            INSERT INTO task_metadata(
+                task_id,user_id,list_name,priority,position,idempotency_key,
+                completed_at,review_reason
+            ) VALUES(?,?,?,?,?,?,?,?)
+            ON CONFLICT(task_id) DO UPDATE SET
+                list_name=excluded.list_name,priority=excluded.priority,
+                position=excluded.position,idempotency_key=excluded.idempotency_key,
+                completed_at=excluded.completed_at,review_reason=excluded.review_reason
+            """,
+            (
+                task_id,
+                user_id,
+                task["list_name"],
+                task["priority"],
+                task["position"],
+                task["idempotency_key"],
+                task["completed_at"],
+                task["review_reason"],
+            ),
+        )
+        for occurrence in snapshot["occurrences"]:
+            self.db.execute(
+                """
+                INSERT INTO task_occurrences(
+                    task_id,occurrence_key,due_at,status,created_at,completed_at
+                ) VALUES(?,?,?,?,?,?)
+                """,
+                (
+                    task_id,
+                    occurrence["occurrence_key"],
+                    occurrence["due_at"],
+                    occurrence["status"],
+                    occurrence["created_at"],
+                    occurrence["completed_at"],
+                ),
+            )
+        for notification in snapshot["notifications"]:
+            self.db.execute(
+                """
+                INSERT INTO notifications(
+                    id,user_id,task_id,occurrence_key,title,original_due_at,due_at,
+                    status,created_at,read_at,snoozed_until
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    notification["id"],
+                    user_id,
+                    task_id,
+                    notification["occurrence_key"],
+                    notification["title"],
+                    notification["original_due_at"],
+                    notification["due_at"],
+                    notification["status"],
+                    notification["created_at"],
+                    notification["read_at"],
+                    notification["snoozed_until"],
+                ),
+            )
+            for event in notification.get("history", []):
+                self.db.execute(
+                    """
+                    INSERT INTO notification_history(
+                        notification_id,user_id,action,original_due_at,due_at,created_at
+                    ) VALUES(?,?,?,?,?,?)
+                    """,
+                    (
+                        notification["id"],
+                        user_id,
+                        event["action"],
+                        event["original_due_at"],
+                        event["due_at"],
+                        event["created_at"],
+                    ),
+                )
+
+    def undo_task(self, user_id: str, task_id: str, now: float | None = None) -> dict[str, Any]:
+        now = float(time.time() if now is None else now)
+        with self.lock, self.db:
+            history = self.db.execute(
+                """
+                SELECT * FROM task_history
+                WHERE user_id=? AND task_id=? AND undone_at IS NULL
+                ORDER BY id DESC LIMIT 1
+                """,
+                (user_id, task_id),
+            ).fetchone()
+            if history is None:
+                raise TaskError("no undo is available", "no_undo")
+            before = json.loads(history["before_snapshot"]) if history["before_snapshot"] else None
+            after = json.loads(history["after_snapshot"]) if history["after_snapshot"] else None
+            current = self._task_snapshot(user_id, task_id)
+            if canonical_json(current) != canonical_json(after):
+                raise TaskError("task changed; undo is unavailable", "conflict")
+            self._restore_task_snapshot(user_id, task_id, before)
+            self.db.execute(
+                "UPDATE task_history SET undone_at=? WHERE id=?", (now, history["id"])
+            )
+            self._audit_locked(
+                user_id, "task.undone", {"task_id": task_id, "history_id": history["id"]}, now
+            )
+            return {"item": self.get_task(user_id, task_id), "undone": True}
+
+    def follow_up(self, user_id: str, days: int = 7, now: float | None = None) -> dict[str, Any]:
+        now = float(time.time() if now is None else now)
+        if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 365:
+            raise StoreError("invalid follow-up window")
+        start = now - days * 86_400
+        with self.lock:
+            task_rows = self.db.execute(
+                _TASK_SELECT
+                + """
+                WHERE tasks.user_id=? AND tasks.status IN ('pending','fired')
+                    AND tasks.due_at>=? AND tasks.due_at<?
+                ORDER BY tasks.due_at,tasks.created_at
+                """,
+                (user_id, start, now),
+            ).fetchall()
+            reminder_rows = self.db.execute(
+                """
+                SELECT * FROM notifications
+                WHERE user_id=? AND status='unread' AND due_at>=? AND due_at<?
+                ORDER BY due_at,created_at
+                """,
+                (user_id, start, now),
+            ).fetchall()
+        tasks = [dict(row) for row in task_rows]
+        reminders = [dict(row) for row in reminder_rows]
+        return {
+            "window": {"start": start, "end": now, "days": days},
+            "tasks": tasks,
+            "reminders": reminders,
+            "promises": [],
+            "counts": {"tasks": len(tasks), "reminders": len(reminders), "promises": 0},
+            "live": False,
+        }
+
+    def list_notifications(self, user_id: str) -> list[dict[str, Any]]:
+        with self.lock:
+            rows = self.db.execute(
+                """
+                SELECT * FROM notifications WHERE user_id=?
+                ORDER BY created_at DESC,id
+                """,
+                (user_id,),
+            ).fetchall()
+            return [self._notification_dict(row, include_history=True) for row in rows]
+
+    def get_notification(self, user_id: str, notification_id: str) -> dict[str, Any] | None:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM notifications WHERE id=? AND user_id=?",
+                (notification_id, user_id),
+            ).fetchone()
+            return self._notification_dict(row, include_history=True) if row else None
+
+    def snooze_notification(
+        self, user_id: str, notification_id: str, minutes: int, now: float | None = None
+    ) -> dict[str, Any]:
+        now = time.time() if now is None else float(now)
+        if isinstance(minutes, bool) or minutes not in SNOOZE_OPTIONS:
+            raise NotificationError("choose a bounded snooze option", "invalid_snooze")
+        new_due = now + minutes * 60
+        with self.lock, self.db:
+            row = self.db.execute(
+                "SELECT * FROM notifications WHERE id=? AND user_id=?",
+                (notification_id, user_id),
+            ).fetchone()
+            if row is None:
+                raise NotificationError("notification not found", "not_found")
+            if row["status"] not in {"unread", "snoozed"}:
+                raise NotificationError("notification cannot be snoozed", "invalid_state")
+            self.db.execute(
+                """
+                UPDATE notifications
+                SET status='snoozed',due_at=?,snoozed_until=?,read_at=NULL
+                WHERE id=? AND user_id=?
+                """,
+                (new_due, new_due, notification_id, user_id),
+            )
+            self.db.execute(
+                """
+                INSERT INTO notification_history(
+                    notification_id,user_id,action,original_due_at,due_at,created_at
+                ) VALUES(?,?,?,?,?,?)
+                """,
+                (
+                    notification_id,
+                    user_id,
+                    "snoozed",
+                    row["original_due_at"],
+                    new_due,
+                    now,
+                ),
+            )
+            self._audit_locked(
+                user_id,
+                "reminder.snoozed",
+                {"notification_id": notification_id, "minutes": minutes},
+                now,
+            )
+            updated = self.db.execute(
+                "SELECT * FROM notifications WHERE id=? AND user_id=?",
+                (notification_id, user_id),
+            ).fetchone()
+        return self._notification_dict(updated, include_history=True)
+
+    def mark_notification_read(
+        self, user_id: str, notification_id: str, now: float | None = None
+    ) -> dict[str, Any]:
+        now = time.time() if now is None else float(now)
+        with self.lock, self.db:
+            row = self.db.execute(
+                "SELECT * FROM notifications WHERE id=? AND user_id=?",
+                (notification_id, user_id),
+            ).fetchone()
+            if row is None:
+                raise NotificationError("notification not found", "not_found")
+            if row["status"] != "unread":
+                raise NotificationError("notification is not unread", "invalid_state")
+            self.db.execute(
+                """
+                UPDATE notifications SET status='read',read_at=?
+                WHERE id=? AND user_id=?
+                """,
+                (now, notification_id, user_id),
+            )
+            self.db.execute(
+                """
+                INSERT INTO notification_history(
+                    notification_id,user_id,action,original_due_at,due_at,created_at
+                ) VALUES(?,?,?,?,?,?)
+                """,
+                (
+                    notification_id,
+                    user_id,
+                    "read",
+                    row["original_due_at"],
+                    row["due_at"],
+                    now,
+                ),
+            )
+            self._audit_locked(
+                user_id,
+                "reminder.read",
+                {"notification_id": notification_id, "task_id": row["task_id"]},
+                now,
+            )
+            updated = self.db.execute(
+                "SELECT * FROM notifications WHERE id=? AND user_id=?",
+                (notification_id, user_id),
+            ).fetchone()
+        return self._notification_dict(updated, include_history=True)
+
+    # ---- persistent long tasks and idempotent local steps -------------------
+    @staticmethod
+    def _long_task_dict(row: sqlite3.Row) -> dict[str, Any]:
+        result = dict(row)
+        result["steps"] = json.loads(result["steps"])
+        result["total_steps"] = len(result["steps"])
+        result["progress"] = (
+            result["current_step"] / result["total_steps"] if result["total_steps"] else 1.0
+        )
+        return result
+
+    def create_long_task(
+        self, user_id: str, title: str, steps: list[str], now: float | None = None
+    ) -> dict[str, Any]:
+        now = time.time() if now is None else now
+        if not title or len(title) > 200:
+            raise StoreError("invalid long-task title")
+        if (
+            not isinstance(steps, list)
+            or not 1 <= len(steps) <= 20
+            or any(not isinstance(step, str) or not step.strip() or len(step) > 200 for step in steps)
+        ):
+            raise StoreError("long tasks need 1 to 20 non-empty text steps")
+        task_id = _new_id()
+        with self.lock, self.db:
+            self.db.execute(
+                """
+                INSERT INTO long_tasks(
+                    id,user_id,title,steps,current_step,status,created_at,updated_at
+                ) VALUES(?,?,?, ?,0,'pending',?,?)
+                """,
+                (task_id, user_id, title, canonical_json(steps), now, now),
+            )
+            self._audit_locked(user_id, "long_task.created", {"long_task_id": task_id}, now)
+            row = self.db.execute(
+                "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
+            ).fetchone()
+        return self._long_task_dict(row)
+
+    def get_long_task(self, user_id: str, task_id: str) -> dict[str, Any] | None:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
+            ).fetchone()
+        return self._long_task_dict(row) if row else None
+
+    def list_long_tasks(self, user_id: str) -> list[dict[str, Any]]:
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM long_tasks WHERE user_id=? ORDER BY created_at DESC", (user_id,)
+            ).fetchall()
+        return [self._long_task_dict(row) for row in rows]
+
+    def _change_long_task_status(
+        self, user_id: str, task_id: str, target: str, now: float
+    ) -> dict[str, Any]:
+        with self.lock, self.db:
+            row = self.db.execute(
+                "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
+            ).fetchone()
+            if row is None:
+                raise LongTaskError("long task not found", "not_found")
+            status = row["status"]
+            allowed = (
+                (target == "running" and status in {"pending", "paused", "interrupted"})
+                or (target == "paused" and status == "running")
+                or (target == "cancelled" and status not in {"completed", "cancelled"})
+            )
+            if not allowed:
+                raise LongTaskError(f"cannot change {status} to {target}", "invalid_state")
+            started_at = row["started_at"]
+            if target == "running" and started_at is None:
+                started_at = now
+            completed_at = now if target == "cancelled" else row["completed_at"]
+            self.db.execute(
+                """
+                UPDATE long_tasks SET status=?,updated_at=?,started_at=?,completed_at=?
+                WHERE id=? AND user_id=?
+                """,
+                (target, now, started_at, completed_at, task_id, user_id),
+            )
+            self._audit_locked(
+                user_id, f"long_task.{target}", {"long_task_id": task_id}, now
+            )
+            updated = self.db.execute(
+                "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
+            ).fetchone()
+        return self._long_task_dict(updated)
+
+    def start_long_task(
+        self, user_id: str, task_id: str, now: float | None = None
+    ) -> dict[str, Any]:
+        return self._change_long_task_status(
+            user_id, task_id, "running", time.time() if now is None else now
+        )
+
+    def pause_long_task(
+        self, user_id: str, task_id: str, now: float | None = None
+    ) -> dict[str, Any]:
+        return self._change_long_task_status(
+            user_id, task_id, "paused", time.time() if now is None else now
+        )
+
+    def cancel_long_task(
+        self, user_id: str, task_id: str, now: float | None = None
+    ) -> dict[str, Any]:
+        return self._change_long_task_status(
+            user_id, task_id, "cancelled", time.time() if now is None else now
+        )
+
+    def recover_interrupted(self, now: float | None = None) -> int:
+        """Mark work left running by a previous process as interrupted."""
+        now = time.time() if now is None else now
+        with self.lock, self.db:
+            rows = self.db.execute(
+                "SELECT id,user_id FROM long_tasks WHERE status='running'"
+            ).fetchall()
+            for row in rows:
+                self.db.execute(
+                    "UPDATE long_tasks SET status='interrupted',updated_at=? WHERE id=?",
+                    (now, row["id"]),
+                )
+                self._audit_locked(
+                    row["user_id"],
+                    "long_task.interrupted",
+                    {"long_task_id": row["id"]},
+                    now,
+                )
+            return len(rows)
+
+    def advance_long_task(
+        self, user_id: str, task_id: str, now: float | None = None
+    ) -> dict[str, Any]:
+        """Claim one local step at most once, even across retries or restarts."""
+        now = time.time() if now is None else now
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.db.execute(
+                    "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
+                ).fetchone()
+                if row is None:
+                    raise LongTaskError("long task not found", "not_found")
+                if row["status"] != "running":
+                    raise LongTaskError("long task is not running", "invalid_state")
+                steps = json.loads(row["steps"])
+                index = int(row["current_step"])
+                if index < 0:
+                    raise LongTaskError("invalid long-task progress", "invalid_state")
+                if index >= len(steps):
+                    self.db.execute(
+                        """
+                        UPDATE long_tasks SET status='completed',completed_at=?,updated_at=?
+                        WHERE id=? AND user_id=?
+                        """,
+                        (now, now, task_id, user_id),
+                    )
+                    self._audit_locked(
+                        user_id, "long_task.completed", {"long_task_id": task_id}, now
+                    )
+                    self.db.commit()
+                    return {
+                        "task": self._long_task_dict(
+                            self.db.execute(
+                                "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
+                                (task_id, user_id),
+                            ).fetchone()
+                        ),
+                        "applied": False,
+                        "simulation": True,
+                        "live": False,
+                        "executed": False,
+                    }
+                effect_id = f"{task_id}:{index}"
+                cursor = self.db.execute(
+                    """
+                    INSERT OR IGNORE INTO long_task_effects(task_id,step_index,effect_id,created_at)
+                    VALUES(?,?,?,?)
+                    """,
+                    (task_id, index, effect_id, now),
+                )
+                applied = cursor.rowcount == 1
+                next_index = index + 1
+                status = "completed" if next_index >= len(steps) else "running"
+                self.db.execute(
+                    """
+                    UPDATE long_tasks SET current_step=?,status=?,updated_at=?,started_at=?,completed_at=?
+                    WHERE id=? AND user_id=?
+                    """,
+                    (
+                        next_index,
+                        status,
+                        now,
+                        row["started_at"] or now,
+                        now if status == "completed" else row["completed_at"],
+                        task_id,
+                        user_id,
+                    ),
+                )
+                self._audit_locked(
+                    user_id,
+                    "long_task.step_completed" if applied else "long_task.step_recovered",
+                    {"long_task_id": task_id, "step_index": index, "effect_id": effect_id},
+                    now,
+                )
+                updated = self.db.execute(
+                    "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
+                ).fetchone()
+                self.db.commit()
+                return {
+                    "task": self._long_task_dict(updated),
+                    "applied": applied,
+                    "step_index": index,
+                    "step_title": steps[index],
+                    "simulation": True,
+                    "live": False,
+                    "executed": False,
+                }
+            except Exception:
+                self.db.rollback()
+                raise
+
+    # ---- approvals and tamper-evident audit --------------------------------
+    def create_approval(
+        self, user_id: str, action: str, payload: dict[str, Any], now: float | None = None
+    ) -> dict[str, Any]:
+        now = time.time() if now is None else now
+        approval_id = _new_id()
+        payload_text = canonical_json(payload)
+        payload_hash = sha256(payload_text)
+        with self.lock, self.db:
+            self.db.execute(
+                """
+                INSERT INTO approvals(
+                    id,user_id,action,payload,payload_hash,expires_at,status,created_at
+                ) VALUES(?,?,?,?,?,?, 'pending',?)
+                """,
+                (approval_id, user_id, action, payload_text, payload_hash, now + APPROVAL_TTL, now),
+            )
+            self._audit_locked(user_id, "approval.created", {"approval_id": approval_id}, now)
+            row = self.db.execute(
+                "SELECT * FROM approvals WHERE id=? AND user_id=?", (approval_id, user_id)
+            ).fetchone()
+        return self._approval_dict(row)
+
+    @staticmethod
+    def _approval_dict(row: sqlite3.Row) -> dict[str, Any]:
+        result = dict(row)
+        result["payload"] = json.loads(result["payload"])
+        return result
+
+    def get_approval(self, user_id: str, approval_id: str) -> dict[str, Any] | None:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM approvals WHERE id=? AND user_id=?", (approval_id, user_id)
+            ).fetchone()
+        return self._approval_dict(row) if row else None
+
+    def list_approvals(self, user_id: str) -> list[dict[str, Any]]:
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM approvals WHERE user_id=? ORDER BY created_at DESC", (user_id,)
+            ).fetchall()
+        return [self._approval_dict(row) for row in rows]
+
+    def approve(self, user_id: str, approval_id: str, now: float | None = None) -> dict[str, Any]:
+        now = time.time() if now is None else now
+        with self.lock, self.db:
+            row = self.db.execute(
+                "SELECT * FROM approvals WHERE id=? AND user_id=?", (approval_id, user_id)
+            ).fetchone()
+            if row is None:
+                raise ApprovalError("approval not found", "not_found")
+            if row["status"] != "pending":
+                raise ApprovalError("approval is not pending", "invalid_state")
+            if row["expires_at"] <= now:
+                raise ApprovalError("approval expired", "expired")
+            self.db.execute(
+                "UPDATE approvals SET status='approved' WHERE id=? AND user_id=?", (approval_id, user_id)
+            )
+            self._audit_locked(user_id, "approval.approved", {"approval_id": approval_id}, now)
+            updated = self.db.execute(
+                "SELECT * FROM approvals WHERE id=? AND user_id=?", (approval_id, user_id)
+            ).fetchone()
+        return self._approval_dict(updated)
+
+    def execute_approval(
+        self, user_id: str, approval_id: str, payload: dict[str, Any], now: float | None = None
+    ) -> dict[str, Any]:
+        """Consume an approval only for the exact approved payload.
+
+        A changed payload invalidates the card.  A successful result is explicitly a
+        local simulation; this method never performs an external action.
+        """
+        now = time.time() if now is None else now
+        payload_hash = sha256(canonical_json(payload))
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.db.execute(
+                    "SELECT * FROM approvals WHERE id=? AND user_id=?", (approval_id, user_id)
+                ).fetchone()
+                if row is None:
+                    self.db.rollback()
+                    raise ApprovalError("approval not found", "not_found")
+                if row["status"] != "approved":
+                    self.db.rollback()
+                    raise ApprovalError("approval is not approved", "invalid_state")
+                if row["expires_at"] <= now:
+                    self.db.execute(
+                        "UPDATE approvals SET status='expired' WHERE id=? AND user_id=?",
+                        (approval_id, user_id),
+                    )
+                    self._audit_locked(
+                        user_id, "approval.blocked", {"approval_id": approval_id, "reason": "expired"}, now
+                    )
+                    self.db.commit()
+                    raise ApprovalError("approval expired", "expired")
+                if not hmac.compare_digest(row["payload_hash"], payload_hash):
+                    self.db.execute(
+                        "UPDATE approvals SET status='invalidated' WHERE id=? AND user_id=?",
+                        (approval_id, user_id),
+                    )
+                    self._audit_locked(
+                        user_id,
+                        "approval.blocked",
+                        {"approval_id": approval_id, "reason": "payload_changed"},
+                        now,
+                    )
+                    self.db.commit()
+                    raise ApprovalError("payload changed; request a fresh approval", "payload_changed")
+                self.db.execute(
+                    "UPDATE approvals SET status='used',used_at=? WHERE id=? AND user_id=?",
+                    (now, approval_id, user_id),
+                )
+                self._audit_locked(
+                    user_id,
+                    "approval.executed_simulation",
+                    {"approval_id": approval_id, "payload_hash": payload_hash},
+                    now,
+                )
+                self.db.commit()
+                return {
+                    "id": approval_id,
+                    "action": row["action"],
+                    "status": "used",
+                    "simulation": True,
+                    "executed": False,
+                }
+            except ApprovalError:
+                if self.db.in_transaction:
+                    self.db.rollback()
+                raise
+            except Exception:
+                self.db.rollback()
+                raise
+
+    def _audit_locked(self, user_id: str, event: str, data: dict[str, Any], now: float) -> None:
+        # SQLite REAL returns floats; normalize before hashing so verification is
+        # stable across save/reload and across integer-valued test clocks.
+        now = float(now)
+        previous = self.db.execute(
+            "SELECT hash FROM audit WHERE user_id=? ORDER BY id DESC LIMIT 1", (user_id,)
+        ).fetchone()
+        prev_hash = previous["hash"] if previous else "0" * 64
+        data_text = canonical_json(data)
+        material = canonical_json(
+            {
+                "user_id": user_id,
+                "event": event,
+                "data": data,
+                "prev_hash": prev_hash,
+                "created_at": now,
+            }
+        )
+        event_hash = sha256(material)
+        self.db.execute(
+            """
+            INSERT INTO audit(user_id,event,data,prev_hash,hash,created_at)
+            VALUES(?,?,?,?,?,?)
+            """,
+            (user_id, event, data_text, prev_hash, event_hash, now),
+        )
+
+    def record_event(self, user_id: str, event: str, data: dict[str, Any], now: float | None = None) -> None:
+        """Append metadata-only audit evidence without exposing user content."""
+        now = time.time() if now is None else now
+        with self.lock, self.db:
+            self._audit_locked(user_id, event, data, now)
+
+    def list_audit(self, user_id: str) -> list[dict[str, Any]]:
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM audit WHERE user_id=? ORDER BY id", (user_id,)
+            ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["data"] = json.loads(item["data"])
+            result.append(item)
+        return result
+
+    def verify_audit(self, user_id: str) -> bool:
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM audit WHERE user_id=? ORDER BY id", (user_id,)
+            ).fetchall()
+        previous = "0" * 64
+        for row in rows:
+            if row["prev_hash"] != previous:
+                return False
+            material = canonical_json(
+                {
+                    "user_id": row["user_id"],
+                    "event": row["event"],
+                    "data": json.loads(row["data"]),
+                    "prev_hash": row["prev_hash"],
+                    "created_at": row["created_at"],
+                }
+            )
+            if not hmac.compare_digest(row["hash"], sha256(material)):
+                return False
+            previous = row["hash"]
+        return True
+
+    # ---- text files ---------------------------------------------------------
+    def add_file(
+        self, user_id: str, name: str, mime: str, content: str, now: float | None = None
+    ) -> dict[str, Any]:
+        now = time.time() if now is None else now
+        file_id = _new_id()
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT INTO files(id,user_id,name,mime,content,created_at) VALUES(?,?,?,?,?,?)",
+                (file_id, user_id, name, mime, content, now),
+            )
+            self._audit_locked(user_id, "file.added", {"file_id": file_id}, now)
+            row = self.db.execute("SELECT * FROM files WHERE id=? AND user_id=?", (file_id, user_id)).fetchone()
+        return dict(row)
+
+    def list_files(self, user_id: str) -> list[dict[str, Any]]:
+        with self.lock:
+            rows = self.db.execute(
+                """
+                SELECT id,user_id,name,mime,length(content) AS size,created_at
+                FROM files WHERE user_id=? ORDER BY created_at DESC
+                """,
+                (user_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_file(self, user_id: str, file_id: str) -> dict[str, Any] | None:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM files WHERE id=? AND user_id=?", (file_id, user_id)
+            ).fetchone()
+        return _as_dict(row)
+
+    def delete_file(self, user_id: str, file_id: str, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        with self.lock, self.db:
+            cur = self.db.execute("DELETE FROM files WHERE id=? AND user_id=?", (file_id, user_id))
+            if cur.rowcount:
+                self._audit_locked(user_id, "file.deleted", {"file_id": file_id}, now)
+            return bool(cur.rowcount)
+
+    # ---- open-format backup and restore ------------------------------------
+    def export_data(self, user_id: str, now: float | None = None) -> dict[str, Any]:
+        now = time.time() if now is None else now
+        if self.user(user_id) is None:
+            raise StoreError("user not found")
+        memories = [
+            {
+                "key": row["memory_key"],
+                "value": row["value"],
+                "source": row["source"],
+                "confidence": row["confidence"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+            for row in self.list_memories(user_id)
+        ]
+        tasks = []
+        task_history = []
+        with self.lock:
+            task_rows = self.db.execute(
+                _TASK_SELECT + " WHERE tasks.user_id=? ORDER BY tasks.created_at,tasks.id",
+                (user_id,),
+            ).fetchall()
+            for row in task_rows:
+                occurrence_rows = self.db.execute(
+                    """
+                    SELECT occurrence_key,due_at,status,created_at,completed_at
+                    FROM task_occurrences WHERE task_id=? ORDER BY due_at,occurrence_key
+                    """,
+                    (row["id"],),
+                ).fetchall()
+                tasks.append(
+                    {
+                        "id": row["id"],
+                        "title": row["title"],
+                        "due_at": row["due_at"],
+                        "status": row["status"],
+                        "repeat_minutes": row["repeat_minutes"],
+                        "recurrence": row["recurrence"],
+                        "timezone": row["timezone"],
+                        "recurrence_anchor": row["recurrence_anchor"],
+                        "created_at": row["created_at"],
+                        "updated_at": row["updated_at"],
+                        "last_fired_at": row["last_fired_at"],
+                        "list_name": row["list_name"],
+                        "priority": row["priority"],
+                        "position": row["position"],
+                        "idempotency_key": row["idempotency_key"],
+                        "completed_at": row["completed_at"],
+                        "review_reason": row["review_reason"],
+                        "occurrences": [dict(item) for item in occurrence_rows],
+                    }
+                )
+            history_rows = self.db.execute(
+                """
+                SELECT task_id,action,before_snapshot,after_snapshot,created_at,undone_at
+                FROM task_history WHERE user_id=? ORDER BY id
+                """,
+                (user_id,),
+            ).fetchall()
+            task_history = [
+                {
+                    "task_id": row["task_id"],
+                    "action": row["action"],
+                    "before_snapshot": json.loads(row["before_snapshot"])
+                    if row["before_snapshot"] else None,
+                    "after_snapshot": json.loads(row["after_snapshot"])
+                    if row["after_snapshot"] else None,
+                    "created_at": row["created_at"],
+                    "undone_at": row["undone_at"],
+                }
+                for row in history_rows
+            ]
+        approvals = [
+            {
+                "action": row["action"],
+                "payload": row["payload"],
+                "payload_hash": row["payload_hash"],
+                "expires_at": row["expires_at"],
+                "status": row["status"],
+                "created_at": row["created_at"],
+                "used_at": row["used_at"],
+            }
+            for row in self.list_approvals(user_id)
+        ]
+        long_tasks = []
+        with self.lock:
+            task_rows = self.db.execute(
+                "SELECT * FROM long_tasks WHERE user_id=? ORDER BY created_at", (user_id,)
+            ).fetchall()
+            for row in task_rows:
+                effects = self.db.execute(
+                    "SELECT step_index FROM long_task_effects WHERE task_id=? ORDER BY step_index",
+                    (row["id"],),
+                ).fetchall()
+                long_tasks.append(
+                    {
+                        "title": row["title"],
+                        "steps": json.loads(row["steps"]),
+                        "current_step": row["current_step"],
+                        "status": row["status"],
+                        "created_at": row["created_at"],
+                        "updated_at": row["updated_at"],
+                        "started_at": row["started_at"],
+                        "completed_at": row["completed_at"],
+                        "effects": [effect["step_index"] for effect in effects],
+                    }
+                )
+        notification_fields = (
+            "id",
+            "task_id",
+            "occurrence_key",
+            "title",
+            "original_due_at",
+            "due_at",
+            "status",
+            "created_at",
+            "read_at",
+            "snoozed_until",
+            "history",
+        )
+        notifications = [
+            {key: row[key] for key in notification_fields}
+            for row in self.list_notifications(user_id)
+        ]
+        preferences = self.get_notification_preferences(user_id)
+        return {
+            "format": "rex-v1-backup",
+            "version": 1,
+            "exported_at": now,
+            "memories": memories,
+            "tasks": tasks,
+            "task_history": task_history,
+            "approvals": approvals,
+            "long_tasks": long_tasks,
+            "notifications": notifications,
+            "notification_preferences": {
+                key: preferences[key]
+                for key in (
+                    "timezone",
+                    "quiet_enabled",
+                    "quiet_start",
+                    "quiet_end",
+                    "updated_at",
+                )
+            },
+        }
+
+    def restore_data(self, user_id: str, data: dict[str, Any], now: float | None = None) -> dict[str, int]:
+        """Replace only the current user's domain rows from a validated export."""
+        now = time.time() if now is None else now
+        if self.user(user_id) is None:
+            raise StoreError("user not found")
+        if not isinstance(data, dict) or data.get("format") != "rex-v1-backup" or data.get("version") != 1:
+            raise StoreError("invalid backup format")
+        sections = {
+            name: data.get(name, [])
+            for name in (
+                "memories", "tasks", "task_history", "approvals", "long_tasks", "notifications"
+            )
+        }
+        if any(not isinstance(items, list) or len(items) > 1000 for items in sections.values()):
+            raise StoreError("invalid backup sections")
+        memories = [self._validate_backup_memory(item) for item in sections["memories"]]
+        tasks = [self._validate_backup_task(item) for item in sections["tasks"]]
+        task_histories = [
+            self._validate_backup_task_history(item) for item in sections["task_history"]
+        ]
+        approvals = [self._validate_backup_approval(item) for item in sections["approvals"]]
+        long_tasks = [self._validate_backup_long_task(item) for item in sections["long_tasks"]]
+        notifications = [
+            self._validate_backup_notification(item) for item in sections["notifications"]
+        ]
+        preferences = (
+            self._validate_backup_preferences(data["notification_preferences"])
+            if data.get("notification_preferences") is not None
+            else None
+        )
+        exported_task_ids = [item["id"] for item in tasks if item["id"]]
+        if len(exported_task_ids) != len(set(exported_task_ids)):
+            raise StoreError("duplicate task id in backup")
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM notifications WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM task_history WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM memories WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM tasks WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM approvals WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM long_tasks WHERE user_id=?", (user_id,))
+            for item in memories:
+                self.db.execute(
+                    """
+                    INSERT INTO memories(user_id,memory_key,value,source,confidence,created_at,updated_at)
+                    VALUES(?,?,?,?,?,?,?)
+                    """,
+                    (
+                        user_id,
+                        item["key"],
+                        item["value"],
+                        item["source"],
+                        item["confidence"],
+                        item["created_at"],
+                        item["updated_at"],
+                    ),
+                )
+            task_id_map: dict[str, str] = {}
+            notification_id_map: dict[str, str] = {}
+            occurrence_key_map: dict[tuple[str, str], str] = {}
+            imported_idempotency_keys: set[str] = set()
+            for item in tasks:
+                old_id = item.get("id")
+                old_task_id = old_id or _new_id()
+                task_id = _new_id()
+                if old_id and not self.db.execute(
+                    "SELECT 1 FROM tasks WHERE id=?", (old_id,)
+                ).fetchone():
+                    task_id = old_id
+                if old_id:
+                    task_id_map[old_id] = task_id
+                else:
+                    task_id_map[old_task_id] = task_id
+                self.db.execute(
+                    """
+                    INSERT INTO tasks(
+                        id,user_id,title,due_at,status,repeat_minutes,recurrence,timezone,
+                        recurrence_anchor,created_at,updated_at,last_fired_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        task_id,
+                        user_id,
+                        item["title"],
+                        item["due_at"],
+                        item["status"],
+                        item["repeat_minutes"],
+                        item["recurrence"],
+                        item["timezone"],
+                        item["recurrence_anchor"],
+                        item["created_at"],
+                        item["updated_at"],
+                        item["last_fired_at"],
+                    ),
+                )
+                idempotency_key = item["idempotency_key"]
+                if idempotency_key:
+                    if idempotency_key in imported_idempotency_keys:
+                        raise StoreError("duplicate idempotency key in backup")
+                    imported_idempotency_keys.add(idempotency_key)
+                self.db.execute(
+                    """
+                    INSERT INTO task_metadata(
+                        task_id,user_id,list_name,priority,position,idempotency_key,
+                        completed_at,review_reason
+                    ) VALUES(?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        task_id, user_id, item["list_name"], item["priority"],
+                        item["position"], idempotency_key, item["completed_at"],
+                        item["review_reason"],
+                    ),
+                )
+                occurrences = item["occurrences"]
+                if not occurrences:
+                    default_status = {
+                        "pending": "pending", "fired": "fired",
+                        "done": "completed", "cancelled": "cancelled",
+                    }[item["status"]]
+                    occurrences = [{
+                        "occurrence_key": self._occurrence_key(old_task_id, item["due_at"]),
+                        "due_at": item["due_at"], "status": default_status,
+                        "created_at": item["created_at"],
+                        "completed_at": item["updated_at"] if default_status != "pending" else None,
+                    }]
+                for occurrence in occurrences:
+                    old_key = occurrence["occurrence_key"]
+                    desired_key = self._remap_occurrence_key(old_key, task_id_map)
+                    if not old_id or not old_key.startswith(f"{old_id}:"):
+                        desired_key = self._occurrence_key(task_id, occurrence["due_at"])
+                    restored = self._ensure_occurrence(
+                        task_id,
+                        occurrence["due_at"],
+                        occurrence["created_at"],
+                        occurrence["status"],
+                        desired_key,
+                    )
+                    occurrence_key_map[(old_task_id, old_key)] = restored["occurrence_key"]
+            for item in approvals:
+                payload_text = canonical_json(item["payload"])
+                self.db.execute(
+                    """
+                    INSERT INTO approvals(
+                        id,user_id,action,payload,payload_hash,expires_at,status,created_at,used_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        _new_id(),
+                        user_id,
+                        item["action"],
+                        payload_text,
+                        sha256(payload_text),
+                        item["expires_at"],
+                        item["status"],
+                        item["created_at"],
+                        item["used_at"],
+                    ),
+                )
+            for item in long_tasks:
+                task_id = _new_id()
+                self.db.execute(
+                    """
+                    INSERT INTO long_tasks(
+                        id,user_id,title,steps,current_step,status,created_at,updated_at,started_at,completed_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        task_id,
+                        user_id,
+                        item["title"],
+                        canonical_json(item["steps"]),
+                        item["current_step"],
+                        item["status"],
+                        item["created_at"],
+                        item["updated_at"],
+                        item["started_at"],
+                        item["completed_at"],
+                    ),
+                )
+                for step_index in item["effects"]:
+                    self.db.execute(
+                        """
+                        INSERT INTO long_task_effects(task_id,step_index,effect_id,created_at)
+                        VALUES(?,?,?,?)
+                        """,
+                        (task_id, step_index, f"{task_id}:{step_index}", now),
+                    )
+            for item in notifications:
+                old_notification_id = item.get("id")
+                notification_id = _new_id()
+                if old_notification_id and not self.db.execute(
+                    "SELECT 1 FROM notifications WHERE id=?", (old_notification_id,)
+                ).fetchone():
+                    notification_id = old_notification_id
+                if old_notification_id:
+                    notification_id_map[old_notification_id] = notification_id
+                old_task_id = item["task_id"]
+                task_id = task_id_map.get(old_task_id, old_task_id)
+                old_occurrence_key = item.get("occurrence_key") or self._occurrence_key(
+                    old_task_id, item["original_due_at"]
+                )
+                occurrence_key = occurrence_key_map.get((old_task_id, old_occurrence_key))
+                if occurrence_key is None:
+                    desired_key = self._remap_occurrence_key(old_occurrence_key, task_id_map)
+                    restored_occurrence = self._ensure_occurrence(
+                        task_id,
+                        item["original_due_at"],
+                        item["created_at"],
+                        "fired",
+                        desired_key,
+                    )
+                    occurrence_key = restored_occurrence["occurrence_key"]
+                self.db.execute(
+                    """
+                    INSERT INTO notifications(
+                        id,user_id,task_id,occurrence_key,title,original_due_at,due_at,
+                        status,created_at,read_at,snoozed_until
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        notification_id,
+                        user_id,
+                        task_id,
+                        occurrence_key,
+                        item["title"],
+                        item["original_due_at"],
+                        item["due_at"],
+                        item["status"],
+                        item["created_at"],
+                        item["read_at"],
+                        item["snoozed_until"],
+                    ),
+                )
+                for event in item["history"]:
+                    self.db.execute(
+                        """
+                        INSERT INTO notification_history(
+                            notification_id,user_id,action,original_due_at,due_at,created_at
+                        ) VALUES(?,?,?,?,?,?)
+                        """,
+                        (
+                            notification_id,
+                            user_id,
+                            event["action"],
+                            event["original_due_at"],
+                            event["due_at"],
+                            event["created_at"],
+                        ),
+                    )
+            for item in task_histories:
+                task_id = task_id_map.get(item["task_id"], item["task_id"])
+                before = self._remap_snapshot(
+                    item["before_snapshot"], task_id_map, notification_id_map, user_id
+                )
+                after = self._remap_snapshot(
+                    item["after_snapshot"], task_id_map, notification_id_map, user_id
+                )
+                self.db.execute(
+                    """
+                    INSERT INTO task_history(
+                        user_id,task_id,action,before_snapshot,after_snapshot,created_at,undone_at
+                    ) VALUES(?,?,?,?,?,?,?)
+                    """,
+                    (
+                        user_id, task_id, item["action"],
+                        canonical_json(before) if before is not None else None,
+                        canonical_json(after) if after is not None else None,
+                        item["created_at"], item["undone_at"],
+                    ),
+                )
+            if preferences is not None:
+                self.db.execute(
+                    """
+                    INSERT INTO notification_preferences(
+                        user_id,timezone,quiet_enabled,quiet_start,quiet_end,updated_at
+                    ) VALUES(?,?,?,?,?,?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        timezone=excluded.timezone,
+                        quiet_enabled=excluded.quiet_enabled,
+                        quiet_start=excluded.quiet_start,
+                        quiet_end=excluded.quiet_end,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        user_id,
+                        preferences["timezone"],
+                        int(preferences["quiet_enabled"]),
+                        preferences["quiet_start"],
+                        preferences["quiet_end"],
+                        preferences["updated_at"] if preferences["updated_at"] is not None else now,
+                    ),
+                )
+            counts = {
+                "memories": len(memories),
+                "tasks": len(tasks),
+                "approvals": len(approvals),
+                "long_tasks": len(long_tasks),
+                "notifications": len(notifications),
+            }
+            self._audit_locked(user_id, "backup.restored", counts, now)
+        return counts
+
+    @staticmethod
+    def _text(item: dict[str, Any], key: str, maximum: int) -> str:
+        value = item.get(key)
+        if not isinstance(value, str) or not value or len(value) > maximum:
+            raise StoreError(f"invalid backup field: {key}")
+        return value
+
+    @staticmethod
+    def _number(item: dict[str, Any], key: str, *, optional: bool = False) -> float | None:
+        value = item.get(key)
+        if value is None and optional:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise StoreError(f"invalid backup number: {key}")
+        if not math.isfinite(value):
+            raise StoreError(f"invalid backup number: {key}")
+        return float(value)
+
+    @classmethod
+    def _validate_backup_memory(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid memory backup")
+        confidence = cls._number(item, "confidence")
+        if confidence is None or not 0 <= confidence <= 1:
+            raise StoreError("invalid memory confidence")
+        return {
+            "key": cls._text(item, "key", 120),
+            "value": cls._text(item, "value", 10_000),
+            "source": cls._text(item, "source", 200),
+            "confidence": confidence,
+            "created_at": cls._number(item, "created_at"),
+            "updated_at": cls._number(item, "updated_at"),
+        }
+
+    @classmethod
+    def _validate_backup_task(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid task backup")
+        status = item.get("status")
+        if status not in {"pending", "fired", "done", "cancelled"}:
+            raise StoreError("invalid task status")
+        task_id = item.get("id")
+        if task_id is not None and (
+            not isinstance(task_id, str) or not task_id or len(task_id) > 180
+        ):
+            raise StoreError("invalid task id")
+        repeat = cls._validated_repeat(item.get("repeat_minutes", 0))
+        due_at = cls._number(item, "due_at")
+        recurrence = item.get("recurrence")
+        timezone_name = item.get("timezone", DEFAULT_TIMEZONE)
+        repeat, recurrence, timezone_name, generated_anchor = cls._recurrence_values(
+            due_at, repeat, recurrence, timezone_name
+        )
+        anchor = item.get("recurrence_anchor")
+        if recurrence in {"daily", "weekly"}:
+            if anchor is None:
+                anchor = generated_anchor
+            else:
+                try:
+                    parse_recurrence_anchor(anchor)
+                except ScheduleError as exc:
+                    raise StoreError(str(exc)) from exc
+        else:
+            anchor = None
+        list_name = cls._text(item, "list_name", 80) if item.get("list_name") is not None else "personal"
+        priority = item.get("priority", 0)
+        if isinstance(priority, bool) or not isinstance(priority, int) or not -100 <= priority <= 100:
+            raise StoreError("invalid task priority backup")
+        position = item.get("position", 0)
+        if isinstance(position, bool) or not isinstance(position, int) or position < 0:
+            raise StoreError("invalid task position backup")
+        idempotency_key = item.get("idempotency_key")
+        if idempotency_key is not None and (
+            not isinstance(idempotency_key, str)
+            or not idempotency_key.strip()
+            or len(idempotency_key) > 200
+        ):
+            raise StoreError("invalid task idempotency key backup")
+        completed_at = cls._number(item, "completed_at", optional=True)
+        review_reason = item.get("review_reason")
+        if review_reason is not None and (
+            not isinstance(review_reason, str) or len(review_reason) > 500
+        ):
+            raise StoreError("invalid task review reason backup")
+        raw_occurrences = item.get("occurrences", [])
+        if not isinstance(raw_occurrences, list) or len(raw_occurrences) > 1000:
+            raise StoreError("invalid task occurrences backup")
+        occurrences = []
+        for occurrence in raw_occurrences:
+            if not isinstance(occurrence, dict):
+                raise StoreError("invalid task occurrence backup")
+            occurrence_status = occurrence.get("status")
+            if occurrence_status not in {"pending", "fired", "completed", "cancelled"}:
+                raise StoreError("invalid task occurrence status")
+            occurrences.append(
+                {
+                    "occurrence_key": cls._text(occurrence, "occurrence_key", 300),
+                    "due_at": cls._number(occurrence, "due_at"),
+                    "status": occurrence_status,
+                    "created_at": cls._number(occurrence, "created_at"),
+                    "completed_at": cls._number(occurrence, "completed_at", optional=True),
+                }
+            )
+        return {
+            "id": task_id,
+            "title": cls._text(item, "title", 500),
+            "due_at": due_at,
+            "status": status,
+            "repeat_minutes": repeat,
+            "recurrence": recurrence,
+            "timezone": timezone_name,
+            "recurrence_anchor": anchor,
+            "created_at": cls._number(item, "created_at"),
+            "updated_at": cls._number(item, "updated_at"),
+            "last_fired_at": cls._number(item, "last_fired_at", optional=True),
+            "list_name": list_name,
+            "priority": priority,
+            "position": position,
+            "idempotency_key": idempotency_key.strip() if idempotency_key else None,
+            "completed_at": completed_at,
+            "review_reason": review_reason,
+            "occurrences": occurrences,
+        }
+
+    @classmethod
+    def _validate_backup_task_history(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid task history backup")
+        action = item.get("action")
+        if action not in {
+            "created", "updated", "rescheduled", "deleted",
+            "occurrence.completed", "occurrence.rescheduled", "occurrence.cancelled",
+        }:
+            raise StoreError("invalid task history action")
+        return {
+            "task_id": cls._text(item, "task_id", 180),
+            "action": action,
+            "before_snapshot": cls._validate_backup_snapshot(item.get("before_snapshot")),
+            "after_snapshot": cls._validate_backup_snapshot(item.get("after_snapshot")),
+            "created_at": cls._number(item, "created_at"),
+            "undone_at": cls._number(item, "undone_at", optional=True),
+        }
+
+    @classmethod
+    def _validate_backup_snapshot(cls, item: Any) -> dict[str, Any] | None:
+        if item is None:
+            return None
+        if not isinstance(item, dict) or not isinstance(item.get("task"), dict):
+            raise StoreError("invalid task snapshot")
+        # Validate without normalizing away fields used by exact undo comparisons.
+        # A restored snapshot must remain structurally identical to a live snapshot.
+        cls._validate_backup_task(item["task"])
+        raw_occurrences = item.get("occurrences", [])
+        raw_notifications = item.get("notifications", [])
+        if not isinstance(raw_occurrences, list) or not isinstance(raw_notifications, list):
+            raise StoreError("invalid task snapshot rows")
+        if len(raw_occurrences) > 1000 or len(raw_notifications) > 1000:
+            raise StoreError("invalid task snapshot size")
+        for occurrence in raw_occurrences:
+            if not isinstance(occurrence, dict):
+                raise StoreError("invalid task snapshot occurrence")
+            cls._text(occurrence, "occurrence_key", 300)
+            cls._number(occurrence, "due_at")
+            cls._number(occurrence, "created_at")
+            cls._number(occurrence, "completed_at", optional=True)
+            if occurrence.get("status") not in {"pending", "fired", "completed", "cancelled"}:
+                raise StoreError("invalid task snapshot occurrence status")
+        for notification in raw_notifications:
+            cls._validate_backup_notification(notification)
+        return {
+            "task": item["task"],
+            "occurrences": raw_occurrences,
+            "notifications": raw_notifications,
+        }
+
+    @classmethod
+    def _validate_backup_preferences(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid notification preferences backup")
+        timezone_name = item.get("timezone", DEFAULT_TIMEZONE)
+        try:
+            get_zone(timezone_name)
+        except ScheduleError as exc:
+            raise StoreError(str(exc)) from exc
+        enabled = item.get("quiet_enabled", False)
+        if isinstance(enabled, bool):
+            enabled = enabled
+        elif enabled in (0, 1):
+            enabled = bool(enabled)
+        else:
+            raise StoreError("invalid quiet-enabled preference")
+        start = cls._preference_minute(item.get("quiet_start"), "quiet_start")
+        end = cls._preference_minute(item.get("quiet_end"), "quiet_end")
+        if (start is None) != (end is None):
+            raise StoreError("quiet start and end must be provided together")
+        if enabled and (start is None or end is None or start == end):
+            raise StoreError("enabled quiet hours need two different times")
+        return {
+            "timezone": timezone_name.strip(),
+            "quiet_enabled": enabled,
+            "quiet_start": start,
+            "quiet_end": end,
+            "updated_at": cls._number(item, "updated_at", optional=True),
+        }
+
+    @classmethod
+    def _validate_backup_notification(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid notification backup")
+        status = item.get("status")
+        if status not in NOTIFICATION_STATUSES:
+            raise StoreError("invalid notification status")
+        history = item.get("history", [])
+        if not isinstance(history, list) or len(history) > 1000:
+            raise StoreError("invalid notification history")
+        validated_history = []
+        for event in history:
+            if not isinstance(event, dict):
+                raise StoreError("invalid notification history event")
+            action = event.get("action")
+            if action not in {"snoozed", "snooze_delivered", "read", "cancelled", "rescheduled"}:
+                raise StoreError("invalid notification history action")
+            validated_history.append(
+                {
+                    "action": action,
+                    "original_due_at": cls._number(event, "original_due_at"),
+                    "due_at": cls._number(event, "due_at"),
+                    "created_at": cls._number(event, "created_at"),
+                }
+            )
+        notification_id = item.get("id")
+        if notification_id is not None and (
+            not isinstance(notification_id, str) or not notification_id or len(notification_id) > 180
+        ):
+            raise StoreError("invalid notification id backup")
+        return {
+            "id": notification_id,
+            "task_id": cls._text(item, "task_id", 180),
+            "occurrence_key": cls._text(item, "occurrence_key", 300),
+            "title": cls._text(item, "title", 500),
+            "original_due_at": cls._number(item, "original_due_at"),
+            "due_at": cls._number(item, "due_at"),
+            "status": status,
+            "created_at": cls._number(item, "created_at"),
+            "read_at": cls._number(item, "read_at", optional=True),
+            "snoozed_until": cls._number(item, "snoozed_until", optional=True),
+            "history": validated_history,
+        }
+
+    @classmethod
+    def _validate_backup_long_task(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid long-task backup")
+        steps = item.get("steps")
+        if (
+            not isinstance(steps, list)
+            or not 1 <= len(steps) <= 20
+            or any(not isinstance(step, str) or not step.strip() or len(step) > 200 for step in steps)
+        ):
+            raise StoreError("invalid long-task steps")
+        current_step = item.get("current_step")
+        if (
+            isinstance(current_step, bool)
+            or not isinstance(current_step, int)
+            or not 0 <= current_step <= len(steps)
+        ):
+            raise StoreError("invalid long-task progress")
+        status = item.get("status")
+        if status not in LONG_TASK_STATUSES:
+            raise StoreError("invalid long-task status")
+        effects = item.get("effects", [])
+        if (
+            not isinstance(effects, list)
+            or any(isinstance(index, bool) or not isinstance(index, int) for index in effects)
+            or len(set(effects)) != len(effects)
+            or set(effects) != set(range(current_step))
+        ):
+            raise StoreError("invalid long-task effect ledger")
+        return {
+            "title": cls._text(item, "title", 200),
+            "steps": steps,
+            "current_step": current_step,
+            "status": status,
+            "created_at": cls._number(item, "created_at"),
+            "updated_at": cls._number(item, "updated_at"),
+            "started_at": cls._number(item, "started_at", optional=True),
+            "completed_at": cls._number(item, "completed_at", optional=True),
+            "effects": effects,
+        }
+
+    @classmethod
+    def _validate_backup_approval(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict) or not isinstance(item.get("payload"), dict):
+            raise StoreError("invalid approval backup")
+        status = item.get("status")
+        if status not in {"pending", "approved", "used", "expired", "invalidated"}:
+            raise StoreError("invalid approval status")
+        payload_hash = sha256(canonical_json(item["payload"]))
+        if item.get("payload_hash") not in (None, payload_hash):
+            raise StoreError("approval payload hash mismatch")
+        return {
+            "action": cls._text(item, "action", 120),
+            "payload": item["payload"],
+            "payload_hash": payload_hash,
+            "expires_at": cls._number(item, "expires_at"),
+            "status": status,
+            "created_at": cls._number(item, "created_at"),
+            "used_at": cls._number(item, "used_at", optional=True),
+        }
