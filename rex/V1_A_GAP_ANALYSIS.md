@@ -112,7 +112,20 @@ Implemented and tested together:
 
 Evidence: the focused notification/control/security/portability/calendar set passed **28 tests**; the complete Rex suite passed **204 tests**; the full repository run passed **1591 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
 
-Limits: E2a persists digest/cap preferences but does not yet enforce digest delivery or frequency caps during `deliver_due`; E2b covers that enforcement. Missed-promise reschedule/complete/drop tracking remains later E work.
+Limits: E2a persists digest/cap preferences but does not yet enforce digest delivery or frequency caps during `deliver_due`; E2b covers task enforcement below. Brief digest/cap scheduling and missed-promise reschedule/complete/drop tracking remain later E work.
+
+## Completed batch E2b: task digest release and frequency-cap enforcement
+
+Implemented and tested together:
+
+1. New task reminders can be inserted in `digest` status with a bounded release time; due digest rows transition to unread exactly once and record `digest_delivered` history/audit metadata.
+2. Quiet hours and per-type opt-out defer due digest rows without losing them; re-enabling or quiet-window release delivers them once.
+3. A positive per-window frequency cap defers new task claims with `reason: frequency_cap`, leaving tasks pending until the window expires. Existing occurrence deduplication and task recurrence advancement remain transactional.
+4. `digest` is accepted by notification backup validation, with fresh-store restore and exactly-once release coverage.
+
+Evidence: the focused delivery/control/notification/scheduling set passed **18 tests**; the complete Rex suite passed **208 tests**; the full repository run passed **1595 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: digest grouping is per notification and in-app only; no external channel is sent. Brief outbox digest-delay/frequency-cap scheduling is not yet enforced, and missed-promise tracking remains later E work.
 
 ## Completed batch: task and reminder lifecycle (schema v6)
 
@@ -240,7 +253,7 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 - Telegram channel preparation is a disabled catalog/readiness manifest only. It reads no bot token, exposes no send/publish route, and performs no network or external delivery; activation requires separate explicit approval.
 - Evidence: the complete Rex suite passed **115 tests in 17.22s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1497 passed, 10 skipped, 16 deselected, 3 failed in 168.61s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-channels.log`. This is disabled-preparation evidence only, not an activated channel or delivery test.
 - Local day/week/agenda calendar, event creation/editing, conflict/buffer analysis, and invitation drafts without sending (E1 is complete above; live calendar sync remains disabled).
-- Grouped notification center, per-type disable controls, and consented in-app channel preferences (E2a complete; E2b digest timing/frequency enforcement and E3 missed-promise actions remain).
+- Grouped notification center, per-type disable controls, task digest timing/frequency caps, and consented in-app channel preferences (E2a/E2b complete; brief digest/cap scheduling and E3 missed-promise actions remain).
 - Complete missed-promise tracking and neutral reschedule/complete/drop actions.
 
 ### F — Security, PWA, portability, and acceptance evidence

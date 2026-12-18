@@ -49,7 +49,7 @@ SESSION_TTL = 8 * 60 * 60
 APPROVAL_TTL = 15 * 60
 MAX_REPEAT_MINUTES = 7 * 24 * 60
 LONG_TASK_STATUSES = {"pending", "running", "paused", "interrupted", "completed", "cancelled"}
-NOTIFICATION_STATUSES = {"unread", "snoozed", "read", "cancelled"}
+NOTIFICATION_STATUSES = {"unread", "snoozed", "digest", "read", "cancelled"}
 GOAL_STATUSES = {"active", "completed", "archived"}
 SNOOZE_OPTIONS = (5, 15, 30, 60)
 MAX_FILES_PER_USER = 1000
@@ -2052,12 +2052,13 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
             try:
                 claimed: list[dict[str, Any]] = []
                 delivered: list[dict[str, Any]] = []
+                deferred: list[dict[str, Any]] = []
                 quiet = self.notification_quiet_status(user_id, now)
                 if quiet["quiet"]:
                     deferred_snoozed = self.db.execute(
                         """
                         SELECT * FROM notifications
-                        WHERE user_id=? AND status='snoozed' AND due_at<=?
+                        WHERE user_id=? AND status IN ('snoozed','digest') AND due_at<=?
                         ORDER BY due_at,created_at
                         """,
                         (user_id, now),
@@ -2106,7 +2107,7 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                     deferred_snoozed = self.db.execute(
                         """
                         SELECT * FROM notifications
-                        WHERE user_id=? AND status='snoozed' AND due_at<=?
+                        WHERE user_id=? AND status IN ('snoozed','digest') AND due_at<=?
                         ORDER BY due_at,created_at
                         """,
                         (user_id, now),
@@ -2139,6 +2140,46 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                         "claimed": [], "notifications": [], "deferred": deferred,
                         "quiet_hours": False, "remaining_due": len(deferred_tasks),
                     }
+
+                digest_rows = self.db.execute(
+                    """
+                    SELECT * FROM notifications
+                    WHERE user_id=? AND status='digest' AND due_at<=?
+                    ORDER BY due_at,created_at
+                    """,
+                    (user_id, now),
+                ).fetchall()
+                for row in digest_rows:
+                    cursor = self.db.execute(
+                        """
+                        UPDATE notifications
+                        SET status='unread',read_at=NULL,snoozed_until=NULL
+                        WHERE id=? AND user_id=? AND status='digest'
+                        """,
+                        (row["id"], user_id),
+                    )
+                    if cursor.rowcount != 1:
+                        continue
+                    self.db.execute(
+                        """
+                        INSERT INTO notification_history(
+                            notification_id,user_id,action,original_due_at,due_at,created_at
+                        ) VALUES(?,?,?,?,?,?)
+                        """,
+                        (
+                            row["id"], user_id, "digest_delivered",
+                            row["original_due_at"], row["due_at"], now,
+                        ),
+                    )
+                    self._audit_locked(
+                        user_id, "reminder.digest_delivered",
+                        {"notification_id": row["id"], "task_id": row["task_id"]}, now,
+                    )
+                    updated = self.db.execute(
+                        "SELECT * FROM notifications WHERE id=? AND user_id=?",
+                        (row["id"], user_id),
+                    ).fetchone()
+                    delivered.append(self._notification_dict(updated))
 
                 snoozed = self.db.execute(
                     """
@@ -2186,6 +2227,10 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                     ).fetchone()
                     delivered.append(self._notification_dict(updated))
 
+                notification_control = self.get_notification_type_preference(user_id, "task")
+                digest_after = int(notification_control["digest_after_minutes"])
+                frequency_cap = int(notification_control["frequency_cap"])
+                window_minutes = int(notification_control["window_minutes"])
                 rows = self.db.execute(
                     """
                     SELECT * FROM tasks
@@ -2204,14 +2249,36 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                         """,
                         (user_id, occurrence_key),
                     ).fetchone()
+                    if existing is None and frequency_cap > 0:
+                        recent = self.db.execute(
+                            """
+                            SELECT COUNT(*) AS count FROM notifications
+                            WHERE user_id=? AND status!='cancelled' AND created_at>=?
+                            """,
+                            (user_id, now - window_minutes * 60),
+                        ).fetchone()["count"]
+                        if int(recent) >= frequency_cap:
+                            deferred.append({
+                                "kind": "task", "id": row["id"], "task_id": row["id"],
+                                "title": row["title"], "due_at": row["due_at"],
+                                "deliver_at": now + window_minutes * 60,
+                                "reason": "frequency_cap",
+                            })
+                            continue
                     notification_id = existing["id"] if existing else _new_id()
+                    notification_status = (
+                        "digest" if existing is None and digest_after > 0 else "unread"
+                    )
+                    notification_due = (
+                        now + digest_after * 60 if notification_status == "digest" else row["due_at"]
+                    )
                     if existing is None:
                         self.db.execute(
                             """
                             INSERT INTO notifications(
                                 id,user_id,task_id,occurrence_key,title,original_due_at,
                                 due_at,status,created_at,read_at,snoozed_until
-                            ) VALUES(?,?,?,?,?,?,?,'unread',?,NULL,NULL)
+                            ) VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL)
                             """,
                             (
                                 notification_id,
@@ -2220,7 +2287,8 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                                 occurrence_key,
                                 row["title"],
                                 row["due_at"],
-                                row["due_at"],
+                                notification_due,
+                                notification_status,
                                 now,
                             ),
                         )
@@ -2238,7 +2306,15 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                             "SELECT * FROM notifications WHERE id=? AND user_id=?",
                             (notification_id, user_id),
                         ).fetchone()
-                        delivered.append(self._notification_dict(notification))
+                        if notification_status == "digest":
+                            deferred.append({
+                                "kind": "notification", "id": notification_id,
+                                "task_id": row["id"], "title": row["title"],
+                                "due_at": row["due_at"], "deliver_at": notification_due,
+                                "reason": "digest",
+                            })
+                        else:
+                            delivered.append(self._notification_dict(notification))
 
                     if occurrence["status"] == "pending":
                         self.db.execute(
@@ -2302,7 +2378,7 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                 return {
                     "claimed": claimed,
                     "notifications": delivered,
-                    "deferred": [],
+                    "deferred": deferred,
                     "quiet_hours": False,
                     "remaining_due": remaining_due,
                 }
