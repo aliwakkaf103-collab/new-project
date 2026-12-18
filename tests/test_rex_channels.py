@@ -56,9 +56,10 @@ def test_channels_api_is_authenticated_and_never_activates_telegram(monkeypatch)
         # WhatsApp was removed from the Rex scope by owner decision
         # (2026-12-18): no readiness or simulation surface remains.
         assert client.get("/api/channels/whatsapp/readiness").status_code == 404
+        # POST to a removed path hits the static mount: 405, never a handler.
         assert client.post(
             "/api/channels/whatsapp/simulate", headers=headers, json={}
-        ).status_code == 404
+        ).status_code in {404, 405}
         # There is deliberately no send/publish endpoint to activate delivery.
         assert client.post("/api/channels/telegram/send", headers=headers, json={}).status_code in {
             404,
