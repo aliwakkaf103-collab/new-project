@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#173f35">
+  <meta name="description" content="Rex V1 — نسخة محلية تجريبية للعربية">
+  <title>Rex V1 · نسخة محلية</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <p class="eyebrow">Arabic-first personal agent</p>
+      <h1>Rex <span>V1</span></h1>
+    </div>
+    <div class="status-pill"><span class="dot"></span> نسخة محلية تجريبية</div>
+  </header>
+
+  <main>
+    <section id="auth-panel" class="auth-card" aria-labelledby="auth-title">
+      <div class="auth-intro">
+        <p class="eyebrow">V1-A local foundation</p>
+        <h2 id="auth-title">مساحتك العربية، ببيانات تجريبية</h2>
+        <p>أنشئ حساباً محلياً لتجربة الذاكرة والمهام والتذكيرات. لا يوجد ربط بحسابات حقيقية، ولا يتم إرسال بياناتك إلى مزود.</p>
+        <ul class="checks">
+          <li>واجهة عربية RTL ومتصفح للجوال</li>
+          <li>عزل كل مستخدم عن الآخر</li>
+          <li>موافقات مقيدة بالمحتوى والوقت</li>
+        </ul>
+      </div>
+      <div class="auth-forms">
+        <form id="login-form" class="stack">
+          <h3>تسجيل الدخول</h3>
+          <label>الاسم <input name="name" autocomplete="username" required maxlength="80"></label>
+          <label>كلمة المرور <input name="password" type="password" autocomplete="current-password" required minlength="8"></label>
+          <button type="submit" class="primary">دخول</button>
+        </form>
+        <form id="signup-form" class="stack">
+          <h3>حساب تجريبي جديد</h3>
+          <label>الاسم <input name="name" autocomplete="username" required maxlength="80"></label>
+          <label>كلمة المرور <input name="password" type="password" autocomplete="new-password" required minlength="8"></label>
+          <button type="submit" class="secondary">إنشاء الحساب</button>
+        </form>
+      </div>
+    </section>
+
+    <section id="dashboard" hidden>
+      <div class="welcome-row">
+        <div>
+          <p class="eyebrow">لوحة التحكم</p>
+          <h2>أهلاً <span id="user-name"></span></h2>
+        </div>
+        <button id="logout-button" class="text-button" type="button">تسجيل الخروج</button>
+      </div>
+      <p class="mode-note">كل الأجوبة في هذا البناء محلية/محاكاة. البحث على الويب والربط الحي غير مفعّلين.</p>
+
+      <div class="dashboard-grid">
+        <section class="card chat-card" aria-labelledby="chat-title">
+          <div class="card-heading"><h3 id="chat-title">المحادثة</h3><span class="tag">local mock</span></div>
+          <div id="chat-log" class="chat-log" aria-live="polite"></div>
+          <form id="chat-form" class="inline-form">
+            <label class="sr-only" for="chat-input">رسالتك</label>
+            <input id="chat-input" name="text" placeholder="مثال: تذكر اللغة: العربية" required maxlength="4000">
+            <button type="submit" class="primary">إرسال</button>
+          </form>
+          <p class="hint">جرّب: «تذكر اللغة: العربية»، «شو بتذكر عني»، أو «ذكّرني بعد ساعتين اشرب مي».</p>
+        </section>
+
+        <section class="card briefing-card" aria-labelledby="briefing-title">
+          <div class="card-heading"><h3 id="briefing-title">الملخص الصباحي</h3><span class="tag">simulation</span></div>
+          <p class="hint">يستخدم مصادر تجريبية فقط، ويعرض النقص أو حد المعدل بوضوح.</p>
+          <div class="button-row">
+            <label for="briefing-scenario">السيناريو</label>
+            <select id="briefing-scenario">
+              <option value="complete">بيانات كاملة تجريبية</option>
+              <option value="partial">بيانات جزئية</option>
+              <option value="rate_limited">حد معدل</option>
+              <option value="unavailable">المصدر غير متاح</option>
+            </select>
+            <button id="briefing-button" class="secondary" type="button">أنشئ الملخص</button>
+          </div>
+          <div id="briefing-output" class="briefing-output" aria-live="polite"></div>
+        </section>
+
+        <section class="card" aria-labelledby="memory-title">
+          <div class="card-heading"><h3 id="memory-title">الذاكرة</h3><span class="tag">per user</span></div>
+          <form id="memory-form" class="stack compact">
+            <div class="two-fields">
+              <label>المفتاح <input name="key" required maxlength="120" placeholder="اللغة"></label>
+              <label>المصدر <input name="source" maxlength="200" value="user"></label>
+            </div>
+            <label>القيمة <textarea name="value" required maxlength="10000" rows="2"></textarea></label>
+            <button type="submit" class="secondary">حفظ / تصحيح</button>
+          </form>
+          <div id="memory-list" class="item-list"></div>
+        </section>
+
+        <section class="card" aria-labelledby="tasks-title">
+          <div class="card-heading"><h3 id="tasks-title">المهام والتذكيرات</h3><span class="tag">SQLite</span></div>
+          <form id="task-form" class="stack compact">
+            <label>المهمة <input name="title" required maxlength="500" placeholder="اشرب مي"></label>
+            <label>الموعد <input name="due_at" type="datetime-local" required></label>
+            <div class="two-fields">
+              <label>التكرار بالدقائق (0 لمرة واحدة) <input name="repeat_minutes" type="number" min="0" max="10080" value="0"></label>
+              <label>نوع التكرار <select name="recurrence"><option value="">تلقائي</option><option value="interval">فترة ثابتة</option><option value="daily">يومي محلي</option><option value="weekly">أسبوعي محلي</option></select></label>
+            </div>
+            <label>المنطقة الزمنية <input name="timezone" value="Asia/Damascus" required maxlength="100"></label>
+            <div class="two-fields">
+              <label>القائمة <input name="list_name" value="personal" required maxlength="80"></label>
+              <label>الأولوية <input name="priority" type="number" min="-100" max="100" value="0"></label>
+            </div>
+            <label>مفتاح تكرار الطلب (اختياري) <input name="idempotency_key" maxlength="200" placeholder="معرّف الطلب لمنع التكرار"></label>
+            <button type="submit" class="secondary">إضافة المهمة</button>
+          </form>
+          <div class="button-row">
+            <button id="claim-button" class="text-button" type="button">تحقق من التذكيرات المحلية</button>
+            <button id="undo-deleted-button" class="text-button" type="button" hidden>تراجع عن آخر حذف</button>
+            <button id="follow-up-button" class="text-button" type="button">متابعة المتأخرات</button>
+          </div>
+          <div class="button-row task-filters">
+            <input id="task-list-filter" placeholder="كل القوائم" aria-label="تصفية القائمة">
+            <select id="task-sort" aria-label="ترتيب المهام">
+              <option value="due">الترتيب حسب الموعد</option>
+              <option value="priority">الأولوية والمتأخرة</option>
+              <option value="manual">الترتيب اليدوي</option>
+            </select>
+            <label class="checkbox"><input id="task-overdue" type="checkbox"> المتأخرة فقط</label>
+          </div>
+          <div id="follow-up-output" class="briefing-output" aria-live="polite"></div>
+          <div id="task-list" class="item-list"></div>
+        </section>
+
+        <section class="card" aria-labelledby="notifications-title">
+          <div class="card-heading"><h3 id="notifications-title">الإشعارات داخل التطبيق</h3><span id="notification-count" class="tag">0 unread</span></div>
+          <p class="hint">تذكيرات محلية محفوظة في SQLite. لا أرسل رسائل خارجية، ويمكن تأجيل الإشعار بخيارات محددة.</p>
+          <form id="notification-preferences-form" class="stack compact">
+            <div class="two-fields">
+              <label>المنطقة الزمنية <input name="timezone" value="Asia/Damascus" required maxlength="100"></label>
+              <label class="checkbox"><input name="quiet_enabled" type="checkbox"> تفعيل الوقت الهادئ</label>
+            </div>
+            <div class="two-fields">
+              <label>يبدأ <input name="quiet_start" type="time" value="22:00"></label>
+              <label>ينتهي <input name="quiet_end" type="time" value="06:00"></label>
+            </div>
+            <button type="submit" class="secondary">حفظ تفضيلات الإشعارات</button>
+          </form>
+          <p id="quiet-status" class="hint" aria-live="polite"></p>
+          <div id="notification-list" class="item-list"></div>
+        </section>
+
+        <section class="card long-task-card" aria-labelledby="long-task-title">
+          <div class="card-heading"><h3 id="long-task-title">المهام الطويلة</h3><span class="tag">persistent simulation</span></div>
+          <p class="hint">خطوات نصية محلية فقط. تبقى الحالة بعد إعادة التشغيل، ولا تتكرر الخطوة المقيدة.</p>
+          <form id="long-task-form" class="stack compact">
+            <label>عنوان المهمة <input name="title" required maxlength="200" placeholder="تجهيز تقرير تجريبي"></label>
+            <label>الخطوات (سطر لكل خطوة) <textarea name="steps" rows="4" required>تحضير البيانات
+تنفيذ خطوة محاكاة
+مراجعة النتيجة</textarea></label>
+            <button type="submit" class="secondary">إنشاء المهمة الطويلة</button>
+          </form>
+          <div id="long-task-list" class="item-list"></div>
+        </section>
+
+        <section class="card" aria-labelledby="approval-title">
+          <div class="card-heading"><h3 id="approval-title">الموافقات والتدقيق</h3><span class="tag">15 min</span></div>
+          <form id="approval-form" class="stack compact">
+            <label>إجراء محاكاة <input name="action" required maxlength="120" value="إرسال تذكير تجريبي"></label>
+            <label>الحمولة JSON <textarea name="payload" rows="3" required>{"simulation":true}</textarea></label>
+            <button type="submit" class="secondary">إنشاء بطاقة موافقة</button>
+          </form>
+          <div id="approval-list" class="item-list"></div>
+          <details class="audit-details">
+            <summary>سجل التدقيق</summary>
+            <div id="audit-list" class="item-list small"></div>
+          </details>
+        </section>
+
+        <section class="card" aria-labelledby="files-title">
+          <div class="card-heading"><h3 id="files-title">الملفات النصية</h3><span class="tag">inert data</span></div>
+          <form id="file-form" class="stack compact">
+            <div class="two-fields">
+              <label>الاسم <input name="name" required maxlength="180" placeholder="ملاحظات.txt"></label>
+              <label>النوع <input name="mime" maxlength="100" value="text/plain"></label>
+            </div>
+            <label>المحتوى <textarea name="content" rows="3" maxlength="200000" placeholder="نص عربي أو CSV"></textarea></label>
+            <button type="submit" class="secondary">إضافة ملف</button>
+          </form>
+          <p class="hint">يدعم التحليل المحلي: TXT وMarkdown وCSV وJSON. ملفات PDF والملفات الثنائية غير مدعومة في هذه المرحلة.</p>
+          <div id="file-list" class="item-list"></div>
+        </section>
+
+        <section class="card" aria-labelledby="backup-title">
+          <div class="card-heading"><h3 id="backup-title">النسخ الاحتياطي والاستعادة</h3><span class="tag">open JSON</span></div>
+          <p class="hint">التصدير يشمل الذاكرة والمهام والإشعارات وسجل التأجيل وبطاقات الموافقة، ولا يشمل كلمة المرور أو جلسات الدخول.</p>
+          <div class="button-row">
+            <a class="button secondary" href="./api/export" download>تصدير JSON</a>
+            <button id="refresh-button" class="text-button" type="button">تحديث البيانات</button>
+          </div>
+          <form id="restore-form" class="stack compact">
+            <label>لصق نسخة احتياطي JSON <textarea name="data" rows="5" placeholder="{&quot;format&quot;:&quot;rex-v1-backup&quot;,...}"></textarea></label>
+            <label class="checkbox"><input name="confirm" type="checkbox" required> أكّد استبدال بيانات هذا المستخدم</label>
+            <button type="submit" class="danger">استعادة النسخة</button>
+          </form>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <noscript>تحتاج JavaScript لتشغيل الواجهة المحلية.</noscript>
+</body>
+</html>

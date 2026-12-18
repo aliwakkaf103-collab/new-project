@@ -1,0 +1,431 @@
+"""Deterministic, offline domain behaviour for the Rex V1 prototype.
+
+No model or provider is called here.  The chat endpoint therefore always labels
+its answers as local/mock degradation instead of implying live model access.
+"""
+from __future__ import annotations
+
+import re
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .scheduling import (
+    ScheduleError,
+    get_zone,
+    make_recurrence_anchor,
+    next_occurrence,
+    resolve_local,
+)
+from .store import MAX_REPEAT_MINUTES, Store, StoreError
+
+try:
+    DAMASCUS = ZoneInfo("Asia/Damascus")
+except ZoneInfoNotFoundError:  # pragma: no cover - tzdata is a project dependency
+    DAMASCUS = timezone(timedelta(hours=3), name="Asia/Damascus")
+
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+_DIACRITICS = re.compile(r"[\u0610-\u061a\u064b-\u065f\u0670\u0640]")
+_TRIGGER = re.compile(
+    r"^(?:(?:و|ف)\s+)?(?:ذكرني|فكرني|نبهني|zak+erni|fak+erni|nabb?ehni|remind\s+me)\s*", re.IGNORECASE
+)
+_DURATION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"بعد\s+(?:نص|نصف)\s*ساعه", re.IGNORECASE), "30"),
+    (re.compile(r"بعد\s+ربع\s*ساعه", re.IGNORECASE), "15"),
+    (re.compile(r"بعد\s+ساعتين", re.IGNORECASE), "120"),
+    (re.compile(r"بعد\s+ساعه", re.IGNORECASE), "60"),
+    (re.compile(r"بعد\s+يوم(?:ين)?", re.IGNORECASE), "1440"),
+    (re.compile(r"بعد\s+(\d+)\s*(?:دقيقه|دقايق|دقائق)", re.IGNORECASE), "minutes"),
+    (re.compile(r"بعد\s+(\d+)\s*(?:ساعه|ساعات)", re.IGNORECASE), "hours"),
+    (re.compile(r"after\s+(\d+)\s*(?:minutes?|mins?)", re.IGNORECASE), "minutes"),
+    (re.compile(r"in\s+(\d+)\s*(?:minutes?|mins?)", re.IGNORECASE), "minutes"),
+    (re.compile(r"after\s+(\d+)\s*(?:hours?|hrs?)", re.IGNORECASE), "hours"),
+    (re.compile(r"in\s+(\d+)\s*(?:hours?|hrs?)", re.IGNORECASE), "hours"),
+    (re.compile(r"ba3d\s+(?:nos|noss)\s+sa3a", re.IGNORECASE), "30"),
+    (re.compile(r"ba3d\s+rbo3\s+sa3a", re.IGNORECASE), "15"),
+    (re.compile(r"ba3d\s+sa3tein", re.IGNORECASE), "120"),
+    (re.compile(r"ba3d\s+sa3a", re.IGNORECASE), "60"),
+    (re.compile(r"ba3d\s+yom", re.IGNORECASE), "1440"),
+    (re.compile(r"ba3d\s+(\d+)\s*(?:da2ay2|da2a2eq|da2i2a)", re.IGNORECASE), "minutes"),
+    (re.compile(r"ba3d\s+(\d+)\s*(?:sa3a|sa3at)", re.IGNORECASE), "hours"),
+]
+_REPEAT_PATTERNS: list[tuple[re.Pattern[str], int, str]] = [
+    (re.compile(r"كل\s+اسبوع|weekly|every\s+week", re.IGNORECASE), 10_080, "weekly"),
+    (re.compile(r"كل\s+يوم|daily|every\s+day", re.IGNORECASE), 1_440, "daily"),
+    (re.compile(r"كل\s+ساعتين", re.IGNORECASE), 120, "interval"),
+    (re.compile(r"كل\s+ساعه", re.IGNORECASE), 60, "interval"),
+    (re.compile(r"كل\s+(\d+)\s*(?:دقيقه|دقايق|دقائق)", re.IGNORECASE), -1, "interval"),
+    (re.compile(r"kel\s+sa3tein", re.IGNORECASE), 120, "interval"),
+    (re.compile(r"kel\s+sa3a", re.IGNORECASE), 60, "interval"),
+    (re.compile(r"kel\s+yom", re.IGNORECASE), 1440, "daily"),
+    (re.compile(r"every\s+(\d+)\s*(?:minutes?|mins?)", re.IGNORECASE), -1, "interval"),
+]
+_DATE_PATTERNS = [
+    (re.compile(r"بعد\s+بكرا|بكرا|بكره|tomorrow|bokra", re.IGNORECASE), True),
+    (re.compile(r"اليوم|today|allyawm", re.IGNORECASE), False),
+]
+_CLOCK_PATTERN = re.compile(
+    r"الساعه\s+(\d{1,2})(?:\s*(?::|و)\s*(\d{1,2}))?|"
+    r"at\s+(\d{1,2})(?::(\d{2}))?",
+    re.IGNORECASE,
+)
+_DAYPART_PATTERNS = [
+    (re.compile(r"الصبح|صباحا", re.IGNORECASE), 9),
+    (re.compile(r"الظهر|الضهر", re.IGNORECASE), 12),
+    (re.compile(r"المسا|مساء", re.IGNORECASE), 18),
+    (re.compile(r"الليل", re.IGNORECASE), 21),
+]
+
+
+def normalise_text(text: str) -> str:
+    """Normalise only for matching; never send the original to a provider."""
+    text = text.translate(_AR_DIGITS).lower()
+    text = _DIACRITICS.sub("", text)
+    text = text.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+    text = text.replace("ى", "ي").replace("ة", "ه")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _original_title(original: str, cleaned_title: str) -> str:
+    """Recover the user's original spelling/case for a parsed task title."""
+    if not cleaned_title:
+        return ""
+    target = [normalise_text(word).strip(" .!?؟:：") for word in cleaned_title.split()]
+    words = original.split()
+    normalized = [normalise_text(word).strip(" .!?؟:：") for word in words]
+    size = len(target)
+    if size and size <= len(words):
+        for start in range(len(words) - size + 1):
+            if normalized[start : start + size] == target:
+                return " ".join(words[start : start + size])
+    return cleaned_title
+
+
+def parse_datetime(value: str | float | int, now: float) -> float:
+    """Parse an ISO date or epoch, treating naive values as Damascus time."""
+    if isinstance(value, bool):
+        raise StoreError("invalid date")
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str) or not value.strip():
+        raise StoreError("invalid date")
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise StoreError("invalid date") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=DAMASCUS)
+    # ``now`` is accepted to keep the public helper symmetric with other parsers;
+    # naive dates intentionally do not depend on the current time.
+    del now
+    return parsed.timestamp()
+
+
+def _label_zone(timezone_name: str):
+    try:
+        return get_zone(timezone_name)
+    except ScheduleError:
+        return DAMASCUS
+
+
+def local_iso(epoch: float, timezone_name: str = "Asia/Damascus") -> str:
+    return datetime.fromtimestamp(epoch, _label_zone(timezone_name)).isoformat()
+
+
+def local_label(epoch: float, timezone_name: str = "Asia/Damascus") -> str:
+    return datetime.fromtimestamp(epoch, _label_zone(timezone_name)).strftime("%Y-%m-%d %H:%M %Z")
+
+
+def _minutes_for_match(pattern: re.Pattern[str], match: re.Match[str], kind: str) -> int | None:
+    if kind in {"30", "15", "120", "60", "1440"}:
+        return int(kind)
+    number = int(match.group(1))
+    if kind == "minutes":
+        return number
+    if kind == "hours":
+        return number * 60
+    return None
+
+
+def parse_reminder(text: str, now: float) -> dict[str, Any] | None:
+    """Parse a small, deterministic Arabic/Arabizi reminder subset.
+
+    The parser returns an absolute Damascus timestamp and never guesses when no
+    time expression is present.  It is intentionally not a general NLP model.
+    """
+    cleaned = normalise_text(text)
+    trigger = _TRIGGER.match(cleaned)
+    if trigger is None:
+        return None
+    body = cleaned[trigger.end() :].strip(" .!?؟")
+    spans: list[tuple[int, int]] = []
+    due: float | None = None
+    repeat = 0
+    recurrence = "none"
+
+    # Repeat expressions also provide the first occurrence when no separate
+    # 'after' expression is present (for example, «كل ساعتين اشرب مي»).
+    for pattern, fixed, recurrence_kind in _REPEAT_PATTERNS:
+        match = pattern.search(body)
+        if match is None:
+            continue
+        if fixed == -1:
+            repeat = int(match.group(1))
+        else:
+            repeat = fixed
+        recurrence = recurrence_kind
+        if repeat <= 0 or repeat > MAX_REPEAT_MINUTES:
+            return None
+        spans.append(match.span())
+        if due is None:
+            if recurrence_kind in {"daily", "weekly"}:
+                anchor = make_recurrence_anchor(now, "Asia/Damascus")
+                due, _ = next_occurrence(
+                    now, recurrence_kind, "Asia/Damascus", anchor, repeat
+                )
+            else:
+                due = now + repeat * 60
+        break
+
+    for pattern, kind in _DURATION_PATTERNS:
+        match = pattern.search(body)
+        if match is None:
+            continue
+        minutes = _minutes_for_match(pattern, match, kind)
+        if minutes is None or minutes <= 0 or minutes > MAX_REPEAT_MINUTES:
+            return None
+        due = now + minutes * 60
+        spans.append(match.span())
+        break
+
+    date_match = None
+    for pattern, is_tomorrow in _DATE_PATTERNS:
+        date_match = pattern.search(body)
+        if date_match is not None:
+            spans.append(date_match.span())
+            base = datetime.fromtimestamp(now, DAMASCUS).replace(tzinfo=None)
+            if is_tomorrow:
+                base += timedelta(days=1)
+            due = resolve_local(
+                base.replace(hour=9, minute=0, second=0, microsecond=0), DAMASCUS
+            ).timestamp()
+            break
+
+    clock_match = _CLOCK_PATTERN.search(body)
+    if clock_match is not None:
+        if clock_match.group(1) is not None:
+            hour = int(clock_match.group(1))
+            minute = int(clock_match.group(2) or 0)
+        else:
+            hour = int(clock_match.group(3))
+            minute = int(clock_match.group(4) or 0)
+        if hour > 23 or minute > 59:
+            return None
+        spans.append(clock_match.span())
+        if date_match is not None:
+            base = datetime.fromtimestamp(due, DAMASCUS)
+        else:
+            base = datetime.fromtimestamp(now, DAMASCUS)
+        local_clock = base.replace(tzinfo=None).replace(
+            hour=hour, minute=minute, second=0, microsecond=0
+        )
+        due = resolve_local(local_clock, DAMASCUS).timestamp()
+    elif date_match is None:
+        for pattern, hour in _DAYPART_PATTERNS:
+            daypart = pattern.search(body)
+            if daypart is not None:
+                spans.append(daypart.span())
+                base = datetime.fromtimestamp(now, DAMASCUS).replace(tzinfo=None)
+                due = resolve_local(
+                    base.replace(hour=hour, minute=0, second=0, microsecond=0), DAMASCUS
+                ).timestamp()
+                break
+
+    if due is None:
+        return None
+    if due <= now:
+        # A past clock time moves to the next valid local day.  Calendar-day
+        # arithmetic keeps the intended wall time across a DST transition.
+        local_due = datetime.fromtimestamp(due, DAMASCUS).replace(tzinfo=None)
+        next_naive = local_due + timedelta(days=1)
+        due = resolve_local(next_naive, DAMASCUS).timestamp()
+        while due <= now:
+            next_naive += timedelta(days=1)
+            due = resolve_local(next_naive, DAMASCUS).timestamp()
+
+    # Remove only the expressions consumed above; the remaining text is the
+    # user's task, not model-generated content.
+    for start, end in sorted(spans, reverse=True):
+        body = body[:start] + " " + body[end:]
+    title = re.sub(r"\s+", " ", body).strip(" .!?؟:：")
+    title = _original_title(text, title)
+    return {
+        "title": title,
+        "due_at": due,
+        "due_local": local_iso(due),
+        "repeat_minutes": repeat,
+        "recurrence": recurrence,
+        "timezone": "Asia/Damascus",
+        "needs_title": not title,
+    }
+
+
+class RexService:
+    def __init__(self, store: Store, clock=time.time):
+        self.store = store
+        self.clock = clock
+
+    def _now(self) -> float:
+        return float(self.clock())
+
+    @staticmethod
+    def _response(text: str, **extra: Any) -> dict[str, Any]:
+        return {"text": text, "mode": "local_mock", "live": False, **extra}
+
+    def chat(self, user_id: str, text: str) -> dict[str, Any]:
+        now = self._now()
+        cleaned = normalise_text(text)
+        if not cleaned:
+            return self._response("اكتب رسالتك من فضلك.")
+
+        if re.search(r"^(?:شو|وشو|ما هي|what do you remember|memory)\b.*(?:تذكر|تحفظ|remember)|^(?:what do you remember|memory)$", cleaned):
+            memories = self.store.list_memories(user_id)
+            if not memories:
+                return self._response("ما في شي محفوظ عندي هلق.")
+            lines = [f"• {row['memory_key']}: {row['value']}" for row in memories]
+            return self._response("المحفوظات لديك:\n" + "\n".join(lines), memories=memories)
+
+        save = re.match(r"^(?:تذكر|احفظ|remember)\s+(?:ان\s+|that\s+)?(.+)$", cleaned, re.IGNORECASE)
+        if save:
+            # Use the original text for stored content; normalisation is only for
+            # recognizing the command and must not lowercase or rewrite a fact.
+            original_parts = text.strip().split(maxsplit=1)
+            expression = original_parts[1].strip() if len(original_parts) == 2 else ""
+            expression = re.sub(r"^(?:أن|ان|that)\s+", "", expression, flags=re.IGNORECASE)
+            if ":" in expression or "：" in expression:
+                key, value = re.split(r"[:：]", expression, maxsplit=1)
+            else:
+                key, value = "ملاحظة", expression
+            key, value = key.strip(), value.strip()
+            if not key or not value:
+                return self._response("اكتب المفتاح والقيمة، مثلاً: تذكر اللغة: العربية.")
+            row = self.store.save_memory(user_id, key[:120], value[:10_000], now=now)
+            return self._response(f"حفظت: {key} = {value}", memory=row)
+
+        forget = re.match(r"^(?:انسي|انس|احذف|forget)\s+(.+)$", cleaned, re.IGNORECASE)
+        if forget:
+            original_parts = text.strip().split(maxsplit=1)
+            query = original_parts[1].strip() if len(original_parts) == 2 else forget.group(1).strip()
+            normalized_query = normalise_text(query)
+            matches = [
+                row
+                for row in self.store.list_memories(user_id)
+                if normalise_text(row["memory_key"]) == normalized_query
+                or normalized_query in normalise_text(row["value"])
+            ]
+            if not matches:
+                return self._response("ما لقيت ذاكرة مطابقة.")
+            if len(matches) > 1:
+                return self._response("في عدة نتائج. اكتب مفتاح الذاكرة بالضبط.")
+            self.store.delete_memory(user_id, matches[0]["memory_key"], now=now)
+            return self._response("حذفت الذاكرة، وما رح تظهر بالحفظ أو البحث.")
+
+        if re.match(r"^(?:شو مهامي|ما هي مهامي|list tasks|tasks)$", cleaned):
+            tasks = [row for row in self.store.list_tasks(user_id) if row["status"] == "pending"]
+            if not tasks:
+                return self._response("ما في مهام pending.")
+            lines = [
+                f"• {row['title']} — {local_label(row['due_at'], row.get('timezone', 'Asia/Damascus'))}"
+                for row in tasks
+            ]
+            return self._response("مهامك:\n" + "\n".join(lines), tasks=tasks)
+
+        if _TRIGGER.match(cleaned):
+            parsed = parse_reminder(text, now)
+            if parsed is None:
+                return self._response("ما فهمت وقت التذكير. اكتب مثلاً: ذكّرني بعد ساعتين اشرب مي.")
+            if parsed["needs_title"]:
+                return self._response(
+                    f"ذكّرك بمتى؟ الوقت المقترح: {local_label(parsed['due_at'])}. اكتب شو بدك تذكرني."
+                )
+            task = self.store.create_task(
+                user_id,
+                parsed["title"],
+                parsed["due_at"],
+                parsed["repeat_minutes"],
+                now=now,
+                recurrence=parsed["recurrence"],
+                timezone_name=parsed["timezone"],
+            )
+            return self._response(
+                f"حفظت التذكير: {parsed['title']} — {local_label(parsed['due_at'])}",
+                task=task,
+                reminder=parsed,
+            )
+
+        if re.match(r"^(?:help|مساعدة|شو فيك تعمل)$", cleaned):
+            return self._response(
+                "أقدر أحفظ وأصحح وأحذف الذاكرة، وأضيف مهام وتذكيرات، وأعرض المحفوظات. "
+                "هذا build محلي تجريبي؛ لا يوجد نموذج حي أو ربط حسابات."
+            )
+
+        return self._response(
+            "أنا في وضع محلي تجريبي، وما في نموذج حي موصول. "
+            "جرّب «تذكر المفتاح: القيمة»، «شو بتذكر عني»، أو «ذكّرني بعد ساعتين …»."
+        )
+
+    def search(self, user_id: str, query: str) -> list[dict[str, Any]]:
+        """Search only local user-owned records; web search is not enabled."""
+        needle = normalise_text(query)
+        if not needle:
+            return []
+        results: list[dict[str, Any]] = []
+        for row in self.store.list_memories(user_id):
+            if needle in normalise_text(f"{row['memory_key']} {row['value']}"):
+                results.append(
+                    {
+                        "source": "memory",
+                        "id": row["memory_key"],
+                        "title": row["memory_key"],
+                        "snippet": row["value"],
+                        "updated_at": row["updated_at"],
+                    }
+                )
+        for row in self.store.list_tasks(user_id):
+            if needle in normalise_text(row["title"]):
+                results.append(
+                    {
+                        "source": "task",
+                        "id": row["id"],
+                        "title": row["title"],
+                        "snippet": local_label(row["due_at"]),
+                        "updated_at": row["updated_at"],
+                    }
+                )
+        for row in self.store.list_files(user_id):
+            if needle in normalise_text(row["name"]):
+                results.append(
+                    {
+                        "source": "file",
+                        "id": row["id"],
+                        "title": row["name"],
+                        "snippet": "نص محلي محفوظ",
+                        "updated_at": row["created_at"],
+                    }
+                )
+        return results
+
+
+__all__ = [
+    "DAMASCUS",
+    "RexService",
+    "local_iso",
+    "local_label",
+    "normalise_text",
+    "parse_datetime",
+    "parse_reminder",
+]

@@ -1,0 +1,733 @@
+"""FastAPI entry point for the isolated Rex V1 local web/PWA build."""
+from __future__ import annotations
+
+import hmac
+import os
+import sqlite3
+import time
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .documents import DocumentError, analyse_document, document_format
+from .integrations import (
+    PROVIDER_LABELS,
+    SCENARIOS,
+    IntegrationError,
+    build_briefing,
+    fetch_provider,
+)
+from .scheduling import DEFAULT_TIMEZONE, ScheduleError, parse_clock
+from .service import RexService, local_label, parse_datetime, parse_reminder
+from .store import (
+    APPROVAL_TTL,
+    MAX_REPEAT_MINUTES,
+    SESSION_TTL,
+    SNOOZE_OPTIONS,
+    ApprovalError,
+    LongTaskError,
+    NotificationError,
+    Store,
+    StoreError,
+    TaskError,
+)
+
+COOKIE = "rex_session"
+STATIC_DIR = Path(__file__).parent / "static"
+
+
+class AuthIn(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class MemoryIn(BaseModel):
+    key: str = Field(min_length=1, max_length=120)
+    value: str = Field(min_length=1, max_length=10_000)
+    source: str = Field(default="user", min_length=1, max_length=200)
+    confidence: float = Field(default=1.0, ge=0, le=1)
+
+
+class MemoryPatch(BaseModel):
+    value: str | None = Field(default=None, min_length=1, max_length=10_000)
+    source: str | None = Field(default=None, min_length=1, max_length=200)
+    confidence: float | None = Field(default=None, ge=0, le=1)
+
+
+class TaskIn(BaseModel):
+    title: str = Field(min_length=1, max_length=500)
+    due_at: str | float
+    repeat_minutes: int = Field(default=0, ge=0, le=MAX_REPEAT_MINUTES)
+    recurrence: str | None = None
+    timezone: str = Field(default=DEFAULT_TIMEZONE, max_length=100)
+    list_name: str = Field(default="personal", min_length=1, max_length=80)
+    priority: int = Field(default=0, ge=-100, le=100)
+    position: int | None = Field(default=None, ge=0)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class TaskPatch(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=500)
+    due_at: str | float | None = None
+    status: str | None = None
+    repeat_minutes: int | None = Field(default=None, ge=0, le=MAX_REPEAT_MINUTES)
+    recurrence: str | None = None
+    timezone: str | None = Field(default=None, max_length=100)
+    list_name: str | None = Field(default=None, min_length=1, max_length=80)
+    priority: int | None = Field(default=None, ge=-100, le=100)
+    position: int | None = Field(default=None, ge=0)
+
+
+class OccurrenceRescheduleIn(BaseModel):
+    due_at: str | float
+
+
+class LongTaskIn(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    steps: list[str]
+
+
+class SnoozeIn(BaseModel):
+    minutes: int
+
+
+class NotificationPreferencesIn(BaseModel):
+    timezone: str = Field(default=DEFAULT_TIMEZONE, max_length=100)
+    quiet_enabled: bool = False
+    quiet_start: str | None = None
+    quiet_end: str | None = None
+
+
+class ChatIn(BaseModel):
+    text: str = Field(min_length=1, max_length=4_000)
+
+
+class ApprovalIn(BaseModel):
+    action: str = Field(min_length=1, max_length=120)
+    payload: dict[str, Any]
+
+
+class ApprovalExecuteIn(BaseModel):
+    payload: dict[str, Any]
+
+
+class FileIn(BaseModel):
+    name: str = Field(min_length=1, max_length=180)
+    content: str = Field(max_length=200_000)
+    mime: str = Field(default="text/plain", max_length=100)
+
+
+class RestoreIn(BaseModel):
+    data: dict[str, Any]
+    confirm: bool = False
+
+
+class BriefingIn(BaseModel):
+    scenario: str = Field(default="complete", max_length=30)
+
+
+@dataclass(frozen=True)
+class AuthContext:
+    user_id: str
+    csrf: str
+
+
+def _json_error(status_code: int, detail: str, code: str | None = None) -> JSONResponse:
+    content: dict[str, Any] = {"detail": detail}
+    if code:
+        content["code"] = code
+    return JSONResponse(status_code=status_code, content=content)
+
+
+def create_app(
+    data_dir: str | Path | None = None,
+    *,
+    store: Store | None = None,
+    clock=time.time,
+):
+    """Build an isolated app; tests can inject a store and a deterministic clock."""
+    if store is None:
+        selected = str(data_dir or os.environ.get("REX_DATA_DIR", "data/rex"))
+        if selected != ":memory:" and Path(selected).suffix.lower() not in {".db", ".sqlite", ".sqlite3"}:
+            selected = str(Path(selected) / "rex.db")
+        store = Store(selected)
+    service = RexService(store, clock)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        # A single local worker owns the database.  On restart, running work is
+        # explicitly interrupted and must be resumed; step effects remain claimed.
+        store.recover_interrupted(clock())
+        yield
+
+    app = FastAPI(title="Rex V1", version="0.1.0", lifespan=lifespan)
+    app.state.store = store
+    app.state.service = service
+    app.state.clock = clock
+    router = APIRouter()
+
+    def current_user(request: Request) -> AuthContext:
+        session = store.session(request.cookies.get(COOKIE), clock())
+        if session is None or store.user(session["user_id"]) is None:
+            raise HTTPException(status_code=401, detail="sign in required")
+        return AuthContext(user_id=session["user_id"], csrf=session["csrf"])
+
+    def write_user(request: Request) -> AuthContext:
+        context = current_user(request)
+        supplied = request.headers.get("X-Rex-CSRF", "")
+        if not supplied or not hmac.compare_digest(supplied, context.csrf):
+            raise HTTPException(status_code=403, detail="invalid CSRF token")
+        return context
+
+    def session_response(request: Request, auth: dict[str, str], payload: dict[str, Any]) -> JSONResponse:
+        response = JSONResponse(payload)
+        forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip()
+        secure = request.url.scheme == "https" or forwarded == "https"
+        response.set_cookie(
+            COOKIE,
+            auth["token"],
+            max_age=SESSION_TTL,
+            httponly=True,
+            secure=secure,
+            samesite="lax",
+            path="/",
+        )
+        return response
+
+    def auth_payload(auth: dict[str, str]) -> dict[str, Any]:
+        return {
+            "user": {"id": auth["id"], "name": auth["name"]},
+            "csrf": auth["csrf"],
+            "mode": "local_mock",
+            "live": False,
+        }
+
+    @app.exception_handler(ApprovalError)
+    async def approval_error(_request: Request, exc: ApprovalError) -> JSONResponse:
+        return _json_error(409, str(exc), exc.code)
+
+    @app.exception_handler(LongTaskError)
+    async def long_task_error(_request: Request, exc: LongTaskError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else 409
+        return _json_error(status, str(exc), exc.code)
+
+    @app.exception_handler(NotificationError)
+    async def notification_error(_request: Request, exc: NotificationError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else 409
+        return _json_error(status, str(exc), exc.code)
+
+    @app.exception_handler(TaskError)
+    async def task_error(_request: Request, exc: TaskError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else 409
+        return _json_error(status, str(exc), exc.code)
+
+    @app.exception_handler(StoreError)
+    async def store_error(_request: Request, exc: StoreError) -> JSONResponse:
+        return _json_error(400, str(exc))
+
+    @app.exception_handler(IntegrationError)
+    async def integration_error(_request: Request, exc: IntegrationError) -> JSONResponse:
+        return _json_error(422, str(exc), "invalid_integration_request")
+
+    @app.exception_handler(DocumentError)
+    async def document_error(_request: Request, exc: DocumentError) -> JSONResponse:
+        return _json_error(415, str(exc), "unsupported_document")
+
+    @app.exception_handler(sqlite3.IntegrityError)
+    async def integrity_error(_request: Request, _exc: sqlite3.IntegrityError) -> JSONResponse:
+        return _json_error(409, "record already exists")
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @router.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "product": "Rex V1",
+            "tier": "V1-A-local-foundation",
+            "mode": "local_mock",
+            "live": False,
+            "egress": "disabled",
+            "storage": "sqlite",
+        }
+
+    @router.post("/api/auth/signup")
+    def signup(payload: AuthIn, request: Request) -> JSONResponse:
+        name = payload.name.strip()
+        if not name:
+            raise HTTPException(status_code=422, detail="name is required")
+        auth = store.create_user(name, payload.password, clock())
+        return session_response(request, auth, auth_payload(auth))
+
+    @router.post("/api/auth/login")
+    def login(payload: AuthIn, request: Request) -> JSONResponse:
+        auth = store.login(payload.name.strip(), payload.password, clock())
+        if auth is None:
+            raise HTTPException(status_code=401, detail="invalid name or password")
+        return session_response(request, auth, auth_payload(auth))
+
+    @router.post("/api/auth/logout")
+    def logout(request: Request, _context: AuthContext = Depends(write_user)) -> JSONResponse:
+        store.drop_session(request.cookies.get(COOKIE))
+        response = JSONResponse({"ok": True})
+        response.delete_cookie(COOKIE, path="/")
+        return response
+
+    @router.get("/api/me")
+    def me(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        user = store.user(context.user_id)
+        return {
+            "user": user,
+            "csrf": context.csrf,
+            "mode": "local_mock",
+            "live": False,
+        }
+
+    @router.get("/api/memories")
+    def memories(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {"items": store.list_memories(context.user_id)}
+
+    @router.post("/api/memories", status_code=201)
+    def save_memory(payload: MemoryIn, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        row = store.save_memory(
+            context.user_id,
+            payload.key.strip(),
+            payload.value,
+            payload.source.strip(),
+            payload.confidence,
+            clock(),
+        )
+        return {"item": row}
+
+    @router.patch("/api/memories/{key}")
+    def correct_memory(
+        key: str, payload: MemoryPatch, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        current = next(
+            (row for row in store.list_memories(context.user_id) if row["memory_key"] == key), None
+        )
+        if current is None:
+            raise HTTPException(status_code=404, detail="memory not found")
+        row = store.update_memory(
+            context.user_id,
+            key,
+            payload.value if payload.value is not None else current["value"],
+            payload.source if payload.source is not None else current["source"],
+            payload.confidence if payload.confidence is not None else current["confidence"],
+            clock(),
+        )
+        return {"item": row}
+
+    @router.delete("/api/memories/{key}")
+    def delete_memory(key: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        if not store.delete_memory(context.user_id, key, clock()):
+            raise HTTPException(status_code=404, detail="memory not found")
+        return {"ok": True, "deleted": True}
+
+    @router.get("/api/tasks")
+    def tasks(
+        list_name: str | None = None,
+        sort: str = "due",
+        overdue: bool = False,
+        include_cancelled: bool = True,
+        context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return {
+            "items": store.list_tasks(
+                context.user_id,
+                list_name=list_name,
+                sort=sort,
+                overdue=overdue,
+                include_cancelled=include_cancelled,
+                now=clock(),
+            ),
+            "sort": sort,
+            "live": False,
+        }
+
+    @router.post("/api/tasks", status_code=201)
+    def create_task(
+        payload: TaskIn, response: Response, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        due = parse_datetime(payload.due_at, clock())
+        row = store.create_task(
+            context.user_id,
+            payload.title.strip(),
+            due,
+            payload.repeat_minutes,
+            now=clock(),
+            recurrence=payload.recurrence,
+            timezone_name=payload.timezone,
+            list_name=payload.list_name.strip(),
+            priority=payload.priority,
+            position=payload.position,
+            idempotency_key=payload.idempotency_key,
+        )
+        if row.get("idempotent_replay"):
+            response.status_code = 200
+        return {
+            "item": row,
+            "due_local": local_label(due, row["timezone"]),
+            "idempotent_replay": row.get("idempotent_replay", False),
+        }
+
+    @router.patch("/api/tasks/{task_id}")
+    def update_task(
+        task_id: str, payload: TaskPatch, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        if payload.status is not None and payload.status not in {"pending", "done", "cancelled"}:
+            raise HTTPException(status_code=422, detail="invalid task status")
+        due = parse_datetime(payload.due_at, clock()) if payload.due_at is not None else None
+        row = store.update_task(
+            context.user_id,
+            task_id,
+            title=payload.title.strip() if payload.title is not None else None,
+            due_at=due,
+            status=payload.status,
+            repeat_minutes=payload.repeat_minutes,
+            recurrence=payload.recurrence,
+            timezone_name=payload.timezone,
+            list_name=payload.list_name.strip() if payload.list_name is not None else None,
+            priority=payload.priority,
+            position=payload.position,
+            now=clock(),
+        )
+        if row is None:
+            raise HTTPException(status_code=404, detail="task not found")
+        return {"item": row}
+
+    @router.delete("/api/tasks/{task_id}")
+    def delete_task(task_id: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        if not store.delete_task(context.user_id, task_id, clock()):
+            raise HTTPException(status_code=404, detail="task not found")
+        return {"ok": True, "deleted": True}
+
+    @router.get("/api/tasks/{task_id}/occurrences")
+    def task_occurrences(
+        task_id: str, context: AuthContext = Depends(current_user)
+    ) -> dict[str, Any]:
+        return {
+            "items": store.list_task_occurrences(context.user_id, task_id),
+            "live": False,
+        }
+
+    @router.post("/api/tasks/{task_id}/occurrences/{occurrence_key}/complete")
+    def complete_task_occurrence(
+        task_id: str, occurrence_key: str, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return store.complete_occurrence(context.user_id, task_id, occurrence_key, clock())
+
+    @router.post("/api/tasks/{task_id}/occurrences/{occurrence_key}/reschedule")
+    def reschedule_task_occurrence(
+        task_id: str,
+        occurrence_key: str,
+        payload: OccurrenceRescheduleIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        due = parse_datetime(payload.due_at, clock())
+        return store.reschedule_occurrence(
+            context.user_id, task_id, occurrence_key, due, clock()
+        )
+
+    @router.post("/api/tasks/{task_id}/occurrences/{occurrence_key}/cancel")
+    def cancel_task_occurrence(
+        task_id: str, occurrence_key: str, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return store.cancel_occurrence(context.user_id, task_id, occurrence_key, clock())
+
+    @router.post("/api/tasks/{task_id}/undo")
+    def undo_task(task_id: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        return store.undo_task(context.user_id, task_id, clock())
+
+    @router.get("/api/follow-up")
+    def follow_up(
+        days: int = 7, context: AuthContext = Depends(current_user)
+    ) -> dict[str, Any]:
+        return store.follow_up(context.user_id, days, clock())
+
+    @router.post("/api/reminders/parse")
+    def reminder_parse(payload: ChatIn, _context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        parsed = parse_reminder(payload.text, clock())
+        return {"reminder": parsed, "mode": "local_mock"}
+
+    @router.post("/api/reminders/claim")
+    def reminder_claim(context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        result = store.deliver_due(context.user_id, clock())
+        return {
+            "items": result["claimed"],
+            "notifications": result["notifications"],
+            "delivery": "local_only",
+            "channel": "in_app",
+            "external_delivery": False,
+            "deferred": result["deferred"],
+            "quiet_hours": result["quiet_hours"],
+            "remaining_due": result.get("remaining_due", len(result["deferred"])),
+            "live": False,
+        }
+
+    @router.get("/api/notifications")
+    def notifications(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        items = store.list_notifications(context.user_id)
+        return {
+            "items": items,
+            "unread_count": sum(row["status"] == "unread" for row in items),
+            "channel": "in_app",
+            "quiet": store.notification_quiet_status(context.user_id, clock()),
+            "live": False,
+        }
+
+    @router.get("/api/notification-preferences")
+    def get_notification_preferences(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {
+            "item": store.get_notification_preferences(context.user_id),
+            "quiet": store.notification_quiet_status(context.user_id, clock()),
+            "live": False,
+        }
+
+    @router.post("/api/notification-preferences")
+    def update_notification_preferences(
+        payload: NotificationPreferencesIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        try:
+            start = parse_clock(payload.quiet_start) if payload.quiet_start else None
+            end = parse_clock(payload.quiet_end) if payload.quiet_end else None
+        except ScheduleError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        row = store.update_notification_preferences(
+            context.user_id,
+            payload.timezone,
+            payload.quiet_enabled,
+            start,
+            end,
+            clock(),
+        )
+        return {
+            "item": row,
+            "quiet": store.notification_quiet_status(context.user_id, clock()),
+            "live": False,
+        }
+
+    @router.post("/api/notifications/{notification_id}/snooze")
+    def snooze_notification(
+        notification_id: str,
+        payload: SnoozeIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        return {
+            "item": store.snooze_notification(
+                context.user_id, notification_id, payload.minutes, clock()
+            ),
+            "options": list(SNOOZE_OPTIONS),
+        }
+
+    @router.post("/api/notifications/{notification_id}/read")
+    def read_notification(
+        notification_id: str, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {"item": store.mark_notification_read(context.user_id, notification_id, clock())}
+
+    @router.post("/api/chat")
+    def chat(payload: ChatIn, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        return service.chat(context.user_id, payload.text)
+
+    @router.get("/api/search")
+    def search(q: str, context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        if not q.strip():
+            raise HTTPException(status_code=422, detail="query is required")
+        return {
+            "results": service.search(context.user_id, q),
+            "mode": "local_mock",
+            "live": False,
+            "web_search": False,
+        }
+
+    @router.get("/api/long-tasks")
+    def long_tasks(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {"items": store.list_long_tasks(context.user_id), "live": False}
+
+    @router.post("/api/long-tasks", status_code=201)
+    def create_long_task(
+        payload: LongTaskIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        steps = [step.strip() for step in payload.steps]
+        if not 1 <= len(steps) <= 20 or any(not step or len(step) > 200 for step in steps):
+            raise HTTPException(status_code=422, detail="steps must contain 1 to 20 non-empty text items")
+        return {"item": store.create_long_task(context.user_id, payload.title.strip(), steps, clock())}
+
+    @router.get("/api/long-tasks/{task_id}")
+    def get_long_task(task_id: str, context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        row = store.get_long_task(context.user_id, task_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="long task not found")
+        return {"item": row}
+
+    @router.post("/api/long-tasks/{task_id}/start")
+    def start_long_task(task_id: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        return {"item": store.start_long_task(context.user_id, task_id, clock())}
+
+    @router.post("/api/long-tasks/{task_id}/resume")
+    def resume_long_task(task_id: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        return {"item": store.start_long_task(context.user_id, task_id, clock())}
+
+    @router.post("/api/long-tasks/{task_id}/pause")
+    def pause_long_task(task_id: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        return {"item": store.pause_long_task(context.user_id, task_id, clock())}
+
+    @router.post("/api/long-tasks/{task_id}/cancel")
+    def cancel_long_task(task_id: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        return {"item": store.cancel_long_task(context.user_id, task_id, clock())}
+
+    @router.post("/api/long-tasks/{task_id}/advance")
+    def advance_long_task(task_id: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        return store.advance_long_task(context.user_id, task_id, clock())
+
+    @router.get("/api/integrations")
+    def integrations(_context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {
+            "providers": [{"id": key, "title": value, "mode": "simulation"} for key, value in PROVIDER_LABELS.items()],
+            "scenarios": sorted(SCENARIOS),
+            "live": False,
+            "real_account_connections": False,
+        }
+
+    @router.get("/api/integrations/{provider}")
+    def simulated_provider(
+        provider: str,
+        scenario: str = "complete",
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return fetch_provider(provider, scenario, clock())
+
+    @router.post("/api/briefing")
+    def briefing(
+        payload: BriefingIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        result = build_briefing(store, context.user_id, payload.scenario, clock())
+        store.record_event(
+            context.user_id,
+            "briefing.generated",
+            {"scenario": payload.scenario, "sections": len(result["sections"])},
+            clock(),
+        )
+        return result
+
+    @router.get("/api/approvals")
+    def approvals(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {"items": store.list_approvals(context.user_id), "ttl_seconds": APPROVAL_TTL}
+
+    @router.post("/api/approvals", status_code=201)
+    def create_approval(
+        payload: ApprovalIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        row = store.create_approval(
+            context.user_id, payload.action.strip(), payload.payload, clock()
+        )
+        return {"item": row, "ttl_seconds": APPROVAL_TTL}
+
+    @router.post("/api/approvals/{approval_id}/approve")
+    def approve_approval(
+        approval_id: str, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {"item": store.approve(context.user_id, approval_id, clock())}
+
+    @router.post("/api/approvals/{approval_id}/execute")
+    def execute_approval(
+        approval_id: str,
+        payload: ApprovalExecuteIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        return store.execute_approval(context.user_id, approval_id, payload.payload, clock())
+
+    @router.get("/api/audit")
+    def audit(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {"items": store.list_audit(context.user_id), "verified": store.verify_audit(context.user_id)}
+
+    @router.get("/api/export")
+    def export(context: AuthContext = Depends(current_user)) -> JSONResponse:
+        return JSONResponse(
+            store.export_data(context.user_id, clock()),
+            headers={"Content-Disposition": 'attachment; filename="rex-v1-backup.json"'},
+        )
+
+    @router.post("/api/restore")
+    def restore(payload: RestoreIn, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        if not payload.confirm:
+            raise HTTPException(status_code=400, detail="explicit confirmation is required")
+        counts = store.restore_data(context.user_id, payload.data, clock())
+        return {"ok": True, "restored": counts, "live": False}
+
+    @router.get("/api/files")
+    def files(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {"items": store.list_files(context.user_id)}
+
+    @router.post("/api/files", status_code=201)
+    def add_file(payload: FileIn, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        name = payload.name.replace("\\", "/").split("/")[-1].strip()
+        if not name or name != payload.name.strip():
+            raise HTTPException(status_code=422, detail="invalid file name")
+        raw = payload.content.encode("utf-8")
+        if b"\x00" in raw or raw.startswith((b"PK\x03\x04", b"\x1f\x8b", b"Rar!", b"7z\xbc\xaf")):
+            raise HTTPException(status_code=415, detail="archives and binary files are quarantined")
+        try:
+            document_format(name, payload.mime)
+        except DocumentError as exc:
+            raise HTTPException(status_code=415, detail=str(exc)) from exc
+        row = store.add_file(
+            context.user_id, name, payload.mime, payload.content, clock()
+        )
+        return {"item": {key: value for key, value in row.items() if key != "content"}}
+
+    @router.post("/api/files/{file_id}/analyse")
+    def analyse_file(
+        file_id: str, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        row = store.get_file(context.user_id, file_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="file not found")
+        result = analyse_document(file_id, row["name"], row["mime"], row["content"])
+        store.record_event(
+            context.user_id,
+            "file.analysed",
+            {"file_id": file_id, "format": result["format"]},
+            clock(),
+        )
+        return result
+
+    @router.get("/api/files/{file_id}")
+    def get_file(file_id: str, context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        row = store.get_file(context.user_id, file_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="file not found")
+        # JSON encoding keeps file content inert; it is never rendered as HTML.
+        return {"item": row, "data_only": True}
+
+    @router.delete("/api/files/{file_id}")
+    def delete_file(file_id: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        if not store.delete_file(context.user_id, file_id, clock()):
+            raise HTTPException(status_code=404, detail="file not found")
+        return {"ok": True, "deleted": True}
+
+    app.include_router(router)
+    app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="rex-static")
+    return app
+
+
+def get_app():
+    return create_app()
+
+
+__all__ = ["create_app", "get_app"]
