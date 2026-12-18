@@ -849,3 +849,82 @@ code, not a Google-side configuration claim. Synthetic evidence shows local
 fixture targets only, not account state. Live Google writes remain a future
 explicitly approved batch (CHAN-A12/CHAN-A13). Instinct coordinates merges;
 activation remains gated on Ali's explicit approval.
+
+## Completed batch: disabled Telegram durable consent and revocation evidence (owner-bound store design, /stop propagation, duplicate guard hardening)
+
+Simulation only — no bot token, no network, no sending, no database write.
+The store exists as DDL and validated row templates; every runtime output is
+evidence with counters pinned to zero.
+
+- **Owner-bound opt-in/opt-out store design**
+  (`GET /api/channels/telegram/consent/store`): `telegram_consent` DDL with
+  `PRIMARY KEY (chat_id, owner_user_id)` — exactly one consent row per owner
+  per chat, so duplicate opt-ins cannot accumulate — plus the second-level
+  `telegram_processed_updates` dedup table with
+  `PRIMARY KEY (update_id, owner_user_id)` and
+  `INSERT ... ON CONFLICT DO NOTHING`. Command mapping: `/start`→`opted_in`,
+  `/stop`→`opted_out` (both previously documented as "not stored"; this is
+  the storage design). `telegram_consent_row` validates chat/owner ids
+  (bounded, non-blank), allowlisted states (`opted_in`, `opted_out`,
+  `pending_opt_in`), and finite timestamps — every failure raises
+  `TelegramPreparationError` (422 via the route). Everything
+  `designed_not_applied`, `durable_records_written: 0`.
+- **/stop propagation** (`POST /api/channels/telegram/consent/stop`): a
+  six-step chain — command ingest → owner-binding check → consent revocation
+  (`opted_in`→`opted_out`, `revoked_at` fixed clock, store
+  `designed_not_applied`) → pending-outbound suppression (each synthetic
+  message id recorded) → future-send gate (`consent_state must be opted_in
+  to send`) → acknowledgement `not_sent_in_preparation`. Owner-bound: a
+  `sender_user_id` that differs from `owner_user_id` fails closed with 422
+  ("owner-bound revocation"). Counters: `messages_suppressed: n`,
+  `future_sends_blocked: true`, `acknowledgement_sent: false`,
+  `durable_records_written: 0`, `messages_sent: 0`. Blank/oversized ids,
+  >50 pending entries, non-list inputs, and non-finite clocks all raise.
+- **Duplicate guard hardening**
+  (`POST /api/channels/telegram/consent/duplicate-guard`): feeds consent
+  events through the durable-guard design — each unique `update_id` maps to
+  exactly one designed consent write, replays are skipped
+  (`duplicate_writes_suppressed`, ledger reason
+  "update_id already in telegram_processed_updates"), unknown event kinds
+  are rejected without processing, and malformed entries (missing/oversized
+  ids) are rejected in-ledger with `consent_write: 0`. Hardening notes state
+  the delta vs the per-simulation in-memory set in
+  `simulate_update_decisions`: persistence behind primary keys, restart- and
+  worker-safe double-processing impossibility, no second consent write for a
+  replay, and idempotent duplicate `/stop` (consent stays `opted_out`).
+- **Combined evidence** (`GET /api/channels/telegram/consent/evidence`): runs
+  the canonical owner-matched `/stop` (two pending messages) and a five-event
+  sequence (2 unique processed, 2 replays skipped, 1 unknown kind rejected)
+  at a fixed clock; summary carries `stop_propagated: true`,
+  `duplicates_skipped: 2`, `duplicate_writes_suppressed: 2`,
+  `invalid_rejected: 1`, `consent_rows_written: 0`, `messages_sent: 0`,
+  `all_refused_or_simulated: true`. Byte-identical at a fixed clock;
+  `token_read`, `network_enabled`, `sending`, `live` all false (the test
+  suite sets a fake `TELEGRAM_BOT_TOKEN` and asserts it never appears in any
+  response).
+
+Evidence (local Python 3.11 venv, `tests/test_rex_*.py` glob):
+- targeted `tests/test_rex_telegram_durable.py`: **6 passed / 0.59s** (store
+  design DDL/PKs, row validation, /stop chain + owner mismatch + bounds,
+  duplicate ledger + hardening claims, combined evidence determinism,
+  authenticated API with 401/403/422, token never echoed, existing
+  simulate-updates unchanged, no generic send route);
+- Rex suite `tests/test_rex_*.py`: **327 passed / 39.54s** (321 at baseline
+  after PR #24 + 6 new);
+- full repository `pytest -q`: **1714 passed, 10 skipped, 16 deselected,
+  0 failed / 128.39s**;
+- ruff check clean, bandit over `rex/` 0 issues (4 false-positive B105
+  `token_read` keys annotated `# nosec B105`, matching the existing
+  convention in `channels.py`/`whatsapp.py`), `py_compile` clean,
+  `git diff --check` clean.
+
+Not done here (honest limits): no DDL executes and no consent row exists —
+the store is design text plus a row validator, so no real revocation is
+durable today; `/stop` acknowledgement is deliberately unsent, so a real
+user would get no confirmation until activation; the duplicate guard's
+`seen` set is an in-process stand-in for the designed primary key (the
+hardening claim is about the design, enforced only after the migration is
+applied); suppression counts cover the synthetic pending list passed in, not
+a real outbound queue. Live Telegram sending, token provisioning, and the
+consent flow itself remain a future explicitly approved batch. Instinct
+coordinates merges; activation remains gated on Ali's explicit approval.
