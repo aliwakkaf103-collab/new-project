@@ -10,7 +10,7 @@ import math
 from typing import Any
 
 from .scheduling import DEFAULT_TIMEZONE
-from .service import RexService, parse_datetime, parse_reminder
+from .service import RexService, normalise_text, parse_datetime, parse_reminder
 from .store import (
     MAX_REPEAT_MINUTES,
     MAX_TOOL_RESULT_BYTES,
@@ -21,7 +21,10 @@ from .store import (
 )
 
 READ_ONLY_TOOLS = {"memory.search", "file.search", "reminder.parse"}
-WRITE_TOOLS = {"task.create", "goal.create", "goal.complete", "memory.correct"}
+WRITE_TOOLS = {
+    "task.create", "task.complete", "task.reschedule", "reminder.cancel",
+    "goal.create", "goal.complete", "memory.correct",
+}
 TOOL_DEFINITIONS = {
     "memory.search": {
         "title": "البحث في الذاكرة", "kind": "read",
@@ -38,6 +41,18 @@ TOOL_DEFINITIONS = {
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
         "description": "إنشاء مهمة SQLite بعد موافقة تطابق الحمولة تماماً.",
+    },
+    "task.complete": {
+        "title": "إكمال مهمة محلية", "kind": "write",
+        "description": "تعليم مهمة مفتوحة ومملوكة منجزة بعد موافقة تطابق الحمولة تماماً.",
+    },
+    "task.reschedule": {
+        "title": "تأجيل مهمة محلية", "kind": "write",
+        "description": "نقل موعد مهمة مفتوحة ومملوكة بعد موافقة تطابق الحمولة تماماً.",
+    },
+    "reminder.cancel": {
+        "title": "إلغاء تذكير محلي", "kind": "write",
+        "description": "إلغاء تذكير/مهمة مفتوحة ومملوكة بعد موافقة تطابق الحمولة تماماً؛ لا حذف.",
     },
     "goal.create": {
         "title": "إنشاء هدف محلي", "kind": "write",
@@ -72,6 +87,23 @@ def _integer(value: Any, key: str, minimum: int, maximum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
         raise ToolError(f"invalid tool field: {key}")
     return value
+
+
+def _task_selector(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one selector: a known task_id, or a title/query to resolve.
+
+    The model must never invent an id; when it does not know one it proposes
+    the title as the user said it, and resolution (unique open owned task)
+    happens locally before any approval card is created.
+    """
+    keys = set(arguments)
+    if keys == {"task_id"}:
+        return {"task_id": _string(arguments.get("task_id"), "task_id", 180)}
+    if keys == {"title"}:
+        return {"title": _string(arguments.get("title"), "title", 500)}
+    if keys == {"query"}:
+        return {"query": _string(arguments.get("query"), "query", 500)}
+    raise ToolError(f"{tool} needs exactly one of task_id, title, query")
 
 
 def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
@@ -131,6 +163,21 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "position": position,
             "idempotency_key": idempotency_key,
         }
+    if tool in {"task.complete", "reminder.cancel"}:
+        return _task_selector(tool, arguments)
+    if tool == "task.reschedule":
+        allowed = {"task_id", "title", "query", "due_at"}
+        if not set(arguments) <= allowed or "due_at" not in arguments:
+            raise ToolError("invalid task.reschedule arguments")
+        selector = _task_selector(
+            tool, {k: v for k, v in arguments.items() if k != "due_at"})
+        due_at = arguments.get("due_at")
+        if isinstance(due_at, bool) or not isinstance(due_at, (str, int, float)):
+            raise ToolError("invalid task due_at")
+        parsed_due = parse_datetime(due_at, now)
+        if not math.isfinite(parsed_due) or parsed_due <= now:
+            raise ToolError("task.reschedule due_at must be in the future")
+        return {**selector, "due_at": parsed_due}
     if tool == "goal.create":
         allowed = {"title", "description", "target_at"}
         if not set(arguments) <= allowed or "title" not in arguments:
@@ -181,6 +228,44 @@ def tool_catalog() -> list[dict[str, Any]]:
     ]
 
 
+OPEN_TASK_STATUSES = {"pending", "fired"}
+
+
+def resolve_open_task(store: Store, user_id: str,
+                      selector: dict[str, Any]) -> dict[str, Any]:
+    """Resolve a selector to exactly one open owned task, fail closed.
+
+    Missing, foreign, already-finished, or ambiguous (zero or several
+    title matches) selectors raise instead of guessing, so an approval
+    card can never point at the wrong task.
+    """
+    task_id = selector.get("task_id")
+    if task_id:
+        row = store.get_task(user_id, task_id)
+        if row is None:
+            raise ToolError("task not found for this user", "not_found")
+        if row.get("status") not in OPEN_TASK_STATUSES:
+            raise ToolError("task is not open", "not_open")
+        return row
+    wanted = normalise_text(selector.get("title") or selector.get("query") or "")
+    if not wanted:
+        raise ToolError("task selector is empty")
+    open_rows = [
+        row for row in store.list_tasks(user_id)
+        if row.get("status") in OPEN_TASK_STATUSES
+    ]
+    exact = [r for r in open_rows if normalise_text(r.get("title", "")) == wanted]
+    matches = exact or [
+        r for r in open_rows if wanted in normalise_text(r.get("title", ""))
+    ]
+    if len(matches) != 1:
+        raise ToolError(
+            f"task selector matched {len(matches)} open tasks",
+            "ambiguous_task" if matches else "not_found",
+        )
+    return matches[0]
+
+
 def execute_local_tool(
     store: Store,
     user_id: str,
@@ -229,6 +314,21 @@ def execute_local_tool(
             idempotency_key=idempotency_key,
             _manage_transaction=manage_transaction,
         )
+    elif tool in {"task.complete", "task.reschedule", "reminder.cancel"}:
+        row = resolve_open_task(store, user_id, args)
+        changes: dict[str, Any] = {}
+        if tool == "task.complete":
+            changes["status"] = "done"
+        elif tool == "reminder.cancel":
+            changes["status"] = "cancelled"
+        else:
+            changes["due_at"] = args["due_at"]
+        result = store.update_task(
+            user_id, row["id"], now=now,
+            _manage_transaction=manage_transaction, **changes,
+        )
+        if result is None:
+            raise ToolError("task not found for this user", "not_found")
     elif tool == "goal.create":
         result = store.create_goal(
             user_id,
@@ -266,6 +366,7 @@ def execute_local_tool(
 
 
 __all__ = [
-    "READ_ONLY_TOOLS", "TOOL_DEFINITIONS", "WRITE_TOOLS", "ToolError",
-    "execute_local_tool", "normalize_tool_call", "tool_catalog",
+    "OPEN_TASK_STATUSES", "READ_ONLY_TOOLS", "TOOL_DEFINITIONS",
+    "WRITE_TOOLS", "ToolError", "execute_local_tool", "normalize_tool_call",
+    "resolve_open_task", "tool_catalog",
 ]

@@ -408,6 +408,22 @@ class RexService:
                 item["review"]["findings"] = findings + [
                     "memory.correct key not found for this user"]
                 return item, None
+        if tool in {"task.complete", "task.reschedule", "reminder.cancel"}:
+            # Resolve title/query (or verify the id) against this user's
+            # open tasks now, so the approval payload carries the exact
+            # task_id and an ambiguous/missing/finished task is rejected
+            # visibly instead of becoming a dead or wrong approval card.
+            try:
+                from .tools import resolve_open_task
+
+                row = resolve_open_task(self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            reviewed_due_at = normalized.get("due_at")
+            normalized = {"task_id": row["id"]}
+            if tool == "task.reschedule":
+                normalized["due_at"] = reviewed_due_at
         requires_approval = tool in WRITE_TOOLS
         item.update({
             "arguments": normalized,

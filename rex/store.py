@@ -1553,6 +1553,7 @@ class Store:
         priority: int | None = None,
         position: int | None = None,
         now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any] | None:
         now = float(time.time() if now is None else now)
         if status is not None and status not in {"pending", "done", "cancelled"}:
@@ -1561,7 +1562,10 @@ class Store:
             raise StoreError("invalid task title")
         if title is not None:
             title = title.strip()
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval-gated tool executor
+        # keep approval consumption and the task change atomic.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             current = self.db.execute(
                 _TASK_SELECT + " WHERE tasks.id=? AND tasks.user_id=?",
                 (task_id, user_id),
