@@ -29,7 +29,8 @@ READ_ONLY_TOOLS = {
     "brief.schedule", "occurrence.list", "notification.preferences",
     "conversation.preferences", "memory.history", "task.history",
     "goal.history", "longtask.detail", "audit.list",
-    "task.detail", "goal.detail",
+    "task.detail", "goal.detail", "memory.detail", "file.detail",
+    "notification.detail",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -133,6 +134,18 @@ TOOL_DEFINITIONS = {
     "goal.detail": {
         "title": "عرض تفاصيل هدف محلي", "kind": "read",
         "description": "عرض هدف مملوك واحد (عنوان ووصف مقصوص وحالة وتقدّم وموعد)؛ قراءة فقط لا تعدّل ولا تحذف.",
+    },
+    "memory.detail": {
+        "title": "عرض تفاصيل ذاكرة محلية", "kind": "read",
+        "description": "عرض ذاكرة مملوكة واحدة بمفتاحها الدقيق (قيمة مقصوصة وتصنيف ومصدر ومراجعة) دون بيانات وصفية داخلية؛ قراءة فقط لا تصحّح ولا تحذف.",
+    },
+    "file.detail": {
+        "title": "عرض تفاصيل ملف محلي", "kind": "read",
+        "description": "عرض ملف مملوك واحد (اسم ونوع وحجم وحالة سلامة) دون محتوى أو بصمة أو نظرة داخلية؛ قراءة فقط لا تحذف ولا تنزّل.",
+    },
+    "notification.detail": {
+        "title": "عرض تفاصيل إشعار محلي", "kind": "read",
+        "description": "عرض إشعار مملوك واحد بأي حالة (عنوان وموعد وحالة وتاريخ تأجيل محدود) دون مفاتيح داخلية؛ قراءة فقط لا تؤجّل ولا تعلّم مقروءًا.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -369,6 +382,22 @@ def _longtask_selector(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
     raise ToolError(f"{tool} needs exactly one of longtask_id, title, query")
 
 
+def _file_selector(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one selector: known file_id, or name/query as said.
+
+    Same discipline as the other selectors: never an invented id; the
+    name as the user said it resolves locally to one owned file.
+    """
+    keys = set(arguments)
+    if keys == {"file_id"}:
+        return {"file_id": _string(arguments.get("file_id"), "file_id", 180)}
+    if keys == {"name"}:
+        return {"name": _string(arguments.get("name"), "name", 500)}
+    if keys == {"query"}:
+        return {"query": _string(arguments.get("query"), "query", 500)}
+    raise ToolError(f"{tool} needs exactly one of file_id, name, query")
+
+
 def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
     if not isinstance(arguments, dict):
         raise ToolError("tool arguments must be an object")
@@ -496,6 +525,20 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
     if tool == "goal.detail":
         # Read-only detail: one owned goal selector only, any status.
         return _goal_selector(tool, arguments)
+    if tool == "memory.detail":
+        # Read-only detail: exact owned key only. The model can never
+        # name another user or turn a detail read into a correction.
+        if set(arguments) != {"key"}:
+            raise ToolError("memory.detail needs key only")
+        return {"key": _string(arguments.get("key"), "key", 120)}
+    if tool == "file.detail":
+        # Read-only detail: one owned file selector only; content,
+        # hashes, and overviews never leave through a detail read.
+        return _file_selector(tool, arguments)
+    if tool == "notification.detail":
+        # Read-only detail: one owned notification selector only, any
+        # status; never snoozes or marks read.
+        return _notification_selector(tool, arguments)
     if tool == "audit.list":
         # Read-only audit slice: optional event query + bounded limit
         # only. Hashes and raw event data never leave the store.
@@ -1295,6 +1338,30 @@ def resolve_any_longtask(store: Store, user_id: str,
         "known")
 
 
+def _resolve_file(store: Store, user_id: str,
+                  selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one owned file, fail closed on missing/ambiguous."""
+    file_id = selector.get("file_id")
+    if file_id:
+        row = store.get_file(user_id, file_id)
+        if row is None:
+            raise ToolError("file not found for this user", "not_found")
+        return row
+    wanted = normalise_text(selector.get("name") or selector.get("query") or "")
+    if not wanted:
+        raise ToolError("file selector is empty")
+    rows = store.list_files(user_id)
+    exact = [r for r in rows if normalise_text(r.get("name", "")) == wanted]
+    matches = exact or [
+        r for r in rows if wanted in normalise_text(r.get("name", ""))]
+    if len(matches) != 1:
+        raise ToolError(
+            f"file selector matched {len(matches)} owned files",
+            "ambiguous_file" if matches else "not_found",
+        )
+    return matches[0]
+
+
 def execute_local_tool(
     store: Store,
     user_id: str,
@@ -1725,6 +1792,69 @@ def execute_local_tool(
             "created_at": row.get("created_at"),
             "updated_at": row.get("updated_at"),
             "completed_at": row.get("completed_at"),
+            "citation_scope": "owner_only",
+        }
+    elif tool == "memory.detail":
+        # Exact owned key only; value truncated, provenance summary
+        # (category/source/origin/revision) without source turns or
+        # user ids. Missing or foreign keys fail closed.
+        rows = [r for r in store.list_memories(user_id, query=args["key"])
+                if r.get("memory_key") == args["key"]]
+        if len(rows) != 1:
+            raise ToolError("memory not found for this user", "not_found")
+        row = rows[0]
+        value = row.get("value")
+        result = {
+            "memory_key": row["memory_key"],
+            "value": value[:2000] if isinstance(value, str) else None,
+            "value_truncated": isinstance(value, str) and len(value) > 2000,
+            "category": row.get("category"),
+            "person": row.get("person"),
+            "source": row.get("source"),
+            "origin": row.get("origin"),
+            "revision": row.get("revision"),
+            "consent": bool(row.get("consent")),
+            "confirmed_at": row.get("confirmed_at"),
+            "created_at": row.get("created_at"),
+            "updated_at": row.get("updated_at"),
+            "citation_scope": "owner_only",
+        }
+    elif tool == "file.detail":
+        # Metadata projection only: no content, sha256, overview, or
+        # user_id leaves the store through a detail read.
+        row = _resolve_file(store, user_id, args)
+        result = {
+            "id": row["id"], "name": row["name"],
+            "mime": row.get("mime"),
+            "format": row.get("format"),
+            "size_bytes": row.get("size_bytes"),
+            "created_at": row.get("created_at"),
+            "safety_status": row.get("safety_status"),
+            "citation_scope": "owner_only",
+        }
+    elif tool == "notification.detail":
+        # Any status; bounded snooze/read history, no task_id,
+        # occurrence_key, or user_id. Never snoozes or marks read.
+        row = _resolve_notification(
+            store, user_id, args,
+            {"unread", "snoozed", "read", "cancelled"}, "known")
+        history = row.get("history") or []
+        result = {
+            "id": row["id"], "title": row["title"],
+            "status": row["status"],
+            "due_at": row.get("due_at"),
+            "original_due_at": row.get("original_due_at"),
+            "created_at": row.get("created_at"),
+            "read_at": row.get("read_at"),
+            "snoozed_until": row.get("snoozed_until"),
+            "history": [
+                {"action": h.get("action"),
+                 "original_due_at": h.get("original_due_at"),
+                 "due_at": h.get("due_at"),
+                 "created_at": h.get("created_at")}
+                for h in history[-20:] if isinstance(h, dict)
+            ],
+            "history_total": len(history),
             "citation_scope": "owner_only",
         }
     elif tool == "audit.list":
