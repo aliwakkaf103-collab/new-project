@@ -110,13 +110,13 @@ def test_rate_limited_degrades_to_local():
 
 
 def test_proposal_without_local_executor_is_rejected_not_dead_approval():
-    # goal.create is a legitimate model intent, but the local tool
+    # memory.correct is a legitimate model intent, but the local tool
     # catalog has no executor for it yet; creating an approval would
     # promise an execution that can never happen.
     store = StubStore()
     proposal = ToolProposal(
-        tool="goal.create", arguments={"title": "تعلم إنكليزي"},
-        reason_ar="هدف جديد", requires_approval=True)
+        tool="memory.correct", arguments={"value": "تعلم إنكليزي"},
+        reason_ar="تصحيح ذاكرة", requires_approval=True)
     service = RexService(store, clock=lambda: 1000.0,
                          brain=live_brain(proposals=[proposal]))
     # Non-command phrasing: must reach the model fallback, not the
