@@ -46,7 +46,7 @@ WRITE_TOOLS = {
     "memory.review.resolve",
     "notification.snooze", "notification.read",
     "longtask.create", "longtask.pause", "longtask.resume",
-    "longtask.rename",
+    "longtask.rename", "longtask.undo",
     "longtask.cancel", "longtask.advance", "longtask.attach",
     "brief.schedule.set",
     "occurrence.complete", "occurrence.cancel",
@@ -300,6 +300,10 @@ TOOL_DEFINITIONS = {
     "longtask.rename": {
         "title": "إعادة تسمية مهمة طويلة محلية", "kind": "write",
         "description": "تغيير عنوان مهمة طويلة غير منجزة/ملغاة ومملوكة بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت المهمة وترفض اسمًا بلا تغيير، ولا تغيير خطوات أو حالة أو تقدّم.",
+    },
+    "longtask.undo": {
+        "title": "التراجع عن تغيير مهمة طويلة محلية", "kind": "write",
+        "description": "التراجع عن آخر إعادة تسمية أو تغيير حالة (تشغيل/إيقاف مؤقت/إلغاء) على مهمة طويلة مملوكة بعد موافقة تطابق الحمولة تماماً؛ لا يتراجع عن الإنشاء فلا يحذف مهمة، ولا يستعيد محذوفة، ولا يتراجع عن إكمال خطوة قد تكون نفّذت أداة مرفقة.",
     },
     "longtask.pause": {
         "title": "إيقاف مهمة طويلة مؤقتًا", "kind": "write",
@@ -1368,6 +1372,19 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             arguments.get("new_title"), "new_title", 200)}
     if tool in {"longtask.pause", "longtask.resume", "longtask.cancel"}:
         return _longtask_selector(tool, arguments)
+    if tool == "longtask.undo":
+        # Proposal form is one selector only: the model never names a
+        # history row. Local review resolves the long task and pins
+        # the exact history_id it would undo into the approval
+        # payload; that normalized form is re-validated here.
+        if set(arguments) == {"longtask_id", "history_id"}:
+            return {
+                "longtask_id": _string(
+                    arguments.get("longtask_id"), "longtask_id", 180),
+                "history_id": _integer(
+                    arguments.get("history_id"), "history_id", 1, 10**18),
+            }
+        return _longtask_selector(tool, arguments)
     if tool == "longtask.advance":
         # Proposal form is one selector only: the model never names a
         # step. Local review resolves the running task and pins its
@@ -1853,6 +1870,23 @@ def resolve_any_longtask(store: Store, user_id: str,
         {"pending", "running", "paused", "interrupted",
          "completed", "cancelled"},
         "known")
+
+
+def resolve_undoable_longtask(store: Store, user_id: str,
+                              selector: dict[str, Any]) -> dict[str, Any]:
+    """One owned long task (any status) with a pinned undoable change.
+
+    Returns {"longtask": row, "undo": peek} where peek pins the
+    exact history_id/action review saw. No undoable change --
+    including a task whose latest change is its creation, whose
+    undo would delete it, or a completed step, whose attached
+    tool may have run -- raises instead of a destructive card.
+    """
+    row = resolve_any_longtask(store, user_id, selector)
+    peek = store.peek_long_task_undo(user_id, row["id"])
+    if peek is None:
+        raise ToolError("long task has no undoable change", "no_undo")
+    return {"longtask": row, "undo": peek}
 
 
 def resolve_deletable_longtask(store: Store, user_id: str,
@@ -3264,6 +3298,27 @@ def execute_local_tool(
             "status": item.get("status"),
             "progress": item.get("progress"),
             "target_at": item.get("target_at"),
+            "undone": True, "undone_action": undone.get("action"),
+        }
+    elif tool == "longtask.undo":
+        # Execution requires the review-pinned form: a bare selector
+        # has no pinned change, so it can never guess what to undo.
+        if "history_id" not in args:
+            raise ToolError(
+                "longtask.undo needs a review-pinned history_id",
+                "no_undo")
+        undone = store.undo_long_task(
+            user_id, args["longtask_id"], now=now,
+            expected_history_id=args["history_id"],
+            _manage_transaction=manage_transaction,
+        )
+        item = undone.get("item") or {}
+        result = {
+            "id": item.get("id"), "title": item.get("title"),
+            "status": item.get("status"),
+            "current_step": item.get("current_step", 0),
+            "total_steps": item.get("total_steps", 0),
+            "progress": item.get("progress", 0),
             "undone": True, "undone_action": undone.get("action"),
         }
     elif tool == "memory.undo":

@@ -846,6 +846,29 @@ class RexService:
                 "goal_id": resolved["goal"]["id"],
                 "history_id": resolved["undo"]["history_id"],
             }
+        if tool == "longtask.undo":
+            # Resolve the selector to one owned long task and pin the
+            # exact history change the card would undo. A task with
+            # no undoable change (creation, deletion, completed
+            # step) is rejected visibly instead of a dead card.
+            try:
+                from .tools import resolve_undoable_longtask
+
+                resolved = resolve_undoable_longtask(
+                    self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                "longtask.undo undoes "
+                + str(resolved["undo"].get("action"))
+                + f" current status={resolved['longtask'].get('status')} "
+                + f"step={resolved['longtask'].get('current_step', 0)}/"
+                + f"{resolved['longtask'].get('total_steps', 0)}"]
+            normalized = {
+                "longtask_id": resolved["longtask"]["id"],
+                "history_id": resolved["undo"]["history_id"],
+            }
         if tool == "memory.undo":
             # Pin the exact correction history row for this key; a key
             # with no undoable correction is rejected visibly, and no

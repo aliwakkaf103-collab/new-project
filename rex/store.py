@@ -57,6 +57,12 @@ UNDOABLE_TASK_ACTIONS = {
 # would delete the goal), never "deleted" (no resurrection), and
 # never "undone" itself (no redo through the undo path).
 UNDOABLE_GOAL_ACTIONS = {"updated", "completed", "archived", "reopened"}
+# Long-task changes longtask.undo may reverse: rename and status
+# transitions only. Never "created" (undoing it would delete the
+# task), never "deleted" (no resurrection), never step completion
+# (an attached tool may have run; its effects cannot be un-run),
+# never "interrupted" (system recovery) and never "undone" itself.
+UNDOABLE_LONG_TASK_ACTIONS = {"renamed", "running", "paused", "cancelled"}
 SNOOZE_OPTIONS = (5, 15, 30, 60)
 MAX_FILES_PER_USER = 1000
 MAX_USER_FILE_BYTES = 50 * 1024 * 1024
@@ -3750,6 +3756,139 @@ class Store:
             )
         return self._long_task_dict(updated)
 
+    def _long_task_undo_candidate(self, user_id: str, task_id: str):
+        """(history_row, before, after) for the latest long-task change.
+
+        Fail-closed shared gate for peek/undo: only the latest row,
+        only an undoable action, both snapshots present and valid,
+        the task still exists for this user, its current snapshot
+        still equals the after snapshot, and the change was not a
+        no-op. Returns None when any condition fails. Caller holds
+        the lock.
+        """
+        row = self.db.execute(
+            """
+            SELECT * FROM long_task_history
+            WHERE user_id=? AND long_task_id=? ORDER BY id DESC LIMIT 1
+            """,
+            (user_id, task_id),
+        ).fetchone()
+        if row is None or row["action"] not in UNDOABLE_LONG_TASK_ACTIONS:
+            return None
+        try:
+            before = json.loads(row["before_snapshot"]) \
+                if row["before_snapshot"] else None
+            after = json.loads(row["after_snapshot"]) \
+                if row["after_snapshot"] else None
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            return None
+        current_row = self.db.execute(
+            "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
+            (task_id, user_id),
+        ).fetchone()
+        if current_row is None:
+            return None
+        current = self._long_task_snapshot(current_row)
+        fields = ("title", "status", "current_step", "total_steps")
+        if any(current.get(f) != after.get(f) for f in fields):
+            return None
+        if all(before.get(f) == after.get(f) for f in fields):
+            return None
+        title = before.get("title")
+        step = before.get("current_step")
+        if (
+            not isinstance(title, str) or not title.strip()
+            or len(title) > 200
+            or before.get("status") not in LONG_TASK_STATUSES
+            or before.get("status") == "completed"
+            or isinstance(step, bool) or not isinstance(step, int)
+            or not 0 <= step <= current["total_steps"]
+            or before.get("total_steps") != current["total_steps"]
+        ):
+            return None
+        return row, before, after
+
+    def peek_long_task_undo(
+        self, user_id: str, task_id: str
+    ) -> dict[str, Any] | None:
+        """The undoable long-task change, or None (fail closed).
+
+        Same conditions ``undo_long_task`` enforces, checked early
+        so local review never makes a dead or destructive card.
+        Metadata only: no snapshots leave the store.
+        """
+        with self.lock:
+            candidate = self._long_task_undo_candidate(user_id, task_id)
+            if candidate is None:
+                return None
+            row = candidate[0]
+            return {"history_id": int(row["id"]), "action": row["action"],
+                    "created_at": row["created_at"]}
+
+    def undo_long_task(
+        self, user_id: str, task_id: str, now: float | None = None,
+        *, expected_history_id: int | None = None,
+        _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        """Undo only the latest rename/status change, pinned by id.
+
+        A newer change after the approval card, a creation,
+        deletion, step completion or undo as the latest row, or a
+        task whose current snapshot no longer matches the recorded
+        after snapshot all fail closed. Steps and attached tools
+        are untouched; the reversal is recorded as an "undone"
+        history row.
+        """
+        now = float(time.time() if now is None else now)
+        # _manage_transaction=False lets an approval executor undo
+        # inside the approval-consumption transaction.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            candidate = self._long_task_undo_candidate(user_id, task_id)
+            if candidate is None:
+                raise LongTaskError("no undo is available", "no_undo")
+            row, before, _after = candidate
+            if expected_history_id is not None \
+                    and int(row["id"]) != expected_history_id:
+                raise LongTaskError(
+                    "long task changed; undo is unavailable", "conflict")
+            current_row = self.db.execute(
+                "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
+                (task_id, user_id),
+            ).fetchone()
+            # Before-status is never completed (see candidate gate),
+            # so completed_at always clears; started_at is kept as
+            # honest provenance that the task did run.
+            self.db.execute(
+                """
+                UPDATE long_tasks SET title=?,status=?,current_step=?,
+                    updated_at=?,completed_at=NULL
+                WHERE id=? AND user_id=?
+                """,
+                (
+                    before["title"], before["status"],
+                    before["current_step"], now, task_id, user_id,
+                ),
+            )
+            restored_row = self.db.execute(
+                "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
+                (task_id, user_id),
+            ).fetchone()
+            self._record_long_task_history(
+                user_id, task_id, "undone",
+                self._long_task_snapshot(current_row),
+                self._long_task_snapshot(restored_row), now,
+            )
+            self._audit_locked(
+                user_id, "long_task.undone",
+                {"long_task_id": task_id, "history_id": int(row["id"])},
+                now,
+            )
+            return {"item": self._long_task_dict(restored_row),
+                    "undone": True, "action": row["action"]}
+
     def delete_long_task(self, user_id: str, task_id: str,
                          now: float | None = None,
                          _manage_transaction: bool = True) -> bool:
@@ -6185,7 +6324,7 @@ class Store:
         if action not in {
             "created", "running", "paused", "cancelled",
             "interrupted", "step_completed", "completed",
-            "renamed", "deleted",
+            "renamed", "deleted", "undone",
         }:
             raise StoreError("invalid long-task history action")
         return {
