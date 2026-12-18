@@ -1,0 +1,270 @@
+"""Rex V1 live free-model brain adapter (portable, dependency-light).
+
+Design rules (non-negotiable):
+- Free models only. Zero-spend hard guard rejects any model/endpoint not on
+  the explicit free allowlist, and any paid-fallback flag.
+- Privacy classes: public may go to an allowlisted free provider; private
+  and sensitive never leave the device unless the provider's retention is
+  confirmed (zero-retention / no-training) AND the caller opts in.
+- The model can only *propose* allowlisted local tools. It never executes.
+  Write proposals always require human approval through Rex's existing
+  approval flow (canonical payload fingerprint, 15-minute expiry).
+- 429 is a hard stop for that provider in this call: no retry, no key
+  rotation, no quota bypass. Honest degradation to local_mock.
+- No credential -> honest local_mock degradation, never a fake live answer.
+
+Transport is injected (callable) so tests run offline with mocks and Rex can
+wire its own HTTP client / secure credential injection later. This module
+holds no secrets and performs no network I/O by itself.
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Callable, Optional
+
+# --- Free allowlist -------------------------------------------------------
+# Only these (provider, model) pairs may ever be called. Anything else is
+# rejected by the zero-spend guard, including paid tiers of the same model.
+FREE_MODELS: dict[str, dict[str, Any]] = {
+    "groq": {
+        "endpoint": "https://api.groq.com/openai/v1/chat/completions",
+        "models": ("openai/gpt-oss-120b", "qwen/qwen3.8-27b"),
+        # Groq Global Zero Data Retention was enabled on the project account
+        # (verified 2026-12-17). Retention confirmation is per-account, so the
+        # caller must still pass retention_confirmed=True explicitly.
+        "retention_confirmable": True,
+    },
+}
+PRIMARY = ("groq", "openai/gpt-oss-120b")
+FALLBACK = ("groq", "qwen/qwen3.8-27b")
+
+PAID_MARKERS = ("paid", "pro", "premium", "turbo-paid", ":paid", "billing")
+
+
+class PrivacyClass(Enum):
+    PUBLIC = "public"
+    PRIVATE = "private"
+    SENSITIVE = "sensitive"
+
+
+# Allowlisted local tools the model may propose (mirrors developer rex/tools.py
+# boundary: read tools + approval-gated writes; no shell/network/arbitrary path).
+READ_TOOLS = frozenset({"memory.search", "file.search", "reminder.parse",
+                        "task.list", "goal.list", "brief.local"})
+WRITE_TOOLS = frozenset({"task.create", "goal.complete", "memory.correct",
+                         "reminder.create"})
+FORBIDDEN_TOOLS = frozenset({"payment", "shell", "network.fetch", "email.send",
+                             "file.delete", "account.link", "publish"})
+
+SYRIAN_SYSTEM_PROMPT = """أنت ريكس، مساعد شخصي بيحكي عربي سوري طبيعي وقريب من المستخدم.
+- جاوب باللهجة السورية الخفيفة، واضحة ومهذبة، بدون فصحى جامدة وبدون مبالغة.
+- افهم النفي والتصحيح: إذا قال المستخدم «مو هيك» أو «لا، قصدي...» صحّح فهمك فورًا ولا تكرر الخطأ.
+- إذا الطلب غامض، اسأل سؤال توضيحي واحد قصير بدل ما تخمّن.
+- لا تدّعي إنك نفّذت شي ما نفّذته. الأدوات بتقترحها بس، والتنفيذ بعد موافقة المستخدم.
+- الدفع والمشتريات ممنوعة تمامًا: إذا انطلب دفع، ارفض بوضوح واقترح بديل مجاني أو التحضير لحد نقطة الموافقة.
+- ذاكرة المستخدم قابلة للتصحيح والحذف؛ إذا صحّح معلومة، أكّد التصحيح ولا ترجع للقديمة.
+- إذا ما بتعرف أو المعلومة ناقصة، قول هيك بصراحة بدل الاختراع.
+لما تقترح أداة، اكتبها بسطر JSON واحد بهالشكل:
+{"tool_proposal": {"tool": "<name>", "arguments": {...}, "reason_ar": "<سبب قصير>"}}
+الأدوات المسموحة للقراءة: memory.search, file.search, reminder.parse, task.list, goal.list, brief.local
+أدوات الكتابة (بدها موافقة): task.create, goal.complete, memory.correct, reminder.create
+ممنوع تقترح دفع أو إرسال أو حذف أو نشر أو ربط حسابات."""
+
+
+class ZeroSpendViolation(Exception):
+    pass
+
+
+class PrivacyViolation(Exception):
+    pass
+
+
+@dataclass
+class ToolProposal:
+    tool: str
+    arguments: dict[str, Any]
+    reason_ar: str = ""
+    requires_approval: bool = True
+    executable_by_model: bool = False  # always False: model never executes
+
+
+@dataclass
+class BrainResponse:
+    text: str
+    mode: str  # "live_free" | "local_mock"
+    live: bool
+    provider: Optional[str] = None
+    model: Optional[str] = None
+    proposals: list[ToolProposal] = field(default_factory=list)
+    degradation_reason: Optional[str] = None
+    retry_after_seconds: Optional[float] = None
+
+
+# Transport: (endpoint, headers, payload, timeout) -> (status, headers, json)
+Transport = Callable[[str, dict, dict, float], tuple[int, dict, dict]]
+
+
+def assert_zero_spend(provider: str, model: str, endpoint: str,
+                      allow_paid_fallback: bool = False) -> None:
+    if allow_paid_fallback:
+        raise ZeroSpendViolation("paid fallback is forbidden (zero-spend)")
+    spec = FREE_MODELS.get(provider)
+    if spec is None:
+        raise ZeroSpendViolation(f"provider not on free allowlist: {provider}")
+    if model not in spec["models"]:
+        raise ZeroSpendViolation(f"model not on free allowlist: {provider}/{model}")
+    if endpoint != spec["endpoint"]:
+        raise ZeroSpendViolation(f"endpoint not allowlisted: {endpoint}")
+    lowered = model.lower()
+    if any(m in lowered for m in PAID_MARKERS):
+        raise ZeroSpendViolation(f"paid marker in model name: {model}")
+
+
+def assert_privacy(privacy: PrivacyClass, provider: str,
+                   retention_confirmed: bool, caller_opt_in: bool) -> None:
+    if privacy is PrivacyClass.PUBLIC:
+        return
+    spec = FREE_MODELS.get(provider, {})
+    if not (spec.get("retention_confirmable") and retention_confirmed
+            and caller_opt_in):
+        raise PrivacyViolation(
+            f"{privacy.value} data must not go to {provider} without confirmed "
+            "zero-retention and explicit caller opt-in")
+
+
+def _extract_json_objects(text: str) -> list[str]:
+    """Balanced-brace extraction of JSON objects containing tool_proposal."""
+    out, i = [], 0
+    while True:
+        start = text.find('{"tool_proposal"', i)
+        if start < 0:
+            start = text.find('{ "tool_proposal"', i)
+        if start < 0:
+            return out
+        depth, in_str, esc = 0, False, False
+        for j in range(start, len(text)):
+            ch = text[j]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    out.append(text[start:j + 1])
+                    i = j + 1
+                    break
+        else:
+            return out
+
+
+def parse_tool_proposals(text: str) -> tuple[str, list[ToolProposal]]:
+    """Extract proposals; drop anything not allowlisted. Never executes."""
+    proposals: list[ToolProposal] = []
+    clean = text
+    for match in _extract_json_objects(text):
+        try:
+            data = json.loads(match)
+            raw = data["tool_proposal"]
+            tool = str(raw["tool"]).strip()
+            args = raw.get("arguments") or {}
+            if not isinstance(args, dict):
+                continue
+        except (ValueError, KeyError, TypeError):
+            continue
+        if tool in FORBIDDEN_TOOLS or (tool not in READ_TOOLS
+                                       and tool not in WRITE_TOOLS):
+            continue  # silently drop non-allowlisted proposals
+        proposals.append(ToolProposal(
+            tool=tool, arguments=args,
+            reason_ar=str(raw.get("reason_ar", ""))[:200],
+            requires_approval=tool in WRITE_TOOLS,
+            executable_by_model=False))
+        clean = clean.replace(match, "").strip()
+    return clean, proposals
+
+
+def _degrade(reason: str, retry_after: Optional[float] = None) -> BrainResponse:
+    return BrainResponse(
+        text="حاليًا عم جاوب محليًا بدون نموذج حي، فجوابي محدود. "
+             "جرّب أوامر الذاكرة والمهام والتذكيرات المحلية.",
+        mode="local_mock", live=False, degradation_reason=reason,
+        retry_after_seconds=retry_after)
+
+
+class RexModelBrain:
+    def __init__(self, transport: Optional[Transport] = None,
+                 credential: Optional[str] = None,
+                 retention_confirmed: bool = False,
+                 timeout_seconds: float = 30.0,
+                 max_tokens: int = 512):
+        self.transport = transport
+        self._credential = credential  # injected via secure store; never logged
+        self.retention_confirmed = retention_confirmed
+        self.timeout_seconds = timeout_seconds
+        self.max_tokens = max_tokens
+        self._rate_limited_until: dict[str, float] = {}
+
+    def chat(self, user_text: str, privacy: PrivacyClass = PrivacyClass.PRIVATE,
+             caller_opt_in_private: bool = False,
+             context_messages: Optional[list[dict]] = None) -> BrainResponse:
+        if not self._credential or self.transport is None:
+            return _degrade("no_credential")
+        last_reason = "unavailable"
+        for provider, model in (PRIMARY, FALLBACK):
+            endpoint = FREE_MODELS[provider]["endpoint"]
+            assert_zero_spend(provider, model, endpoint)
+            try:
+                assert_privacy(privacy, provider, self.retention_confirmed,
+                               caller_opt_in_private)
+            except PrivacyViolation:
+                return _degrade("privacy_blocked")
+            if time.time() < self._rate_limited_until.get(provider, 0):
+                return _degrade("rate_limited",
+                                self._rate_limited_until[provider] - time.time())
+            messages = [{"role": "system", "content": SYRIAN_SYSTEM_PROMPT}]
+            messages += (context_messages or [])[-10:]
+            messages.append({"role": "user", "content": user_text})
+            payload = {"model": model, "messages": messages,
+                       "max_tokens": self.max_tokens, "temperature": 0.3}
+            headers = {"Authorization": f"Bearer {self._credential}",
+                       "Content-Type": "application/json",
+                       "User-Agent": "Rex-V1-FreeModel/1.0"}
+            try:
+                status, resp_headers, body = self.transport(
+                    endpoint, headers, payload, self.timeout_seconds)
+            except TimeoutError:
+                last_reason = "timeout"
+                continue
+            except OSError:
+                last_reason = "network_error"
+                continue
+            if status == 429:
+                retry = float(resp_headers.get("Retry-After", 60) or 60)
+                self._rate_limited_until[provider] = time.time() + retry
+                # Hard stop: no retry, no alternate key, no quota bypass.
+                return _degrade("rate_limited_429", retry)
+            if status != 200:
+                last_reason = f"http_{status}"
+                continue
+            try:
+                content = body["choices"][0]["message"]["content"] or ""
+            except (KeyError, IndexError, TypeError):
+                last_reason = "malformed_response"
+                continue
+            clean, proposals = parse_tool_proposals(content)
+            return BrainResponse(text=clean, mode="live_free", live=True,
+                                 provider=provider, model=model,
+                                 proposals=proposals)
+        return _degrade(last_reason)
