@@ -34,7 +34,8 @@ WRITE_TOOLS = {
     "goal.reopen", "goal.update", "memory.correct",
     "memory.remember", "memory.forget",
     "notification.snooze", "notification.read",
-    "longtask.pause", "longtask.resume", "longtask.cancel",
+    "longtask.create", "longtask.pause", "longtask.resume",
+    "longtask.cancel",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -152,6 +153,10 @@ TOOL_DEFINITIONS = {
     "notification.read": {
         "title": "تعليم إشعار مقروءًا", "kind": "write",
         "description": "تعليم إشعار غير مقروء ومملوك مقروءًا بعد موافقة تطابق الحمولة تماماً؛ لا حذف.",
+    },
+    "longtask.create": {
+        "title": "إنشاء مهمة طويلة محلية", "kind": "write",
+        "description": "إنشاء مهمة طويلة معلّقة (pending) بعنوان و1-20 خطوة نصية بعد موافقة تطابق الحمولة تماماً؛ الإنشاء لا يبدأ ولا ينفّذ أي خطوة.",
     },
     "longtask.pause": {
         "title": "إيقاف مهمة طويلة مؤقتًا", "kind": "write",
@@ -581,6 +586,20 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         return {**selector, "minutes": minutes}
     if tool == "notification.read":
         return _notification_selector(tool, arguments)
+    if tool == "longtask.create":
+        # Exactly a title and the step texts the user stated: 1-20
+        # bounded steps, mirroring the store limits so an approved
+        # card can always execute. No status/id/tool attachments from
+        # the model -- creation is pending-only and runs nothing.
+        if set(arguments) != {"title", "steps"}:
+            raise ToolError("longtask.create needs only title and steps")
+        steps = arguments.get("steps")
+        if not isinstance(steps, list) or not 1 <= len(steps) <= 20:
+            raise ToolError("longtask.create needs 1 to 20 steps")
+        return {
+            "title": _string(arguments.get("title"), "title", 200),
+            "steps": [_string(step, "step", 200) for step in steps],
+        }
     if tool in {"longtask.pause", "longtask.resume", "longtask.cancel"}:
         return _longtask_selector(tool, arguments)
     raise ToolError("unknown local tool", "unknown_tool")
@@ -1181,6 +1200,22 @@ def execute_local_tool(
             "id": updated["id"], "title": updated["title"],
             "status": updated["status"], "due_at": updated["due_at"],
             "snoozed_until": updated.get("snoozed_until"),
+        }
+    elif tool == "longtask.create":
+        # Pending only: approval creates the plan, it never starts or
+        # advances it. _manage_transaction keeps creation atomic with
+        # approval consumption; the projection omits the step texts.
+        created = store.create_long_task(
+            user_id, args["title"], args["steps"], now=now,
+            _manage_transaction=manage_transaction,
+        )
+        result = {
+            "id": created["id"], "title": created["title"],
+            "status": created["status"],
+            "current_step": created.get("current_step", 0),
+            "total_steps": created.get(
+                "total_steps", len(created.get("steps", []))),
+            "progress": created.get("progress", 0),
         }
     elif tool in {"longtask.pause", "longtask.resume", "longtask.cancel"}:
         # Re-resolve at execution: state may have changed after the

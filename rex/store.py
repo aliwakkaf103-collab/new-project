@@ -2812,7 +2812,8 @@ class Store:
         return result
 
     def create_long_task(
-        self, user_id: str, title: str, steps: list[str], now: float | None = None
+        self, user_id: str, title: str, steps: list[str],
+        now: float | None = None, _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         now = time.time() if now is None else now
         if not title or len(title) > 200:
@@ -2824,7 +2825,10 @@ class Store:
         ):
             raise StoreError("long tasks need 1 to 20 non-empty text steps")
         task_id = _new_id()
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor create
+        # the long task inside the approval-consumption transaction.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             self.db.execute(
                 """
                 INSERT INTO long_tasks(
