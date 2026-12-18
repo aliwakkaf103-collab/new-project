@@ -153,6 +153,18 @@ Evidence: the focused creation/conversion/document/portability/security set pass
 
 Limits: conversion is structural, not semantic; semantic preservation is explicitly `not_assessed`. JSON-to-CSV accepts only arrays of rows/objects or the converter's row envelope. Office/PDF conversion, translation, OCR, and external upload remain unimplemented.
 
+## Completed batch C3: bounded cited document comparison
+
+Implemented and tested together:
+
+1. Added deterministic exact-segment comparison for two owned inert documents, with source hashes, formats, segment counts, and page/line/cell locators where available.
+2. Comparison returns bounded quotes (500 characters per side), at most 200 changes by default/request limit, explicit change counts, and truncation metadata. It does not claim semantic equivalence, translation, or entailment.
+3. `POST /api/documents/compare` requires CSRF and owner access to both files, records only IDs/hashes/counts in audit, and performs no external action or persistent comparison archive.
+
+Evidence: the focused creation/conversion/comparison/document/portability/security set passed **32 tests**; the complete Rex suite passed **218 tests**; the full repository run passed **1605 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: comparison is an exact structural diff, not semantic analysis. It does not persist a comparison report, provide OCR, perform semantic/vector ranking, or enable folder sharing/external upload. C1–C3 are complete for the declared bounded text workflows; binary/office/PDF creation and conversion remain outside scope.
+
 ## Completed batch: task and reminder lifecycle (schema v6)
 
 Implemented and focused-tested together:
@@ -255,7 +267,7 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 - OCR for image-only/scanned PDFs, semantic/vector ranking, folder sharing, and a persistent encrypted search index are not implemented. Search extracts from the owned source on demand. SQLite/JSON storage is plaintext by default; optional SQLCipher/AES-256-GCM requires an explicit high-entropy environment key and offline migration for an existing database, and legacy plaintext backups are not retroactively encrypted.
 - Multipart upload endpoints and production malware scanning/quarantine review remain outside the bounded JSON/base64 intake path. C1 adds optional expiring extracted-text retention; raw source files remain until explicit deletion.
 - Summary focus/output-language controls and translation are not implemented; contradiction detection is a conservative numeric-label heuristic, not a general semantic entailment check.
-- C1 editable creation (CAP-A-038) and C2 bounded text conversion (CAP-A-039) are complete. Document comparison (CAP-A-040) remains the next C boundary; binary/office/PDF conversion is intentionally unsupported.
+- C1 editable creation (CAP-A-038), C2 bounded text conversion (CAP-A-039), and C3 exact cited comparison (CAP-A-040) are complete for the declared text workflows. Binary/office/PDF creation/conversion, OCR, semantic ranking, sharing, and persistent comparison archives remain outside scope.
 
 ### D — Conversation and personalization
 

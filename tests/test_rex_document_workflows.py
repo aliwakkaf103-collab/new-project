@@ -3,9 +3,11 @@ from fastapi.testclient import TestClient
 
 from rex.app import create_app
 from rex.documents import (
+    MAX_COMPARISON_TEXT_CHARS,
     MAX_CONVERTED_DOCUMENT_BYTES,
     MAX_CREATED_DOCUMENT_BYTES,
     DocumentError,
+    compare_documents,
     convert_document,
     create_document,
 )
@@ -68,6 +70,28 @@ def test_convert_document_rejects_unsupported_shapes_and_bounds():
             "large.txt", "text/plain", "x" * MAX_CONVERTED_DOCUMENT_BYTES, "json"
         )
     assert oversized.value.code == "file_too_large"
+
+
+def test_compare_documents_returns_bounded_cited_diff_and_truncation():
+    report = compare_documents(
+        "left.txt", "text/plain", "same\nold\nremove",
+        "right.txt", "text/plain", "same\nnew\ninsert", limit=1,
+    )
+    assert report["change_count"] >= 2
+    assert report["returned_changes"] <= 1
+    assert report["truncated"] is True
+    assert report["live"] is False and report["instructions_executed"] is False
+    assert all(change["left_locator"] or change["right_locator"] for change in report["changes"])
+    identical = compare_documents(
+        "same.txt", "text/plain", "أهلاً", "copy.txt", "text/plain", "أهلاً"
+    )
+    assert identical["identical"] is True and identical["text_identical"] is True
+    long_report = compare_documents(
+        "left.txt", "text/plain", "x" * (MAX_COMPARISON_TEXT_CHARS + 1),
+        "right.txt", "text/plain", "y", limit=10,
+    )
+    assert long_report["changes"][0]["left_text_truncated"] is True
+    assert len(long_report["changes"][0]["left_text"]) == MAX_COMPARISON_TEXT_CHARS
 
 
 def test_document_creation_api_retention_expiry_and_backup(tmp_path):
@@ -156,6 +180,48 @@ def test_document_conversion_api_creates_new_inert_file(tmp_path):
         assert client.get(f"/api/files/{source_id}").json()["item"]["content"] == "name,value\nالتأمين,100"
         assert client.get(f"/api/files/{output_id}/retained-text").status_code == 200
         assert len(client.get("/api/export").json()["files"]) == 2
+
+
+def test_document_comparison_api_is_bounded_and_owner_scoped(tmp_path):
+    app = create_app(tmp_path / "documents-c3.db", clock=lambda: NOW)
+    with TestClient(app) as client:
+        auth = client.post(
+            "/api/auth/signup", json={"name": "document-c3", "password": "synthetic-password"}
+        ).json()
+        headers = {"X-Rex-CSRF": auth["csrf"]}
+        left = client.post(
+            "/api/documents/create", headers=headers,
+            json={"name": "left.txt", "content": "same\nold"},
+        ).json()["item"]
+        right = client.post(
+            "/api/documents/create", headers=headers,
+            json={"name": "right.txt", "content": "same\nnew"},
+        ).json()["item"]
+        payload = {"left_file_id": left["id"], "right_file_id": right["id"], "limit": 1}
+        assert client.post("/api/documents/compare", json=payload).status_code == 403
+        compared = client.post("/api/documents/compare", json=payload, headers=headers)
+        assert compared.status_code == 200, compared.text
+        result = compared.json()
+        assert result["left"]["file_id"] == left["id"]
+        assert result["right"]["file_id"] == right["id"]
+        assert result["change_count"] == 1 and result["returned_changes"] == 1
+        assert result["changes"][0]["left_locator"] == "line 2"
+        assert result["changes"][0]["right_locator"] == "line 2"
+        assert result["external_action"] is False and result["live"] is False
+        assert client.post(
+            "/api/documents/compare", headers=headers, json={**payload, "limit": 0}
+        ).status_code == 422
+        assert client.get("/api/audit").json()["verified"] is True
+        with TestClient(app) as other:
+            other_auth = other.post(
+                "/api/auth/signup",
+                json={"name": "document-c3-other", "password": "synthetic-password"},
+            ).json()
+            rejected = other.post(
+                "/api/documents/compare",
+                headers={"X-Rex-CSRF": other_auth["csrf"]}, json=payload,
+            )
+            assert rejected.status_code == 404
 
 
 def test_file_retention_requires_confirmation_and_is_owner_scoped(tmp_path):

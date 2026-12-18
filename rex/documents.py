@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import binascii
 import csv
+import difflib
 import hashlib
 import io
 import json
@@ -57,6 +58,8 @@ MAX_CONVERTED_DOCUMENT_BYTES = 1024 * 1024
 DEFAULT_FILE_RETENTION_SECONDS = 7 * 24 * 60 * 60
 MAX_FILE_RETENTION_SECONDS = 365 * 24 * 60 * 60
 MAX_RETAINED_EXTRACTED_CHARS = 200_000
+MAX_COMPARISON_CHANGES = 200
+MAX_COMPARISON_TEXT_CHARS = 500
 EDITABLE_FORMATS = {"text", "markdown", "csv", "json"}
 FORMAT_MIME = {
     "text": "text/plain",
@@ -652,6 +655,93 @@ def convert_document(
     return result
 
 
+def _comparison_change(
+    operation: str, left: dict[str, Any] | None, right: dict[str, Any] | None
+) -> dict[str, Any]:
+    change: dict[str, Any] = {"operation": operation}
+    for prefix, segment in (("left", left), ("right", right)):
+        if segment is None:
+            change[f"{prefix}_locator"] = None
+            change[f"{prefix}_text"] = None
+            change[f"{prefix}_text_truncated"] = False
+            continue
+        text = str(segment.get("text", ""))
+        change[f"{prefix}_locator"] = segment.get("locator")
+        change[f"{prefix}_text"] = text[:MAX_COMPARISON_TEXT_CHARS]
+        change[f"{prefix}_text_truncated"] = len(text) > MAX_COMPARISON_TEXT_CHARS
+    return change
+
+
+def compare_documents(
+    left_name: str, left_mime: str, left_content: str | bytes,
+    right_name: str, right_mime: str, right_content: str | bytes, *,
+    left_content_encoding: str = "utf8", right_content_encoding: str = "utf8",
+    limit: int = 100, left_file_id: str | None = None, right_file_id: str | None = None,
+) -> dict[str, Any]:
+    """Return a bounded exact segment diff with citations and no semantic claims."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_COMPARISON_CHANGES:
+        raise DocumentError("invalid comparison limit", "invalid_comparison_limit")
+    left_id = left_file_id or "left"
+    right_id = right_file_id or "right"
+    left = extract_document(
+        left_id, left_name, left_mime, left_content, content_encoding=left_content_encoding
+    )
+    right = extract_document(
+        right_id, right_name, right_mime, right_content, content_encoding=right_content_encoding
+    )
+    left_segments = left["segments"]
+    right_segments = right["segments"]
+    left_texts = [str(segment.get("text", "")) for segment in left_segments]
+    right_texts = [str(segment.get("text", "")) for segment in right_segments]
+    matcher = difflib.SequenceMatcher(None, left_texts, right_texts, autojunk=False)
+    changes: list[dict[str, Any]] = []
+    change_count = 0
+    equal_count = 0
+    for tag, left_start, left_end, right_start, right_end in matcher.get_opcodes():
+        if tag == "equal":
+            equal_count += left_end - left_start
+            continue
+        pair_count = max(left_end - left_start, right_end - right_start)
+        for offset in range(pair_count):
+            left_index = left_start + offset if left_start + offset < left_end else None
+            right_index = right_start + offset if right_start + offset < right_end else None
+            left_segment = left_segments[left_index] if left_index is not None else None
+            right_segment = right_segments[right_index] if right_index is not None else None
+            operation = (
+                "replace" if left_segment is not None and right_segment is not None
+                else "delete" if left_segment is not None else "insert"
+            )
+            change_count += 1
+            if len(changes) < limit:
+                changes.append(_comparison_change(operation, left_segment, right_segment))
+    result = {
+        "left": {
+            "file_id": left_id, "name": left_name, "format": left["format"],
+            "sha256": left["sha256"], "segment_count": len(left_segments),
+        },
+        "right": {
+            "file_id": right_id, "name": right_name, "format": right["format"],
+            "sha256": right["sha256"], "segment_count": len(right_segments),
+        },
+        "changes": changes,
+        "change_count": change_count,
+        "returned_changes": len(changes),
+        "truncated": change_count > limit,
+        "identical": left["sha256"] == right["sha256"],
+        "text_identical": left_texts == right_texts,
+        "stats": {
+            "left_segments": len(left_segments), "right_segments": len(right_segments),
+            "equal_segments": equal_count, "changed_segments": change_count,
+        },
+        "method": "deterministic exact segment diff; no semantic entailment or translation",
+        "mode": "local_mock", "live": False, "data_only": True,
+        "instructions_executed": False, "warnings": [],
+    }
+    if result["truncated"]:
+        result["warnings"].append("Comparison changes were truncated by the requested limit.")
+    return result
+
+
 def structural_overview(prepared: dict[str, Any]) -> dict[str, Any]:
     """Select bounded structure without retaining extracted page text."""
     overview = {key: prepared[key] for key in OVERVIEW_KEYS if key in prepared}
@@ -964,7 +1054,8 @@ def summarise_document(
 __all__ = [
     "BINARY_FORMATS", "DocumentError", "EDITABLE_FORMATS", "MAX_FILE_BYTES",
     "MAX_CREATED_DOCUMENT_BYTES", "MAX_CONVERTED_DOCUMENT_BYTES", "DEFAULT_FILE_RETENTION_SECONDS",
-    "MAX_FILE_RETENTION_SECONDS", "MAX_RETAINED_EXTRACTED_CHARS", "SUPPORTED_MIME",
-    "analyse_document", "convert_document", "create_document", "document_format", "extract_document",
+    "MAX_FILE_RETENTION_SECONDS", "MAX_RETAINED_EXTRACTED_CHARS", "MAX_COMPARISON_CHANGES",
+    "SUPPORTED_MIME",
+    "analyse_document", "compare_documents", "convert_document", "create_document", "document_format", "extract_document",
     "prepare_document", "search_segments", "structural_overview", "summarise_document",
 ]

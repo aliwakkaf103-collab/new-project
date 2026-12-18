@@ -20,6 +20,7 @@ from .calendar import CalendarError
 from .channels import channels_catalog, telegram_readiness
 from .documents import (
     DEFAULT_FILE_RETENTION_SECONDS,
+    MAX_COMPARISON_CHANGES,
     MAX_FILE_RETENTION_SECONDS,
     DocumentError,
     analyse_document,
@@ -28,6 +29,7 @@ from .documents import (
     structural_overview,
     summarise_document,
 )
+from .documents import compare_documents as compare_inert_documents
 from .documents import convert_document as convert_inert_document
 from .documents import create_document as build_document
 from .google_readonly import google_readonly_plan
@@ -332,6 +334,13 @@ class DocumentConvertIn(BaseModel):
     retention_seconds: int | None = Field(
         default=DEFAULT_FILE_RETENTION_SECONDS, ge=1, le=MAX_FILE_RETENTION_SECONDS
     )
+    model_config = {"extra": "forbid"}
+
+
+class DocumentCompareIn(BaseModel):
+    left_file_id: str = Field(min_length=1, max_length=180)
+    right_file_id: str = Field(min_length=1, max_length=180)
+    limit: int = Field(default=100, ge=1, le=MAX_COMPARISON_CHANGES)
     model_config = {"extra": "forbid"}
 
 
@@ -1562,6 +1571,29 @@ def create_app(
         else:
             counts = store.restore_data(context.user_id, payload.data, clock())
         return {"ok": True, "restored": counts, "live": False}
+
+    @router.post("/api/documents/compare")
+    def compare_stored_documents(
+        payload: DocumentCompareIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        left = store.get_file(context.user_id, payload.left_file_id, clock())
+        right = store.get_file(context.user_id, payload.right_file_id, clock())
+        if left is None or right is None:
+            raise HTTPException(status_code=404, detail="comparison file not found")
+        report = compare_inert_documents(
+            left["name"], left["mime"], left["content"],
+            right["name"], right["mime"], right["content"],
+            left_content_encoding=left.get("content_encoding") or "utf8",
+            right_content_encoding=right.get("content_encoding") or "utf8",
+            limit=payload.limit, left_file_id=left["id"], right_file_id=right["id"],
+        )
+        store.record_event(
+            context.user_id, "document.compared",
+            {"left_file_id": left["id"], "right_file_id": right["id"],
+             "left_sha256": left["sha256"], "right_sha256": right["sha256"],
+             "change_count": report["change_count"], "truncated": report["truncated"]}, clock(),
+        )
+        return {**report, "external_action": False}
 
     @router.post("/api/documents/convert", status_code=201)
     def convert_stored_document(
