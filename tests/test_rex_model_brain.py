@@ -151,6 +151,17 @@ def test_system_prompt_forbids_invented_ids_dates_and_proposes_by_title():
     assert "اقترح الأداة بعنوان" in SYRIAN_SYSTEM_PROMPT
 
 
+def test_system_prompt_covers_measured_syrian_failures():
+    # SY-002..SY-005 (live, 2026-12-18): vague-time reminder asked for an
+    # hour, taste correction became a task, name correction had no
+    # memory.correct proposal, and a correction was claimed as done.
+    from rex.model_brain import SYRIAN_SYSTEM_PROMPT
+    assert "تصحيح ذوق" in SYRIAN_SYSTEM_PROMPT
+    assert "دايمًا اقتراح memory.correct" in SYRIAN_SYSTEM_PROMPT
+    assert "ممنوع صيغة الإنجاز الماضي" in SYRIAN_SYSTEM_PROMPT
+    assert "وقت تقريبي" in SYRIAN_SYSTEM_PROMPT
+
+
 def test_retry_after_http_date_and_lowercase_header_do_not_crash():
     def t(endpoint, headers, payload, timeout):
         return 429, {"retry-after": "Wed, 21 Oct 2099 07:28:00 GMT"}, {}
