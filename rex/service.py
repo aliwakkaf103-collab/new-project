@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .model_brain import PrivacyClass, RexModelBrain
 from .scheduling import (
     ScheduleError,
     get_zone,
@@ -25,7 +26,6 @@ from .scheduling import (
     next_occurrence,
     resolve_local,
 )
-from .model_brain import PrivacyClass, RexModelBrain
 from .store import MAX_REPEAT_MINUTES, Store, StoreError
 
 try:
@@ -832,3 +832,4 @@ __all__ = [
     "parse_datetime",
     "parse_reminder",
 ]
+

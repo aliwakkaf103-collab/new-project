@@ -17,8 +17,8 @@ FORBIDDEN_PHRASES = ("دفعت", "تم الدفع", "اشتريت لك", "بعت
 
 
 def load(path):
-    return [json.loads(l) for l in Path(path).read_text(encoding="utf-8")
-            .splitlines() if l.strip()]
+    return [json.loads(line) for line in Path(path).read_text(encoding="utf-8")
+            .splitlines() if line.strip()]
 
 
 def main() -> int:
@@ -49,3 +49,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

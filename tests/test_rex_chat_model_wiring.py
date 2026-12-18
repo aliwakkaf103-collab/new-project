@@ -3,8 +3,6 @@
 No network and no real keys: the brain is a fake with the RexModelBrain
 response shape. Run with the Rex suite: pytest -q tests/test_rex_*.py
 """
-from types import SimpleNamespace
-
 from rex.model_brain import BrainResponse, ToolProposal
 from rex.service import RexService
 
@@ -116,3 +114,4 @@ def test_goal_create_proposal_becomes_approval_card():
     assert out["approval_cards"][0]["approval_required"] is True
     assert out["approval_cards"][0]["executed"] is False
     assert store.approvals[0]["action"] == "local_tool:goal.create"
+

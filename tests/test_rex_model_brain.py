@@ -1,7 +1,13 @@
 import pytest
-from rex.model_brain import (FREE_MODELS, PrivacyClass, RexModelBrain,
-                             ZeroSpendViolation, assert_zero_spend,
-                             parse_tool_proposals)
+
+from rex.model_brain import (
+    FREE_MODELS,
+    PrivacyClass,
+    RexModelBrain,
+    ZeroSpendViolation,
+    assert_zero_spend,
+    parse_tool_proposals,
+)
 
 EP = FREE_MODELS["groq"]["endpoint"]
 
@@ -197,3 +203,4 @@ def test_oversized_user_text_degrades_without_calling():
     calls = []
     r = brain(ok_transport(calls=calls)).chat("x" * 20001, privacy=PrivacyClass.PUBLIC)
     assert not r.live and r.degradation_reason == "input_too_large" and calls == []
+

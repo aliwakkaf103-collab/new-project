@@ -20,11 +20,10 @@ holds no secrets and performs no network I/O by itself.
 from __future__ import annotations
 
 import json
-import re
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Optional
 
@@ -326,3 +325,4 @@ class RexModelBrain:
                                  provider=provider, model=model,
                                  proposals=proposals)
         return _degrade(last_reason)
+
