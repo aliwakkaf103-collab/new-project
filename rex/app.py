@@ -37,6 +37,7 @@ from .integrations import (
 from .personal import build_local_brief
 from .provenance import ProvenanceError
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, parse_clock
+from .security import auth_rate_key
 from .service import RexService, local_label, parse_datetime, parse_reminder
 from .specialists import review_local_proposal, specialist_catalog
 from .storage_crypto import ENCRYPTED_BACKUP_FORMAT
@@ -349,6 +350,21 @@ def create_app(
             raise HTTPException(status_code=403, detail="invalid CSRF token")
         return context
 
+    def authentication_key(request: Request, name: str) -> str:
+        host = request.client.host if request.client is not None else None
+        return auth_rate_key(host, name)
+
+    def ensure_authentication_allowed(request: Request, name: str) -> None:
+        retry_after = store.auth_rate_retry_after(
+            authentication_key(request, name), clock()
+        )
+        if retry_after is not None:
+            raise HTTPException(
+                status_code=429,
+                detail="too many authentication attempts; try again later",
+                headers={"Retry-After": str(retry_after)},
+            )
+
     def session_response(request: Request, auth: dict[str, str], payload: dict[str, Any]) -> JSONResponse:
         response = JSONResponse(payload)
         forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip()
@@ -453,14 +469,28 @@ def create_app(
         name = payload.name.strip()
         if not name:
             raise HTTPException(status_code=422, detail="name is required")
-        auth = store.create_user(name, payload.password, clock())
+        key = authentication_key(request, name)
+        ensure_authentication_allowed(request, name)
+        now = clock()
+        try:
+            auth = store.create_user(name, payload.password, now)
+        except sqlite3.IntegrityError:
+            store.record_auth_failure(key, now)
+            raise
+        store.reset_auth_rate_limit(key)
         return session_response(request, auth, auth_payload(auth))
 
     @router.post("/api/auth/login")
     def login(payload: AuthIn, request: Request) -> JSONResponse:
-        auth = store.login(payload.name.strip(), payload.password, clock())
+        name = payload.name.strip()
+        key = authentication_key(request, name)
+        ensure_authentication_allowed(request, name)
+        now = clock()
+        auth = store.login(name, payload.password, now)
         if auth is None:
+            store.record_auth_failure(key, now)
             raise HTTPException(status_code=401, detail="invalid name or password")
+        store.reset_auth_rate_limit(key)
         return session_response(request, auth, auth_payload(auth))
 
     @router.post("/api/auth/logout")

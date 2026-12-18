@@ -28,6 +28,18 @@ Evidence: the combined provenance/import focused suite passed **10 tests**; the 
 
 Limits: occurrence/history import and automatic conflict resolution are not implemented. The new provenance tables and transient import-batch metadata are not yet included in backup/restore, and there is no browser import control or external derivative purge. No live provider, payment, secret, linking, or publishing path was added.
 
+## Completed batch F1: persistent authentication failure windows and security-header evidence
+
+Implemented and tested together:
+
+1. SQLite-backed authentication failure windows keyed by a hash of client host and normalized username; raw usernames and passwords are not stored in the rate-limit table.
+2. Five-failure/15-minute bound, generic 429 responses with `Retry-After`, window expiry, persistence across reopen, and reset after successful signup/login.
+3. Regression coverage for CSRF rejection, `no-store`, `nosniff`, `no-referrer`, and the deliberate absence of cross-origin CORS permission.
+
+Evidence: the focused security suite passed **4 tests**; the complete Rex suite passed **185 tests**; the full repository run passed **1572 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: this is a local prototype control, not production-grade distributed rate limiting or account-deletion coverage. Device accessibility/offline tests, production key rotation/recovery, and clean-environment encrypted-restore drills remain later F work. Cross-origin CORS remains disabled by design.
+
 ## Completed batch: task and reminder lifecycle (schema v6)
 
 Implemented and focused-tested together:
@@ -159,7 +171,7 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 
 ### F — Security, PWA, portability, and acceptance evidence
 
-- Auth/session rate limits, CSRF/CORS tests, account deletion across derived stores, and clean-environment restore drills.
+- Account deletion across derived stores and clean-environment restore drills (F1 authentication rate limits and CSRF/CORS/header evidence are complete above).
 - Keyboard/screen-reader/contrast checks, install/offline/push-limit tests on declared devices.
 - Production key rotation/recovery, deletion/expiry verification, and clean-environment encrypted-restore drills remain outside the optional encryption batch; authenticated backup envelopes and offline SQLCipher migration are implemented locally.
 - End-to-end synthetic acceptance evidence with numerator, denominator, environment, data type, and date.

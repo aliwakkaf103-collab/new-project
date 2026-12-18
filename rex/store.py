@@ -33,6 +33,7 @@ from .scheduling import (
     parse_recurrence_anchor,
     quiet_info,
 )
+from .security import SecurityMixin
 from .storage_crypto import (
     StorageError,
     database_kind,
@@ -155,7 +156,7 @@ LEFT JOIN task_metadata ON task_metadata.task_id=tasks.id
 """
 
 
-class Store(ProvenanceMixin, ImportMixin):
+class Store(ProvenanceMixin, ImportMixin, SecurityMixin):
     """A small, thread-safe store for the local V1-A journeys.
 
     A single connection is guarded by an reentrant lock.  File-backed databases use
@@ -544,6 +545,12 @@ class Store(ProvenanceMixin, ImportMixin):
                 );
                 CREATE INDEX IF NOT EXISTS import_batches_user
                     ON import_batches(user_id,status,created_at);
+                CREATE TABLE IF NOT EXISTS auth_rate_limits(
+                    key_hash TEXT PRIMARY KEY,
+                    window_start REAL NOT NULL,
+                    failures INTEGER NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 """
             )
             file_metadata_columns = {
