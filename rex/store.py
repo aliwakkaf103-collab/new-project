@@ -3529,6 +3529,32 @@ class Store:
             _manage_transaction=_manage_transaction,
         )
 
+    def delete_long_task(self, user_id: str, task_id: str,
+                         now: float | None = None,
+                         _manage_transaction: bool = True) -> bool:
+        # _manage_transaction=False lets an approval executor delete
+        # inside the approval transaction so both commit/roll back.
+        # Attached tools/effects cascade via foreign keys; the history
+        # row (no FK to long_tasks) is kept as the deletion record,
+        # mirroring delete_task/delete_goal. Not undoable.
+        now = float(time.time() if now is None else now)
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            before = self.get_long_task(user_id, task_id)
+            if before is None:
+                return False
+            cur = self.db.execute(
+                "DELETE FROM long_tasks WHERE id=? AND user_id=?",
+                (task_id, user_id))
+            if not cur.rowcount:
+                return False
+            self._record_long_task_history(
+                user_id, task_id, "deleted",
+                self._long_task_snapshot(before), None, now)
+            self._audit_locked(
+                user_id, "long_task.deleted", {"task_id": task_id}, now)
+            return True
+
     def recover_interrupted(self, now: float | None = None) -> int:
         """Mark work left running by a previous process as interrupted."""
         now = time.time() if now is None else now

@@ -51,6 +51,7 @@ WRITE_TOOLS = {
     "occurrence.reschedule", "notification.preferences.set",
     "conversation.preferences.set", "brief.outbox.clear",
     "conversation.clear", "task.delete", "goal.delete",
+    "longtask.delete",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -342,6 +343,10 @@ TOOL_DEFINITIONS = {
     "goal.delete": {
         "title": "حذف هدف محلي نهائيًا", "kind": "write",
         "description": "حذف هدف مملوك واحد نهائيًا بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت العنوان والحالة قبل البطاقة، فإذا تغيّر الهدف بعدها يفشل مغلقًا، والحذف لا يُسترجع بالتراجع.",
+    },
+    "longtask.delete": {
+        "title": "حذف مهمة طويلة محلية نهائيًا", "kind": "write",
+        "description": "حذف مهمة طويلة مملوكة واحدة نهائيًا مع خطواتها وروابط أدواتها بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت العنوان والحالة قبل البطاقة، فإذا تغيّرت بعدها يفشل مغلقًا، والحذف لا يُسترجع بالتراجع ولا يوقف مهمة جارية تلقائيًا.",
     },
     "conversation.preferences.set": {
         "title": "ضبط تفضيلات سياق المحادثة المحلية", "kind": "write",
@@ -1111,6 +1116,25 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
                 "expected_status": status,
             }
         return _goal_selector(tool, arguments)
+    if tool == "longtask.delete":
+        # Same discipline as task.delete/goal.delete: selector-only
+        # proposal, review pins exact title/status, execution
+        # re-validates so a long task that started/finished after
+        # the card is not deleted in an unapproved state.
+        if set(arguments) == {"longtask_id", "expected_title",
+                              "expected_status"}:
+            status = arguments.get("expected_status")
+            if status not in {"pending", "running", "paused",
+                              "interrupted", "completed", "cancelled"}:
+                raise ToolError("invalid longtask.delete expected_status")
+            return {
+                "longtask_id": _string(
+                    arguments.get("longtask_id"), "longtask_id", 180),
+                "expected_title": _string(
+                    arguments.get("expected_title"), "expected_title", 500),
+                "expected_status": status,
+            }
+        return _longtask_selector(tool, arguments)
     if tool == "goal.undo":
         # Proposal form is one selector only: the model never names a
         # history row. Local review resolves the goal and pins the
@@ -1708,6 +1732,12 @@ def resolve_any_longtask(store: Store, user_id: str,
         {"pending", "running", "paused", "interrupted",
          "completed", "cancelled"},
         "known")
+
+
+def resolve_deletable_longtask(store: Store, user_id: str,
+                               selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one owned long task in any status (delete), fail closed."""
+    return resolve_any_longtask(store, user_id, selector)
 
 
 def _resolve_file(store: Store, user_id: str,
@@ -2803,23 +2833,25 @@ def execute_local_tool(
             "cleared": cleared, "remaining": 0,
             "live": False, "external_delivery": False,
         }
-    elif tool in {"task.delete", "goal.delete"}:
+    elif tool in {"task.delete", "goal.delete", "longtask.delete"}:
         # Execution requires the review-pinned form: a bare selector
         # never deletes. The row is re-resolved and its title/status
         # must still match what the card showed, so a rename or a
         # status change after the card fails closed instead of
         # deleting in an unapproved state. Deletion runs inside the
         # approval transaction and is not undoable.
-        id_key = "task_id" if tool == "task.delete" else "goal_id"
         if "expected_title" not in args or "expected_status" not in args:
             raise ToolError(
                 f"{tool} needs review-pinned arguments", "not_reviewed")
         if tool == "task.delete":
             row = resolve_deletable_task(store, user_id, args)
             delete = store.delete_task
-        else:
+        elif tool == "goal.delete":
             row = resolve_deletable_goal(store, user_id, args)
             delete = store.delete_goal
+        else:
+            row = resolve_deletable_longtask(store, user_id, args)
+            delete = store.delete_long_task
         if (row.get("title") != args["expected_title"]
                 or row.get("status") != args["expected_status"]):
             raise ToolError(

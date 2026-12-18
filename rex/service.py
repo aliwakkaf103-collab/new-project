@@ -478,7 +478,7 @@ class RexService:
             findings = findings + [
                 f"conversation.clear stored_turns={count}"]
             normalized = {"expected_count": count}
-        if tool in {"task.delete", "goal.delete"}:
+        if tool in {"task.delete", "goal.delete", "longtask.delete"}:
             # Resolve the selector to exactly one owned row (any
             # status) and pin its title/status into the approval
             # payload, so the card names exactly what will be
@@ -488,12 +488,15 @@ class RexService:
             try:
                 from .tools import (
                     resolve_deletable_goal,
+                    resolve_deletable_longtask,
                     resolve_deletable_task,
                 )
 
-                resolver = (resolve_deletable_task
-                            if tool == "task.delete"
-                            else resolve_deletable_goal)
+                resolver = {
+                    "task.delete": resolve_deletable_task,
+                    "goal.delete": resolve_deletable_goal,
+                    "longtask.delete": resolve_deletable_longtask,
+                }[tool]
                 row = resolver(self.store, user_id, normalized)
             except Exception as exc:
                 item["review"]["findings"] = findings + [str(exc)[:200]]
@@ -501,7 +504,8 @@ class RexService:
             findings = findings + [
                 f"{tool} title={str(row.get('title'))[:200]} "
                 f"status={row.get('status')} permanent=true"]
-            id_key = "task_id" if tool == "task.delete" else "goal_id"
+            id_key = {"task.delete": "task_id", "goal.delete": "goal_id",
+                      "longtask.delete": "longtask_id"}[tool]
             normalized = {
                 id_key: row["id"],
                 "expected_title": row["title"],
