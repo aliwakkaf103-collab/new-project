@@ -52,6 +52,23 @@ OVERVIEW_KEYS = (
     "table_count", "section_count", "formula_cells_inert",
 )
 MAX_FILE_BYTES = 5 * 1024 * 1024
+MAX_CREATED_DOCUMENT_BYTES = 1024 * 1024
+DEFAULT_FILE_RETENTION_SECONDS = 7 * 24 * 60 * 60
+MAX_FILE_RETENTION_SECONDS = 365 * 24 * 60 * 60
+MAX_RETAINED_EXTRACTED_CHARS = 200_000
+EDITABLE_FORMATS = {"text", "markdown", "csv", "json"}
+FORMAT_MIME = {
+    "text": "text/plain",
+    "markdown": "text/markdown",
+    "csv": "text/csv",
+    "json": "application/json",
+}
+FORMAT_EXTENSION = {
+    "text": ".txt",
+    "markdown": ".md",
+    "csv": ".csv",
+    "json": ".json",
+}
 MAX_ARCHIVE_ENTRIES = 1000
 MAX_ARCHIVE_EXPANDED_BYTES = 20 * 1024 * 1024
 MAX_ARCHIVE_MEMBER_BYTES = 5 * 1024 * 1024
@@ -451,6 +468,65 @@ def prepare_document(
     return {key: value for key, value in prepared.items() if not key.startswith("_")}
 
 
+def create_document(
+    name: str, content: str | bytes, *, format_name: str | None = None,
+    mime: str | None = None, content_encoding: str = "utf8",
+) -> dict[str, Any]:
+    """Create an inert, editable UTF-8 document without executing its content.
+
+    Creation is deliberately limited to text, Markdown, CSV, and JSON. Binary
+    office/PDF creation and every form of code or macro execution remain outside
+    this boundary. The returned mapping is safe to store through ``Store.add_file``.
+    """
+    if not isinstance(name, str) or not name.strip() or len(name) > 180:
+        raise DocumentError("invalid document name", "invalid_name")
+    raw_name = name
+    name = name.strip()
+    if name != raw_name or name.replace("\\", "/").split("/")[-1] != name or any(
+        ord(character) < 32 for character in name
+    ):
+        raise DocumentError("invalid document name", "invalid_name")
+    if format_name is not None and format_name not in EDITABLE_FORMATS:
+        raise DocumentError("only editable text formats can be created", "editable_format_required")
+    if mime is None:
+        if format_name is not None:
+            mime = FORMAT_MIME[format_name]
+        else:
+            mime = ""
+    declared = document_format(name, mime)
+    if format_name is not None and declared != format_name:
+        raise DocumentError("requested format does not match document type", "type_spoofed")
+    if declared not in EDITABLE_FORMATS:
+        raise DocumentError("only editable text formats can be created", "editable_format_required")
+    resolved_mime = mime or FORMAT_MIME[declared]
+    prepared = _prepare(name, resolved_mime, content, content_encoding)
+    if prepared["size_bytes"] > MAX_CREATED_DOCUMENT_BYTES:
+        raise DocumentError("created document exceeds the creation limit", "file_too_large")
+    if declared == "json":
+        try:
+            value = json.loads(prepared["content"])
+            _json_depth(value)
+        except (json.JSONDecodeError, TypeError, DocumentError) as exc:
+            raise DocumentError("invalid JSON", "invalid_json") from exc
+    elif declared == "csv":
+        try:
+            list(csv.reader(io.StringIO(prepared["content"])))
+        except csv.Error as exc:
+            raise DocumentError("invalid CSV", "invalid_csv") from exc
+    result = {key: value for key, value in prepared.items() if not key.startswith("_")}
+    result.update({
+        "source_file_id": None,
+        "mime": resolved_mime,
+        "editable": True,
+        "mode": "local_mock",
+        "live": False,
+        "data_only": True,
+        "instructions_executed": False,
+        "warnings": [],
+    })
+    return result
+
+
 def structural_overview(prepared: dict[str, Any]) -> dict[str, Any]:
     """Select bounded structure without retaining extracted page text."""
     overview = {key: prepared[key] for key in OVERVIEW_KEYS if key in prepared}
@@ -761,7 +837,9 @@ def summarise_document(
 
 
 __all__ = [
-    "BINARY_FORMATS", "DocumentError", "MAX_FILE_BYTES", "SUPPORTED_MIME",
-    "analyse_document", "document_format", "extract_document", "prepare_document",
-    "search_segments", "structural_overview", "summarise_document",
+    "BINARY_FORMATS", "DocumentError", "EDITABLE_FORMATS", "MAX_FILE_BYTES",
+    "MAX_CREATED_DOCUMENT_BYTES", "DEFAULT_FILE_RETENTION_SECONDS",
+    "MAX_FILE_RETENTION_SECONDS", "MAX_RETAINED_EXTRACTED_CHARS", "SUPPORTED_MIME",
+    "analyse_document", "create_document", "document_format", "extract_document",
+    "prepare_document", "search_segments", "structural_overview", "summarise_document",
 ]

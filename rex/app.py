@@ -19,6 +19,8 @@ from pydantic import BaseModel, Field
 from .calendar import CalendarError
 from .channels import channels_catalog, telegram_readiness
 from .documents import (
+    DEFAULT_FILE_RETENTION_SECONDS,
+    MAX_FILE_RETENTION_SECONDS,
     DocumentError,
     analyse_document,
     extract_document,
@@ -26,6 +28,7 @@ from .documents import (
     structural_overview,
     summarise_document,
 )
+from .documents import create_document as build_document
 from .google_readonly import google_readonly_plan
 from .integration_factory import create_integration, integration_factory_catalog
 from .integrations import (
@@ -307,6 +310,28 @@ class FileIn(BaseModel):
     content_encoding: str = Field(default="utf8", pattern="^(utf8|base64)$")
 
 
+class DocumentCreateIn(BaseModel):
+    name: str = Field(min_length=1, max_length=180)
+    content: str = Field(min_length=1, max_length=7_100_000)
+    mime: str | None = Field(default=None, max_length=100)
+    format: str | None = Field(default=None, max_length=30)
+    content_encoding: str = Field(default="utf8", pattern="^(utf8|base64)$")
+    retain_extracted_text: bool = False
+    retention_seconds: int | None = Field(
+        default=DEFAULT_FILE_RETENTION_SECONDS, ge=1, le=MAX_FILE_RETENTION_SECONDS
+    )
+    model_config = {"extra": "forbid"}
+
+
+class FileRetentionIn(BaseModel):
+    retain_extracted_text: bool
+    retention_seconds: int | None = Field(
+        default=DEFAULT_FILE_RETENTION_SECONDS, ge=1, le=MAX_FILE_RETENTION_SECONDS
+    )
+    confirm: bool = False
+    model_config = {"extra": "forbid"}
+
+
 class RestoreIn(BaseModel):
     data: dict[str, Any]
     confirm: bool = False
@@ -325,6 +350,23 @@ class BriefScheduleIn(BaseModel):
     enabled: bool
     interval_minutes: int = Field(default=1440, ge=1, le=MAX_REPEAT_MINUTES)
     next_at: str | float | None = None
+
+
+def _save_inert_document(
+    store: Store, user_id: str, name: str, mime: str, prepared: dict[str, Any],
+    now: float, retain_extracted_text: bool, retention_seconds: int | None,
+) -> dict[str, Any]:
+    """Persist only validated inert content and bounded retention metadata."""
+    return store.add_file(
+        user_id, name, mime, prepared["content"], now,
+        content_encoding=prepared["content_encoding"], format_name=prepared["format"],
+        size_bytes=prepared["size_bytes"], sha256=prepared["sha256"],
+        safety_status=prepared["safety_status"], overview=structural_overview(prepared),
+        retention={
+            "retain_extracted_text": retain_extracted_text,
+            "retention_seconds": retention_seconds,
+        },
+    )
 
 
 @dataclass(frozen=True)
@@ -1509,9 +1551,78 @@ def create_app(
             counts = store.restore_data(context.user_id, payload.data, clock())
         return {"ok": True, "restored": counts, "live": False}
 
+    @router.post("/api/documents/create", status_code=201)
+    def create_inert_document(
+        payload: DocumentCreateIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        try:
+            prepared = build_document(
+                payload.name, payload.content, format_name=payload.format,
+                mime=payload.mime, content_encoding=payload.content_encoding,
+            )
+        except DocumentError as exc:
+            store.record_event(
+                context.user_id, "file.rejected",
+                {"name_sha256": hashlib.sha256(payload.name.encode("utf-8")).hexdigest(),
+                 "code": exc.code}, clock(),
+            )
+            raise
+        row = _save_inert_document(
+            store, context.user_id, payload.name, prepared["mime"],
+            prepared, clock(), payload.retain_extracted_text, payload.retention_seconds,
+        )
+        store.record_event(
+            context.user_id, "document.created",
+            {"file_id": row["id"], "format": row["format"],
+             "retain_extracted_text": row["retain_extracted_text"]}, clock(),
+        )
+        return {
+            "item": {key: value for key, value in row.items() if key != "content"},
+            "overview": row.get("overview") or {},
+            "safety": {"status": row["safety_status"], "active_content": False},
+            "retention": {
+                "retain_extracted_text": row["retain_extracted_text"],
+                "retention_expires_at": row["retention_expires_at"],
+            },
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.post("/api/files/{file_id}/retention")
+    def update_file_retention(
+        file_id: str, payload: FileRetentionIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        if not payload.confirm:
+            raise HTTPException(status_code=409, detail="explicit retention confirmation is required")
+        row = store.set_file_retention(
+            context.user_id, file_id, payload.retain_extracted_text,
+            payload.retention_seconds, clock(), confirm=payload.confirm,
+        )
+        if row is None:
+            raise HTTPException(status_code=404, detail="file not found")
+        return {
+            "item": {key: value for key, value in row.items() if key != "content"},
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.get("/api/files/{file_id}/retained-text")
+    def retained_file_text(
+        file_id: str, context: AuthContext = Depends(current_user)
+    ) -> dict[str, Any]:
+        value = store.get_retained_file_text(context.user_id, file_id, clock())
+        if value is None:
+            raise HTTPException(status_code=404, detail="retained text not found")
+        return {**value, "data_only": True, "live": False, "external_action": False}
+
+    @router.post("/api/files/retention/cleanup")
+    def cleanup_file_retention(context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        return {
+            "cleared": store.purge_expired_retention(context.user_id, clock()),
+            "live": False, "external_action": False,
+        }
+
     @router.get("/api/files")
     def files(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
-        return {"items": store.list_files(context.user_id)}
+        return {"items": store.list_files(context.user_id, clock())}
 
     @router.post("/api/files", status_code=201)
     def add_file(payload: FileIn, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
@@ -1570,7 +1681,7 @@ def create_app(
     def analyse_file(
         file_id: str, context: AuthContext = Depends(write_user)
     ) -> dict[str, Any]:
-        row = store.get_file(context.user_id, file_id)
+        row = store.get_file(context.user_id, file_id, clock())
         if row is None:
             raise HTTPException(status_code=404, detail="file not found")
         result = analyse_document(
@@ -1587,7 +1698,7 @@ def create_app(
 
     @router.post("/api/files/{file_id}/extract")
     def extract_file(file_id: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
-        row = store.get_file(context.user_id, file_id)
+        row = store.get_file(context.user_id, file_id, clock())
         if row is None:
             raise HTTPException(status_code=404, detail="file not found")
         result = extract_document(
@@ -1604,7 +1715,7 @@ def create_app(
     def summarise_file(
         file_id: str, max_items: int = 5, context: AuthContext = Depends(write_user)
     ) -> dict[str, Any]:
-        row = store.get_file(context.user_id, file_id)
+        row = store.get_file(context.user_id, file_id, clock())
         if row is None:
             raise HTTPException(status_code=404, detail="file not found")
         try:
@@ -1625,7 +1736,7 @@ def create_app(
 
     @router.get("/api/files/{file_id}")
     def get_file(file_id: str, context: AuthContext = Depends(current_user)) -> dict[str, Any]:
-        row = store.get_file(context.user_id, file_id)
+        row = store.get_file(context.user_id, file_id, clock())
         if row is None:
             raise HTTPException(status_code=404, detail="file not found")
         # JSON encoding keeps file content inert; it is never rendered as HTML.

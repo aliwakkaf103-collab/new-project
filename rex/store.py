@@ -22,6 +22,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .calendar import CalendarError, CalendarMixin
+from .documents import (
+    DEFAULT_FILE_RETENTION_SECONDS,
+    MAX_FILE_RETENTION_SECONDS,
+    MAX_RETAINED_EXTRACTED_CHARS,
+)
 from .importer import ImportMixin
 from .notifications import NotificationControlError, NotificationMixin
 from .provenance import ProvenanceError, ProvenanceMixin
@@ -137,11 +142,15 @@ def _file_as_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
         return None
     result = dict(row)
     raw_overview = result.pop("overview_json", None)
+    result.pop("retained_text_json", None)
     try:
         overview = json.loads(raw_overview) if raw_overview else {}
     except (TypeError, json.JSONDecodeError):
         overview = {}
     result["overview"] = overview if isinstance(overview, dict) else {}
+    if "retain_extracted_text" in result:
+        result["retain_extracted_text"] = bool(result["retain_extracted_text"])
+    result["retained_text_available"] = bool(row.keys() and "retained_text_json" in row.keys() and row["retained_text_json"])
     return result
 
 
@@ -346,7 +355,10 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                     size_bytes INTEGER NOT NULL DEFAULT 0,
                     sha256 TEXT,
                     safety_status TEXT NOT NULL DEFAULT 'safe',
-                    overview_json TEXT NOT NULL DEFAULT '{}'
+                    overview_json TEXT NOT NULL DEFAULT '{}',
+                    retain_extracted_text INTEGER NOT NULL DEFAULT 0,
+                    retention_expires_at REAL,
+                    retained_text_json TEXT
                 );
                 CREATE TABLE IF NOT EXISTS long_tasks(
                     id TEXT PRIMARY KEY,
@@ -591,6 +603,14 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                 self.db.execute(
                     "ALTER TABLE file_metadata ADD COLUMN overview_json TEXT NOT NULL DEFAULT '{}'"
                 )
+            if "retain_extracted_text" not in file_metadata_columns:
+                self.db.execute(
+                    "ALTER TABLE file_metadata ADD COLUMN retain_extracted_text INTEGER NOT NULL DEFAULT 0"
+                )
+            if "retention_expires_at" not in file_metadata_columns:
+                self.db.execute("ALTER TABLE file_metadata ADD COLUMN retention_expires_at REAL")
+            if "retained_text_json" not in file_metadata_columns:
+                self.db.execute("ALTER TABLE file_metadata ADD COLUMN retained_text_json TEXT")
             task_columns = {
                 row["name"] for row in self.db.execute("PRAGMA table_info(tasks)").fetchall()
             }
@@ -3948,13 +3968,136 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                 raise
 
     # ---- user-owned inert files --------------------------------------------
+    @staticmethod
+    def _file_retention_seconds(value: Any) -> int:
+        if value is None:
+            return DEFAULT_FILE_RETENTION_SECONDS
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_FILE_RETENTION_SECONDS:
+            raise StoreError("invalid file retention window")
+        return value
+
+    @staticmethod
+    def _retained_text_json(value: Any) -> str:
+        if not isinstance(value, dict) or not isinstance(value.get("segments"), list):
+            raise StoreError("invalid retained document text")
+        text_characters = sum(
+            len(segment.get("text", ""))
+            for segment in value["segments"]
+            if isinstance(segment, dict) and isinstance(segment.get("text", ""), str)
+        )
+        if text_characters > MAX_RETAINED_EXTRACTED_CHARS:
+            raise StoreError("retained document text exceeds the retention limit")
+        encoded = canonical_json(value)
+        if len(encoded) > MAX_RETAINED_EXTRACTED_CHARS * 4:
+            raise StoreError("retained document metadata exceeds the retention limit")
+        return encoded
+
+    def purge_expired_retention(self, user_id: str, now: float | None = None) -> int:
+        """Clear expired derived text while preserving the inert source file."""
+        now = float(time.time() if now is None else now)
+        with self.lock, self.db:
+            cursor = self.db.execute(
+                """
+                UPDATE file_metadata
+                SET retain_extracted_text=0,retention_expires_at=NULL,retained_text_json=NULL
+                WHERE retain_extracted_text=1 AND retention_expires_at<=?
+                    AND file_id IN (SELECT id FROM files WHERE user_id=?)
+                """,
+                (now, user_id),
+            )
+            if cursor.rowcount:
+                self._audit_locked(
+                    user_id, "file.retention_expired", {"cleared": cursor.rowcount}, now
+                )
+            return cursor.rowcount
+
+    def get_retained_file_text(
+        self, user_id: str, file_id: str, now: float | None = None
+    ) -> dict[str, Any] | None:
+        now = float(time.time() if now is None else now)
+        self.purge_expired_retention(user_id, now)
+        with self.lock:
+            row = self.db.execute(
+                """
+                SELECT file_metadata.retained_text_json,file_metadata.retention_expires_at
+                FROM file_metadata JOIN files ON files.id=file_metadata.file_id
+                WHERE files.user_id=? AND files.id=? AND file_metadata.retain_extracted_text=1
+                """,
+                (user_id, file_id),
+            ).fetchone()
+        if row is None or not row["retained_text_json"]:
+            return None
+        try:
+            value = json.loads(row["retained_text_json"])
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise StoreError("invalid retained document text") from exc
+        self._retained_text_json(value)
+        return {"segments": value["segments"], "retention_expires_at": row["retention_expires_at"]}
+
+    def set_file_retention(
+        self, user_id: str, file_id: str, retain_extracted_text: bool,
+        retention_seconds: int | None = DEFAULT_FILE_RETENTION_SECONDS,
+        now: float | None = None, *, confirm: bool = False,
+    ) -> dict[str, Any] | None:
+        if confirm is not True:
+            raise StoreError("confirmed file retention change required")
+        if not isinstance(retain_extracted_text, bool):
+            raise StoreError("invalid file retention choice")
+        now = float(time.time() if now is None else now)
+        row = self.get_file(user_id, file_id, now=now)
+        if row is None:
+            return None
+        if retain_extracted_text:
+            ttl = self._file_retention_seconds(retention_seconds)
+            from .documents import extract_document
+
+            extracted = extract_document(
+                file_id, row["name"], row["mime"], row["content"],
+                content_encoding=row.get("content_encoding") or "utf8",
+            )
+            retained_json = self._retained_text_json({"segments": extracted["segments"]})
+            expires_at = now + ttl
+        else:
+            retained_json = None
+            expires_at = None
+        with self.lock, self.db:
+            self.db.execute(
+                """
+                UPDATE file_metadata
+                SET retain_extracted_text=?,retention_expires_at=?,retained_text_json=?
+                WHERE file_id=? AND file_id IN (SELECT id FROM files WHERE user_id=?)
+                """,
+                (int(retain_extracted_text), expires_at, retained_json, file_id, user_id),
+            )
+            self._audit_locked(
+                user_id, "file.retention_updated",
+                {"file_id": file_id, "retain_extracted_text": retain_extracted_text,
+                 "retention_expires_at": expires_at}, now,
+            )
+        return self.get_file(user_id, file_id, now=now)
+
     def add_file(
         self, user_id: str, name: str, mime: str, content: str, now: float | None = None,
         *, content_encoding: str = "utf8", format_name: str = "text",
         size_bytes: int | None = None, sha256: str | None = None,
         safety_status: str = "safe", overview: dict[str, Any] | None = None,
+        retention: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        now = time.time() if now is None else now
+        now = float(time.time() if now is None else now)
+        if retention is None:
+            retention = {}
+        if not isinstance(retention, dict) or set(retention) - {
+            "retain_extracted_text", "retention_seconds", "retained_text", "retention_expires_at"
+        }:
+            raise StoreError("invalid file retention")
+        retain_extracted = retention.get("retain_extracted_text", False)
+        if not isinstance(retain_extracted, bool):
+            raise StoreError("invalid file retention choice")
+        retained_text = retention.get("retained_text")
+        retention_expires_at = retention.get("retention_expires_at")
+        retention_seconds = retention.get("retention_seconds")
+        if not retain_extracted and (retained_text is not None or retention_expires_at is not None):
+            raise StoreError("retention metadata requires retained text")
         if not isinstance(content, str) or content_encoding not in {"utf8", "base64"}:
             raise StoreError("invalid file content")
         if format_name not in {"text", "markdown", "csv", "json", "pdf", "docx", "xlsx"}:
@@ -3988,6 +4131,27 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
         if actual_hash != hashlib.sha256(raw).hexdigest():
             raise StoreError("file hash does not match content")
         file_id = _new_id()
+        retained_json = None
+        if retain_extracted:
+            if retained_text is None:
+                if retention_expires_at is not None:
+                    raise StoreError("retention expiry is managed by the retention window")
+                ttl = self._file_retention_seconds(retention_seconds)
+                from .documents import extract_document
+
+                extracted = extract_document(
+                    file_id, name, mime, content, content_encoding=content_encoding
+                )
+                retained_text = {"segments": extracted["segments"]}
+                retention_expires_at = now + ttl
+            if (
+                isinstance(retention_expires_at, bool)
+                or not isinstance(retention_expires_at, (int, float))
+                or not math.isfinite(retention_expires_at)
+                or retention_expires_at <= now
+            ):
+                raise StoreError("file retention expiry must be in the future")
+            retained_json = self._retained_text_json(retained_text)
         with self.lock, self.db:
             usage = self.db.execute(
                 """
@@ -4006,24 +4170,30 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
             self.db.execute(
                 """
                 INSERT INTO file_metadata(
-                    file_id,format,content_encoding,size_bytes,sha256,safety_status,overview_json
-                ) VALUES(?,?,?,?,?,?,?)
+                    file_id,format,content_encoding,size_bytes,sha256,safety_status,overview_json,
+                    retain_extracted_text,retention_expires_at,retained_text_json
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     file_id, format_name, content_encoding, actual_size, actual_hash,
-                    safety_status, overview_text,
+                    safety_status, overview_text, int(retain_extracted),
+                    retention_expires_at if retain_extracted else None, retained_json,
                 ),
             )
             self._audit_locked(
                 user_id,
                 "file.added",
-                {"file_id": file_id, "format": format_name, "sha256": actual_hash},
+                {"file_id": file_id, "format": format_name, "sha256": actual_hash,
+                 "retain_extracted_text": retain_extracted,
+                 "retention_expires_at": retention_expires_at if retain_extracted else None},
                 now,
             )
             row = self.get_file(user_id, file_id)
         return dict(row) if row else {}
 
-    def list_files(self, user_id: str) -> list[dict[str, Any]]:
+    def list_files(self, user_id: str, now: float | None = None) -> list[dict[str, Any]]:
+        if now is not None:
+            self.purge_expired_retention(user_id, now)
         with self.lock:
             rows = self.db.execute(
                 """
@@ -4031,7 +4201,8 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                     file_metadata.format,file_metadata.content_encoding,
                     file_metadata.size_bytes,file_metadata.size_bytes AS size,
                     file_metadata.sha256,file_metadata.safety_status,
-                    file_metadata.overview_json
+                    file_metadata.overview_json,file_metadata.retain_extracted_text,
+                    file_metadata.retention_expires_at,file_metadata.retained_text_json
                 FROM files
                 LEFT JOIN file_metadata ON file_metadata.file_id=files.id
                 WHERE files.user_id=? ORDER BY files.created_at DESC
@@ -4040,14 +4211,19 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
             ).fetchall()
         return [_file_as_dict(row) or {} for row in rows]
 
-    def get_file(self, user_id: str, file_id: str) -> dict[str, Any] | None:
+    def get_file(
+        self, user_id: str, file_id: str, now: float | None = None
+    ) -> dict[str, Any] | None:
+        if now is not None:
+            self.purge_expired_retention(user_id, now)
         with self.lock:
             row = self.db.execute(
                 """
                 SELECT files.*,file_metadata.format,file_metadata.content_encoding,
                     file_metadata.size_bytes,file_metadata.size_bytes AS size,
                     file_metadata.sha256,file_metadata.safety_status,
-                    file_metadata.overview_json
+                    file_metadata.overview_json,file_metadata.retain_extracted_text,
+                    file_metadata.retention_expires_at,file_metadata.retained_text_json
                 FROM files
                 LEFT JOIN file_metadata ON file_metadata.file_id=files.id
                 WHERE files.id=? AND files.user_id=?
@@ -4276,8 +4452,8 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
             for row in self.list_goals(user_id)
         ]
         files = []
-        for metadata in self.list_files(user_id):
-            row = self.get_file(user_id, metadata["id"])
+        for metadata in self.list_files(user_id, now=now):
+            row = self.get_file(user_id, metadata["id"], now=now)
             if row is None:
                 continue
             files.append({
@@ -4292,6 +4468,8 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                 "safety_status": row["safety_status"] or "safe",
                 "overview": row.get("overview") or {},
                 "created_at": row["created_at"],
+                "retain_extracted_text": bool(row.get("retain_extracted_text", False)),
+                "retention_expires_at": row.get("retention_expires_at"),
             })
         preferences = self.get_notification_preferences(user_id)
         conversation_preferences = self.get_conversation_preferences(user_id)
@@ -4827,6 +5005,23 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                 )
             for file_index, item in enumerate(files):
                 file_id = restored_file_ids[file_index]
+                retain_extracted = bool(
+                    item["retain_extracted_text"]
+                    and item["retention_expires_at"] is not None
+                    and item["retention_expires_at"] > now
+                )
+                retained_json = None
+                if retain_extracted:
+                    from .documents import extract_document
+
+                    try:
+                        extracted = extract_document(
+                            file_id, item["name"], item["mime"], item["content"],
+                            content_encoding=item["content_encoding"],
+                        )
+                        retained_json = self._retained_text_json({"segments": extracted["segments"]})
+                    except Exception as exc:
+                        raise StoreError("could not restore retained document text") from exc
                 self.db.execute(
                     "INSERT INTO files(id,user_id,name,mime,content,created_at) VALUES(?,?,?,?,?,?)",
                     (file_id, user_id, item["name"], item["mime"], item["content"], item["created_at"]),
@@ -4834,12 +5029,15 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                 self.db.execute(
                     """
                     INSERT INTO file_metadata(
-                        file_id,format,content_encoding,size_bytes,sha256,safety_status,overview_json
-                    ) VALUES(?,?,?,?,?,?,?)
+                        file_id,format,content_encoding,size_bytes,sha256,safety_status,overview_json,
+                        retain_extracted_text,retention_expires_at,retained_text_json
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         file_id, item["format"], item["content_encoding"],
                         item["size_bytes"], item["sha256"], "safe", canonical_json(item["overview"]),
+                        int(retain_extracted), item["retention_expires_at"] if retain_extracted else None,
+                        retained_json,
                     ),
                 )
             for item in goals:
@@ -5336,6 +5534,19 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
             raise StoreError("file overview does not match backup content")
         if item.get("safety_status", "safe") != "safe":
             raise StoreError("quarantined files cannot be restored")
+        retain_extracted = item.get("retain_extracted_text", False)
+        if not isinstance(retain_extracted, bool):
+            raise StoreError("invalid file retention backup")
+        retention_expires_at = (
+            cls._number(item, "retention_expires_at", optional=True)
+            if "retention_expires_at" in item else None
+        )
+        created_at = cls._number(item, "created_at")
+        if retain_extracted:
+            if retention_expires_at is None or retention_expires_at <= created_at:
+                raise StoreError("retained file backup needs a valid future expiry")
+        elif retention_expires_at is not None:
+            raise StoreError("disabled file retention cannot have an expiry")
         file_id = item.get("id")
         if file_id is not None and (
             not isinstance(file_id, str) or not file_id or len(file_id) > 180
@@ -5351,7 +5562,9 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
             "size_bytes": prepared["size_bytes"],
             "sha256": prepared["sha256"],
             "overview": overview,
-            "created_at": cls._number(item, "created_at"),
+            "created_at": created_at,
+            "retain_extracted_text": retain_extracted,
+            "retention_expires_at": retention_expires_at,
         }
 
     @classmethod

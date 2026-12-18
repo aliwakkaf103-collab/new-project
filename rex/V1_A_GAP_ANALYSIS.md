@@ -127,6 +127,19 @@ Evidence: the focused delivery/control/notification/scheduling set passed **18 t
 
 Limits: digest grouping is per notification and in-app only; no external channel is sent. Brief outbox digest-delay/frequency-cap scheduling is not yet enforced, and missed-promise tracking remains later E work.
 
+## Completed batch C1: bounded editable document creation and retention
+
+Implemented and tested together:
+
+1. Added deterministic creation for inert UTF-8 text, Markdown, CSV, and JSON documents, with Arabic content preserved and JSON/CSV structure validated before registration.
+2. Creation is limited to 1 MiB and rejects binary, macro/active, path-like, malformed, and oversized inputs. No code or formula is executed.
+3. Added optional extracted-text retention with explicit confirmation, a 1-second to 365-day TTL (seven-day default), bounded retained JSON, and expiry cleanup that preserves the raw inert source file.
+4. Added owner-scoped creation, retained-text, retention-update, and cleanup APIs. Retention state is included in validated backup/restore; derived text is recomputed from the source instead of trusted from backup data.
+
+Evidence: the focused creation/document/portability/security set passed **27 tests**; the complete Rex suite passed **213 tests**; the full repository run passed **1600 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: creation is not a word-processor or office/PDF generator. Raw files retain the existing per-user count/byte limits and are deleted only explicitly; expiry applies only to optional derived text. OCR, semantic indexing, multipart upload, and production malware/quarantine review remain unimplemented.
+
 ## Completed batch: task and reminder lifecycle (schema v6)
 
 Implemented and focused-tested together:
@@ -227,9 +240,9 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 ### C — Safe files and document workflows (partial)
 
 - OCR for image-only/scanned PDFs, semantic/vector ranking, folder sharing, and a persistent encrypted search index are not implemented. Search extracts from the owned source on demand. SQLite/JSON storage is plaintext by default; optional SQLCipher/AES-256-GCM requires an explicit high-entropy environment key and offline migration for an existing database, and legacy plaintext backups are not retroactively encrypted.
-- Multipart upload endpoints, user-selectable extracted-text retention, production malware scanning, and quarantine review workflows remain outside the bounded JSON/base64 intake path.
+- Multipart upload endpoints and production malware scanning/quarantine review remain outside the bounded JSON/base64 intake path. C1 adds optional expiring extracted-text retention; raw source files remain until explicit deletion.
 - Summary focus/output-language controls and translation are not implemented; contradiction detection is a conservative numeric-label heuristic, not a general semantic entailment check.
-- Editable document creation (CAP-A-038), safe conversion (CAP-A-039), and document comparison (CAP-A-040) remain later boundaries.
+- C1 editable creation (CAP-A-038) is complete for bounded text formats. Safe conversion (CAP-A-039) and document comparison (CAP-A-040) remain later C boundaries.
 
 ### D — Conversation and personalization
 
