@@ -37,7 +37,8 @@ READ_ONLY_TOOLS = {
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
-    "task.reopen", "task.rename", "task.update", "task.undo",
+    "task.reopen", "task.rename", "task.update", "task.repeat",
+    "task.undo",
     "reminder.create", "reminder.cancel",
     "goal.create", "goal.complete", "goal.progress", "goal.archive",
     "goal.reopen", "goal.update", "goal.undo", "memory.correct",
@@ -218,6 +219,10 @@ TOOL_DEFINITIONS = {
     "task.update": {
         "title": "تعديل أولوية أو قائمة مهمة محلية", "kind": "write",
         "description": "تغيير أولوية مهمة مفتوحة ومملوكة (-100..100) أو قائمتها بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت المهمة وترفض تعديلًا بلا تغيير، ولا تغيير عنوان أو موعد أو حالة.",
+    },
+    "task.repeat": {
+        "title": "تغيير تكرار مهمة محلية", "kind": "write",
+        "description": "تغيير تكرار مهمة مفتوحة ومملوكة (none/daily/weekly/interval) بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت المهمة وترفض تغييرًا بلا فرق، ولا تغيير عنوان أو موعد أو حالة.",
     },
     "task.undo": {
         "title": "التراجع عن تغيير مهمة محلية", "kind": "write",
@@ -1112,6 +1117,34 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             result["list_name"] = _string(
                 arguments.get("list_name"), "list_name", 80)
         return result
+    if tool == "task.repeat":
+        # Selector names the open task; recurrence is the stated
+        # change. repeat_minutes is derived for none/daily/weekly
+        # (and must agree when supplied, mirroring reminder.create)
+        # and required only for a custom interval, so the model
+        # cannot propose a contradictory pair an approved card
+        # could never execute.
+        if "recurrence" not in arguments:
+            raise ToolError("task.repeat needs recurrence")
+        selector = _task_selector(
+            tool, {k: v for k, v in arguments.items()
+                   if k not in {"recurrence", "repeat_minutes"}})
+        recurrence = arguments.get("recurrence")
+        if recurrence not in {"none", "interval", "daily", "weekly"}:
+            raise ToolError("invalid recurrence")
+        derived = {"none": 0, "daily": 1_440, "weekly": 10_080}
+        if recurrence == "interval":
+            repeat = _integer(
+                arguments.get("repeat_minutes"), "repeat_minutes",
+                1, MAX_REPEAT_MINUTES)
+        else:
+            repeat = derived[recurrence]
+            if "repeat_minutes" in arguments and _integer(
+                    arguments.get("repeat_minutes"), "repeat_minutes",
+                    0, MAX_REPEAT_MINUTES) != repeat:
+                raise ToolError("recurrence and repeat_minutes disagree")
+        return {**selector, "recurrence": recurrence,
+                "repeat_minutes": repeat}
     if tool == "goal.create":
         allowed = {"title", "description", "target_at"}
         if not set(arguments) <= allowed or "title" not in arguments:
@@ -2767,6 +2800,24 @@ def execute_local_tool(
         result = store.update_task(
             user_id, row["id"], now=now,
             _manage_transaction=manage_transaction, **changes,
+        )
+        if result is None:
+            raise ToolError("task not found for this user", "not_found")
+    elif tool == "task.repeat":
+        # Re-resolve open at execution; an already-equal recurrence
+        # fails closed instead of writing history for a change
+        # that is not one. Due time/title/status stay untouched;
+        # the store recomputes the recurrence anchor from the
+        # existing due time and timezone.
+        row = resolve_open_task(store, user_id, args)
+        if (row.get("recurrence") or "none") == args["recurrence"] and \
+                int(row.get("repeat_minutes", 0)) == args["repeat_minutes"]:
+            raise ToolError("task.repeat is unchanged", "no_change")
+        result = store.update_task(
+            user_id, row["id"], now=now,
+            repeat_minutes=args["repeat_minutes"],
+            recurrence=args["recurrence"],
+            _manage_transaction=manage_transaction,
         )
         if result is None:
             raise ToolError("task not found for this user", "not_found")

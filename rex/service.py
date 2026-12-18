@@ -545,7 +545,8 @@ class RexService:
                     "memory.correct key not found for this user"]
                 return item, None
         if tool in {"task.complete", "task.reschedule", "reminder.cancel",
-                    "task.reopen", "task.rename", "task.update"}:
+                    "task.reopen", "task.rename", "task.update",
+                    "task.repeat"}:
             # Resolve title/query (or verify the id) against this user's
             # open tasks now, so the approval payload carries the exact
             # task_id and an ambiguous/missing/finished task is rejected
@@ -587,11 +588,26 @@ class RexService:
                     f"task.update current priority="
                     f"{row.get('priority', 0)} list_name="
                     f"{str(row.get('list_name', ''))[:80]}"]
+            if tool == "task.repeat":
+                # Reject a no-op recurrence change visibly: the card
+                # would change nothing.
+                if (row.get("recurrence") or "none") == \
+                        normalized.get("recurrence") and int(
+                        row.get("repeat_minutes", 0)) == \
+                        normalized.get("repeat_minutes"):
+                    item["review"]["findings"] = findings + [
+                        "task.repeat is unchanged"]
+                    return item, None
+                findings = findings + [
+                    f"task.repeat current recurrence="
+                    f"{row.get('recurrence') or 'none'} "
+                    f"repeat_minutes={row.get('repeat_minutes', 0)}"]
             findings = findings + [
                 f"{tool} current status={row.get('status')}"]
             reviewed = {k: normalized[k]
                         for k in ("due_at", "new_title", "priority",
-                                  "list_name")
+                                  "list_name", "recurrence",
+                                  "repeat_minutes")
                         if k in normalized}
             normalized = {"task_id": row["id"], **reviewed}
         if tool in {"goal.complete", "goal.progress", "goal.archive",
