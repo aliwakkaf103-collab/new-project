@@ -701,6 +701,29 @@ class RexService:
                 f"status={row.get('status')}"]
             normalized = {"longtask_id": row["id"],
                           "new_title": normalized["new_title"]}
+        if tool == "longtask.step_add":
+            # Resolve to one step-addable owned long task before any
+            # card, pin exact id + step + current total so a step
+            # added after the card fails closed; a full (20-step) or
+            # finished task is rejected visibly, never a dead card.
+            try:
+                from .tools import resolve_step_addable_longtask
+
+                row = resolve_step_addable_longtask(
+                    self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            steps = row.get("steps")
+            total = len(steps) if isinstance(steps, list) \
+                else int(row.get("total_steps", 0))
+            findings = findings + [
+                f"longtask.step_add title={row.get('title')} "
+                f"status={row.get('status')} steps={total}->"
+                f"{total + 1} step={normalized.get('step')}"]
+            normalized = {"longtask_id": row["id"],
+                          "step": normalized["step"],
+                          "expected_total_steps": total}
         if tool in {"longtask.pause", "longtask.resume", "longtask.cancel"}:
             # Same gate as task/goal/notification lifecycle: resolve
             # title/query (or verify the id) against this user's long

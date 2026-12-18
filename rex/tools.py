@@ -46,7 +46,7 @@ WRITE_TOOLS = {
     "memory.review.resolve",
     "notification.snooze", "notification.read",
     "longtask.create", "longtask.pause", "longtask.resume",
-    "longtask.rename", "longtask.undo",
+    "longtask.rename", "longtask.undo", "longtask.step_add",
     "longtask.cancel", "longtask.advance", "longtask.attach",
     "brief.schedule.set",
     "occurrence.complete", "occurrence.cancel",
@@ -304,6 +304,10 @@ TOOL_DEFINITIONS = {
     "longtask.undo": {
         "title": "التراجع عن تغيير مهمة طويلة محلية", "kind": "write",
         "description": "التراجع عن آخر إعادة تسمية أو تغيير حالة (تشغيل/إيقاف مؤقت/إلغاء) على مهمة طويلة مملوكة بعد موافقة تطابق الحمولة تماماً؛ لا يتراجع عن الإنشاء فلا يحذف مهمة، ولا يستعيد محذوفة، ولا يتراجع عن إكمال خطوة قد تكون نفّذت أداة مرفقة.",
+    },
+    "longtask.step_add": {
+        "title": "إضافة خطوة لمهمة طويلة محلية", "kind": "write",
+        "description": "إضافة خطوة نصية واحدة لنهاية مهمة طويلة غير منجزة/ملغاة ومملوكة (بحد أقصى 20 خطوة) بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت عدد الخطوات الحالي قبل البطاقة فأي إضافة أحدث تفشل مغلقًا، ولا بدء ولا تنفيذ للخطوة الجديدة ولا تغيير حالة أو تقدّم.",
     },
     "longtask.pause": {
         "title": "إيقاف مهمة طويلة مؤقتًا", "kind": "write",
@@ -1370,6 +1374,28 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
                    if k != "new_title"})
         return {**selector, "new_title": _string(
             arguments.get("new_title"), "new_title", 200)}
+    if tool == "longtask.step_add":
+        # Proposal form: one selector + the stated step text; the
+        # model never names a count. Local review resolves the task
+        # and pins longtask_id + step + expected_total_steps into
+        # the approval payload; that pinned form is re-validated
+        # here at execution.
+        if set(arguments) == {"longtask_id", "step",
+                              "expected_total_steps"}:
+            return {
+                "longtask_id": _string(
+                    arguments.get("longtask_id"), "longtask_id", 180),
+                "step": _string(arguments.get("step"), "step", 200),
+                "expected_total_steps": _integer(
+                    arguments.get("expected_total_steps"),
+                    "expected_total_steps", 1, 19),
+            }
+        if "step" not in arguments:
+            raise ToolError("longtask.step_add needs step")
+        selector = _longtask_selector(
+            tool, {k: v for k, v in arguments.items() if k != "step"})
+        return {**selector, "step": _string(
+            arguments.get("step"), "step", 200)}
     if tool in {"longtask.pause", "longtask.resume", "longtask.cancel"}:
         return _longtask_selector(tool, arguments)
     if tool == "longtask.undo":
@@ -1820,6 +1846,27 @@ def resolve_renameable_longtask(store: Store, user_id: str,
         store, user_id, selector,
         {"pending", "running", "paused", "interrupted"},
         "renameable")
+
+
+def resolve_step_addable_longtask(store: Store, user_id: str,
+                                  selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one not-completed/cancelled owned long task with room.
+
+    A task already at the 20-step cap fails here so review never
+    makes a dead card.
+    """
+    row = _resolve_longtask(
+        store, user_id, selector,
+        {"pending", "running", "paused", "interrupted"},
+        "step-addable")
+    steps = row.get("steps")
+    total = len(steps) if isinstance(steps, list) \
+        else int(row.get("total_steps", 0))
+    if total >= 20:
+        raise ToolError(
+            "longtask.step_add task already has 20 steps",
+            "invalid_state")
+    return row
 
 
 def resolve_advanceable_longtask(store: Store, user_id: str,
@@ -3158,6 +3205,33 @@ def execute_local_tool(
             "current_step": updated.get("current_step", 0),
             "total_steps": updated.get("total_steps", 0),
             "progress": updated.get("progress", 0),
+        }
+    elif tool == "longtask.step_add":
+        # Execution requires the review-pinned form: a bare selector
+        # has no pinned step count, so it can never append to a plan
+        # that changed after the card. Re-resolving fails a stale
+        # card closed when the task finished meanwhile; the store
+        # re-checks the pinned count under its lock. Appending never
+        # starts or runs the new step.
+        if "longtask_id" not in args \
+                or "expected_total_steps" not in args:
+            raise ToolError(
+                "longtask.step_add needs a review-pinned longtask_id "
+                "and expected_total_steps", "invalid_state")
+        row = resolve_step_addable_longtask(store, user_id, args)
+        updated = store.add_long_task_step(
+            user_id, row["id"], args["step"], now=now,
+            expected_total_steps=args["expected_total_steps"],
+            _manage_transaction=manage_transaction,
+        )
+        result = {
+            "id": updated["id"], "title": updated["title"],
+            "status": updated["status"],
+            "current_step": updated.get("current_step", 0),
+            "total_steps": updated.get("total_steps", 0),
+            "progress": updated.get("progress", 0),
+            "added_step": args["step"],
+            "step_index": args["expected_total_steps"],
         }
     elif tool in {"longtask.pause", "longtask.resume", "longtask.cancel"}:
         # Re-resolve at execution: state may have changed after the
