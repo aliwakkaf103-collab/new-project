@@ -32,6 +32,7 @@ OWNER_COUNT_QUERIES = {
     "memory_metadata": "SELECT COUNT(*) FROM memory_metadata WHERE user_id=?",
     "notification_history": "SELECT COUNT(*) FROM notification_history WHERE user_id=?",
     "notification_preferences": "SELECT COUNT(*) FROM notification_preferences WHERE user_id=?",
+    "notification_type_preferences": "SELECT COUNT(*) FROM notification_type_preferences WHERE user_id=?",
     "notifications": "SELECT COUNT(*) FROM notifications WHERE user_id=?",
     "person_aliases": "SELECT COUNT(*) FROM person_aliases WHERE user_id=?",
     "person_registry": "SELECT COUNT(*) FROM person_registry WHERE user_id=?",

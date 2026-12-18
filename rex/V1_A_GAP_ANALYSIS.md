@@ -101,6 +101,19 @@ Evidence: the focused calendar/security/portability set passed **14 tests**; the
 
 Limits: this is a local calendar API/store increment, not a synced Google Calendar integration or sent invitation. Grouped notification digests/frequency caps and complete missed-promise workflows remain later E work.
 
+## Completed batch E2a: grouped inbox and consented per-type controls
+
+Implemented and tested together:
+
+1. Added grouped task/brief inbox views while retaining the established flat notification items for compatibility.
+2. Added persistent per-type enable controls for task reminders and local briefs. Opting out defers work without consuming it; re-enabling delivers it, and another tenant's controls are unchanged.
+3. Added bounded digest-delay, frequency-cap, and window fields plus explicit in-app channel consent. Non-in-app channels and missing consent are rejected; no external channel was enabled.
+4. Included controls in portable backup/restore and account-deletion enumeration with owner isolation.
+
+Evidence: the focused notification/control/security/portability/calendar set passed **28 tests**; the complete Rex suite passed **204 tests**; the full repository run passed **1591 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: E2a persists digest/cap preferences but does not yet enforce digest delivery or frequency caps during `deliver_due`; E2b covers that enforcement. Missed-promise reschedule/complete/drop tracking remains later E work.
+
 ## Completed batch: task and reminder lifecycle (schema v6)
 
 Implemented and focused-tested together:
@@ -227,7 +240,7 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 - Telegram channel preparation is a disabled catalog/readiness manifest only. It reads no bot token, exposes no send/publish route, and performs no network or external delivery; activation requires separate explicit approval.
 - Evidence: the complete Rex suite passed **115 tests in 17.22s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1497 passed, 10 skipped, 16 deselected, 3 failed in 168.61s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-channels.log`. This is disabled-preparation evidence only, not an activated channel or delivery test.
 - Local day/week/agenda calendar, event creation/editing, conflict/buffer analysis, and invitation drafts without sending (E1 is complete above; live calendar sync remains disabled).
-- Grouped notification center, per-type disable controls, digest timing, frequency caps, and consented channel preferences.
+- Grouped notification center, per-type disable controls, and consented in-app channel preferences (E2a complete; E2b digest timing/frequency enforcement and E3 missed-promise actions remain).
 - Complete missed-promise tracking and neutral reschedule/complete/drop actions.
 
 ### F — Security, PWA, portability, and acceptance evidence

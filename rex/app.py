@@ -35,6 +35,7 @@ from .integrations import (
     build_briefing,
     fetch_provider,
 )
+from .notifications import NotificationControlError
 from .personal import build_local_brief
 from .provenance import ProvenanceError
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, parse_clock
@@ -268,6 +269,17 @@ class NotificationPreferencesIn(BaseModel):
     quiet_end: str | None = None
 
 
+class NotificationTypePreferenceIn(BaseModel):
+    kind: str = Field(min_length=1, max_length=30)
+    enabled: bool
+    channel: str = Field(default="in_app", max_length=30)
+    channel_consent: bool = True
+    digest_after_minutes: int = Field(default=0, ge=0, le=10080)
+    frequency_cap: int = Field(default=0, ge=0, le=1000)
+    window_minutes: int = Field(default=60, ge=1, le=10080)
+    model_config = {"extra": "forbid"}
+
+
 class ChatIn(BaseModel):
     text: str = Field(min_length=1, max_length=4_000)
 
@@ -469,6 +481,10 @@ def create_app(
             409 if exc.code in {"conflict", "confirmation_required"} else 400
         )
         return _json_error(status, str(exc), exc.code)
+
+    @app.exception_handler(NotificationControlError)
+    async def notification_control_error(_request: Request, exc: NotificationControlError) -> JSONResponse:
+        return _json_error(400, str(exc), exc.code)
 
     @app.exception_handler(AccountError)
     async def account_error(_request: Request, exc: AccountError) -> JSONResponse:
@@ -988,15 +1004,38 @@ def create_app(
         return {
             "items": items,
             "unread_count": sum(row["status"] == "unread" for row in items),
+            "groups": store.group_notifications(context.user_id),
             "channel": "in_app",
             "quiet": store.notification_quiet_status(context.user_id, clock()),
             "live": False,
+        }
+
+    @router.get("/api/notification-type-preferences")
+    def notification_type_preferences(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {
+            "items": store.get_notification_type_preferences(context.user_id),
+            "live": False, "external_action": False,
+        }
+
+    @router.post("/api/notification-type-preferences")
+    def update_notification_type_preference(
+        payload: NotificationTypePreferenceIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        return {
+            "item": store.update_notification_type_preference(
+                context.user_id, payload.kind, payload.enabled, payload.channel,
+                payload.channel_consent, payload.digest_after_minutes,
+                payload.frequency_cap, payload.window_minutes, clock(),
+            ),
+            "live": False, "external_action": False,
         }
 
     @router.get("/api/notification-preferences")
     def get_notification_preferences(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
         return {
             "item": store.get_notification_preferences(context.user_id),
+            "types": store.get_notification_type_preferences(context.user_id),
             "quiet": store.notification_quiet_status(context.user_id, clock()),
             "live": False,
         }
@@ -1021,6 +1060,7 @@ def create_app(
         )
         return {
             "item": row,
+            "types": store.get_notification_type_preferences(context.user_id),
             "quiet": store.notification_quiet_status(context.user_id, clock()),
             "live": False,
         }

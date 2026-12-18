@@ -23,6 +23,7 @@ from typing import Any, Callable
 
 from .calendar import CalendarError, CalendarMixin
 from .importer import ImportMixin
+from .notifications import NotificationControlError, NotificationMixin
 from .provenance import ProvenanceError, ProvenanceMixin
 from .scheduling import (
     DEFAULT_TIMEZONE,
@@ -157,7 +158,7 @@ LEFT JOIN task_metadata ON task_metadata.task_id=tasks.id
 """
 
 
-class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin):
+class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, NotificationMixin):
     """A small, thread-safe store for the local V1-A journeys.
 
     A single connection is guarded by an reentrant lock.  File-backed databases use
@@ -415,6 +416,18 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin):
                     quiet_start INTEGER,
                     quiet_end INTEGER,
                     updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS notification_type_preferences(
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    channel TEXT NOT NULL DEFAULT 'in_app',
+                    channel_consent INTEGER NOT NULL DEFAULT 1,
+                    digest_after_minutes INTEGER NOT NULL DEFAULT 0,
+                    frequency_cap INTEGER NOT NULL DEFAULT 0,
+                    window_minutes INTEGER NOT NULL DEFAULT 60,
+                    updated_at REAL,
+                    PRIMARY KEY(user_id,kind)
                 );
                 CREATE TABLE IF NOT EXISTS conversation_preferences(
                     user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -2089,6 +2102,44 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin):
                         "remaining_due": len(deferred_tasks),
                     }
 
+                if not self.notification_type_enabled(user_id, "task"):
+                    deferred_snoozed = self.db.execute(
+                        """
+                        SELECT * FROM notifications
+                        WHERE user_id=? AND status='snoozed' AND due_at<=?
+                        ORDER BY due_at,created_at
+                        """,
+                        (user_id, now),
+                    ).fetchall()
+                    deferred_tasks = self.db.execute(
+                        """
+                        SELECT * FROM tasks
+                        WHERE user_id=? AND status='pending' AND due_at<=?
+                        ORDER BY due_at,created_at
+                        """,
+                        (user_id, now),
+                    ).fetchall()
+                    deferred = [
+                        {
+                            "kind": "notification", "id": row["id"], "task_id": row["task_id"],
+                            "title": row["title"], "due_at": row["due_at"],
+                            "deliver_at": None, "reason": "type_disabled",
+                        }
+                        for row in deferred_snoozed
+                    ] + [
+                        {
+                            "kind": "task", "id": row["id"], "task_id": row["id"],
+                            "title": row["title"], "due_at": row["due_at"],
+                            "deliver_at": None, "reason": "type_disabled",
+                        }
+                        for row in deferred_tasks
+                    ]
+                    self.db.commit()
+                    return {
+                        "claimed": [], "notifications": [], "deferred": deferred,
+                        "quiet_hours": False, "remaining_due": len(deferred_tasks),
+                    }
+
                 snoozed = self.db.execute(
                     """
                     SELECT * FROM notifications
@@ -3707,6 +3758,16 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin):
                     """,
                     (user_id,),
                 ).fetchall()
+                if not self.notification_type_enabled(user_id, "brief"):
+                    self.db.commit()
+                    return {
+                        "items": [],
+                        "deferred": [{
+                            "kind": "brief", "deliver_at": None, "reason": "type_disabled",
+                        }],
+                        "next_at": schedule["next_at"], "quiet_hours": False,
+                        "delivery": "local_outbox", "external_delivery": False, "live": False,
+                    }
                 quiet = self.notification_quiet_status(user_id, now)
                 if quiet["quiet"] and (schedule["next_at"] <= now or pending):
                     deferred_at = float(quiet["deliver_at"])
@@ -4167,6 +4228,7 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin):
         brief_outbox = self.list_brief_outbox(user_id, MAX_BRIEF_OUTBOX)
         provenance = self.export_provenance(user_id)
         calendar = self.export_calendar(user_id)
+        notification_controls = self.export_notification_controls(user_id)
         return {
             "format": "rex-v1-backup",
             "version": 1,
@@ -4209,6 +4271,7 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin):
             ],
             **provenance,
             **calendar,
+            **notification_controls,
         }
 
     def restore_data(self, user_id: str, data: dict[str, Any], now: float | None = None) -> dict[str, int]:
@@ -4224,7 +4287,8 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin):
                 "memories", "memory_history", "memory_derivatives", "tasks", "task_history",
                 "approvals", "long_tasks", "notifications", "files", "goals",
                 "conversation_turns", "brief_outbox", "people",
-                "personal_preferences", "personal_promises", "calendar_events"
+                "personal_preferences", "personal_promises", "calendar_events",
+                "notification_type_preferences"
             )
         }
         if any(not isinstance(items, list) or len(items) > 1000 for items in sections.values()):
@@ -4277,6 +4341,12 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin):
             calendar_events = self.validate_calendar_backup(sections["calendar_events"])
         except CalendarError as exc:
             raise StoreError(str(exc)) from exc
+        try:
+            notification_controls = self.validate_notification_controls_backup(
+                sections["notification_type_preferences"]
+            )
+        except NotificationControlError as exc:
+            raise StoreError(str(exc)) from exc
         if sum(item["size_bytes"] for item in files) > MAX_USER_FILE_BYTES:
             raise StoreError("backup file content exceeds the restore limit")
         preferences = (
@@ -4288,6 +4358,7 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin):
         if len(exported_task_ids) != len(set(exported_task_ids)):
             raise StoreError("duplicate task id in backup")
         with self.lock, self.db:
+            self.db.execute("DELETE FROM notification_type_preferences WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM calendar_events WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM person_aliases WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM person_registry WHERE user_id=?", (user_id,))
@@ -4711,6 +4782,7 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin):
                 )
             self.restore_provenance_locked(user_id, provenance)
             self.restore_calendar_locked(user_id, calendar_events)
+            self.restore_notification_controls_locked(user_id, notification_controls)
             counts = {
                 "memories": len(memories),
                 "tasks": len(tasks),
@@ -4728,6 +4800,8 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin):
                     counts[name] = len(provenance[name])
             if calendar_events:
                 counts["calendar_events"] = len(calendar_events)
+            if notification_controls:
+                counts["notification_type_preferences"] = len(notification_controls)
             self._audit_locked(user_id, "backup.restored", counts, now)
         return counts
 
