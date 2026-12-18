@@ -133,7 +133,7 @@ Implemented and tested together:
 
 1. Added deterministic creation for inert UTF-8 text, Markdown, CSV, and JSON documents, with Arabic content preserved and JSON/CSV structure validated before registration.
 2. Creation is limited to 1 MiB and rejects binary, macro/active, path-like, malformed, and oversized inputs. No code or formula is executed.
-3. Added optional extracted-text retention with explicit confirmation, a 1-second to 365-day TTL (seven-day default), bounded retained JSON, and expiry cleanup that preserves the raw inert source file.
+3. Added optional extracted-text retention with explicit confirmation for creation/conversion enable and for later enable/clear, a 1-second to 365-day TTL (seven-day default), bounded retained JSON, and expiry cleanup that preserves the raw inert source file.
 4. Added owner-scoped creation, retained-text, retention-update, and cleanup APIs. Retention state is included in validated backup/restore; derived text is recomputed from the source instead of trusted from backup data.
 
 Evidence: the focused creation/document/portability/security set passed **27 tests**; the complete Rex suite passed **213 tests**; the full repository run passed **1600 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
@@ -147,7 +147,7 @@ Implemented and tested together:
 1. Added bounded conversion among inert text, Markdown, CSV, and JSON using local standard-library parsers/serializers only.
 2. Text/Markdown conversion is line-oriented, CSV conversion preserves rows, and JSON is handled as data with Arabic text preserved. CSV output uses deterministic quoting and line endings.
 3. Binary office/PDF sources, unsupported target formats, malformed input, ambiguous JSON-to-CSV shapes, and outputs above 1 MiB are rejected. No model, external converter, upload, macro, or code execution is involved.
-4. `POST /api/documents/convert` requires an owned source file, creates a separate inert output file, supports the same optional retention controls as C1, and leaves the source unchanged.
+4. `POST /api/documents/convert` requires an owned source file, creates a separate inert output file, supports the same optional retention controls as C1 (including `confirm: true` when enabling), and leaves the source unchanged.
 
 Evidence: the focused creation/conversion/document/portability/security set passed **30 tests**; the complete Rex suite passed **216 tests**; the full repository run passed **1603 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
 
