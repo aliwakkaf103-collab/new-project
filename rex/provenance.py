@@ -406,12 +406,13 @@ class ProvenanceMixin:
     def create_promise(
         self, user_id: str, category: str, title: str,
         consent: bool = False, confirmed_at: float | None = None,
-        now: float | None = None,
+        now: float | None = None, *, due_at: Any = None,
     ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
         category = _category(category)
         title = _text(title, "promise title", 500)
         confirmed = _consent(consent, confirmed_at, now)
+        due_at = self._backup_time(due_at, "promise due_at", optional=True)
         with self.lock, self.db:
             count = self.db.execute(
                 "SELECT COUNT(*) FROM personal_promises WHERE user_id=?", (user_id,)
@@ -423,10 +424,10 @@ class ProvenanceMixin:
                 """
                 INSERT INTO personal_promises(
                     id,user_id,category,title,status,consent,confirmed_at,
-                    created_at,updated_at,completed_at
-                ) VALUES(?,?,?,?,'pending',?,?,?,?,NULL)
+                    created_at,updated_at,completed_at,due_at,reminded_at
+                ) VALUES(?,?,?,?,'pending',?,?,?,?,NULL,?,NULL)
                 """,
-                (promise_id, user_id, category, title, int(True), confirmed, now, now),
+                (promise_id, user_id, category, title, int(True), confirmed, now, now, due_at),
             )
             self._audit_locked(
                 user_id, "promise.created", {"promise_id": promise_id, "category": category}, now
@@ -494,6 +495,75 @@ class ProvenanceMixin:
             result["consent"] = _boolean(result["consent"])
             return result
 
+    def reschedule_promise(
+        self, user_id: str, promise_id: str, due_at: Any,
+        now: float | None = None, *, confirm: bool = False,
+    ) -> dict[str, Any]:
+        if confirm is not True:
+            raise ProvenanceError("confirmed promise reschedule required", "confirmation_required")
+        now = float(time.time() if now is None else now)
+        due = self._backup_time(due_at, "promise due_at")
+        if due < now:
+            raise ProvenanceError("promise due date cannot be in the past")
+        with self.lock, self.db:
+            row = self.db.execute(
+                "SELECT * FROM personal_promises WHERE id=? AND user_id=?",
+                (promise_id, user_id),
+            ).fetchone()
+            if row is None:
+                raise ProvenanceError("promise not found", "not_found")
+            if row["status"] != "pending":
+                raise ProvenanceError("only pending promises can be rescheduled", "invalid_state")
+            self.db.execute(
+                """
+                UPDATE personal_promises
+                SET due_at=?,reminded_at=NULL,status='pending',completed_at=NULL,updated_at=?
+                WHERE id=? AND user_id=?
+                """,
+                (due, now, promise_id, user_id),
+            )
+            self._audit_locked(
+                user_id, "promise.rescheduled", {"promise_id": promise_id, "due_at": due}, now,
+            )
+            updated = self.db.execute(
+                "SELECT * FROM personal_promises WHERE id=? AND user_id=?",
+                (promise_id, user_id),
+            ).fetchone()
+            result = dict(updated)
+            result["consent"] = _boolean(result["consent"])
+            return result
+
+    def mark_promise_reminded(
+        self, user_id: str, promise_id: str, now: float | None = None, *, confirm: bool = False,
+    ) -> dict[str, Any]:
+        """Record a local follow-up timestamp; never send an external reminder."""
+        if confirm is not True:
+            raise ProvenanceError("confirmed promise reminder required", "confirmation_required")
+        now = float(time.time() if now is None else now)
+        with self.lock, self.db:
+            row = self.db.execute(
+                "SELECT * FROM personal_promises WHERE id=? AND user_id=?",
+                (promise_id, user_id),
+            ).fetchone()
+            if row is None:
+                raise ProvenanceError("promise not found", "not_found")
+            if row["status"] != "pending" or row["due_at"] is None:
+                raise ProvenanceError("a dated pending promise is required", "invalid_state")
+            self.db.execute(
+                "UPDATE personal_promises SET reminded_at=?,updated_at=? WHERE id=? AND user_id=?",
+                (now, now, promise_id, user_id),
+            )
+            self._audit_locked(
+                user_id, "promise.reminded", {"promise_id": promise_id}, now,
+            )
+            updated = self.db.execute(
+                "SELECT * FROM personal_promises WHERE id=? AND user_id=?",
+                (promise_id, user_id),
+            ).fetchone()
+            result = dict(updated)
+            result["consent"] = _boolean(result["consent"])
+            return result
+
     # ---- version-compatible backup sections -------------------------------
     @staticmethod
     def _backup_time(value: Any, label: str, *, optional: bool = False) -> float | None:
@@ -541,7 +611,8 @@ class ProvenanceMixin:
                     "category": row["category"], "title": row["title"], "status": row["status"],
                     "consent": bool(row["consent"]), "confirmed_at": row["confirmed_at"],
                     "created_at": row["created_at"], "updated_at": row["updated_at"],
-                    "completed_at": row["completed_at"],
+                    "completed_at": row["completed_at"], "due_at": row["due_at"],
+                    "reminded_at": row["reminded_at"],
                 })
         return {
             "people": people,
@@ -613,6 +684,8 @@ class ProvenanceMixin:
                 "created_at": created,
                 "updated_at": self._backup_time(item.get("updated_at"), "promise updated_at"),
                 "completed_at": self._backup_time(item.get("completed_at"), "promise completed_at", optional=True),
+                "due_at": self._backup_time(item.get("due_at"), "promise due_at", optional=True),
+                "reminded_at": self._backup_time(item.get("reminded_at"), "promise reminded_at", optional=True),
             })
         return {
             "people": normalized_people,
@@ -658,12 +731,12 @@ class ProvenanceMixin:
                 """
                 INSERT INTO personal_promises(
                     id,user_id,category,title,status,consent,confirmed_at,
-                    created_at,updated_at,completed_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                    created_at,updated_at,completed_at,due_at,reminded_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (secrets.token_urlsafe(12), user_id, item["category"], item["title"],
                  item["status"], 1, item["confirmed_at"], item["created_at"],
-                 item["updated_at"], item["completed_at"]),
+                 item["updated_at"], item["completed_at"], item["due_at"], item["reminded_at"]),
             )
 
 
