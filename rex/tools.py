@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from .calendar import MAX_CALENDAR_EVENT_SECONDS, CalendarError
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, get_zone
 from .service import RexService, normalise_text, parse_datetime, parse_reminder
 from .store import (
@@ -54,7 +55,7 @@ WRITE_TOOLS = {
     "conversation.preferences.set", "brief.outbox.clear",
     "conversation.clear", "task.delete", "goal.delete",
     "longtask.delete", "notification.read_all", "notification.unsnooze",
-    "notification.unread",
+    "notification.unread", "calendar.create",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -236,6 +237,10 @@ TOOL_DEFINITIONS = {
     "reminder.cancel": {
         "title": "إلغاء تذكير محلي", "kind": "write",
         "description": "إلغاء تذكير/مهمة مفتوحة ومملوكة بعد موافقة تطابق الحمولة تماماً؛ لا حذف.",
+    },
+    "calendar.create": {
+        "title": "إنشاء حدث تقويم محلي", "kind": "write",
+        "description": "إنشاء حدث تقويم محلي مملوك بعد موافقة تطابق الحمولة تماماً؛ تعارض مع حدث مؤكد يفشل مغلقًا ولا يُحجز فوقه، ولا مزامنة أو دعوات أو إرسال خارجي.",
     },
     "goal.create": {
         "title": "إنشاء هدف محلي", "kind": "write",
@@ -1038,6 +1043,43 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "repeat_minutes": repeat,
             "recurrence": recurrence,
             "timezone": timezone_name,
+        }
+    if tool == "calendar.create":
+        # The model proposes only what the user stated: title, start,
+        # end, and optionally timezone/location/description.  Never an
+        # id, user, provider, status, buffer, or conflict override --
+        # an overlapping confirmed event fails closed at execution
+        # instead of being double-booked behind the approval card.
+        allowed = {"title", "start_at", "end_at", "timezone", "location",
+                   "description"}
+        if not set(arguments) <= allowed or not {
+                "title", "start_at", "end_at"} <= set(arguments):
+            raise ToolError("invalid calendar.create arguments")
+        start_at = _epoch(arguments.get("start_at"), "start_at", now)
+        end_at = _epoch(arguments.get("end_at"), "end_at", now)
+        if end_at <= start_at or end_at - start_at > MAX_CALENDAR_EVENT_SECONDS:
+            raise ToolError("invalid calendar.create duration")
+        if end_at <= now:
+            raise ToolError("calendar.create end_at must be in the future")
+        timezone_name = _string(
+            arguments.get("timezone", DEFAULT_TIMEZONE), "timezone", 100)
+        try:
+            get_zone(timezone_name)
+        except ScheduleError as exc:
+            raise ToolError("invalid timezone") from exc
+        location = arguments.get("location", "")
+        description = arguments.get("description", "")
+        if not isinstance(location, str) or len(location) > 500:
+            raise ToolError("invalid tool field: location")
+        if not isinstance(description, str) or len(description) > 2000:
+            raise ToolError("invalid tool field: description")
+        return {
+            "title": _string(arguments.get("title"), "title", 200),
+            "start_at": start_at,
+            "end_at": end_at,
+            "timezone": timezone_name,
+            "location": location.strip(),
+            "description": description.strip(),
         }
     if tool in {"task.complete", "reminder.cancel"}:
         return _task_selector(tool, arguments)
@@ -2873,6 +2915,34 @@ def execute_local_tool(
             idempotency_key=idempotency_key,
             _manage_transaction=manage_transaction,
         )
+    elif tool == "calendar.create":
+        # confirm_conflicts stays False: the approval card approved
+        # this event, not an unseen double-booking, so a conflict
+        # (including replaying an already-created identical event)
+        # fails closed with a visible error instead of duplicating.
+        try:
+            created = store.create_calendar_event(
+                user_id, args["title"], args["start_at"], args["end_at"],
+                timezone_name=args["timezone"], location=args["location"],
+                description=args["description"], now=now,
+            )
+        except CalendarError as exc:
+            raise ToolError(str(exc), exc.code) from exc
+        item = created["item"]
+        result = {
+            "item": {
+                "title": item["title"][:200],
+                "start_at": item["start_at"], "end_at": item["end_at"],
+                "start_local": item["start_local"],
+                "end_local": item["end_local"],
+                "timezone": item["timezone"],
+                "location": item["location"][:200],
+                "status": item["status"],
+            },
+            "conflicts": [],
+            "live": False,
+            "external_action": False,
+        }
     elif tool in {"task.complete", "task.reschedule", "reminder.cancel"}:
         row = resolve_open_task(store, user_id, args)
         changes: dict[str, Any] = {}
