@@ -1062,6 +1062,33 @@ class Store:
             raise StoreError("memory history not found")
         return [self._decode_memory_history(row) for row in rows]
 
+    def list_task_history(self, user_id: str, task_id: str) -> list[dict[str, Any]]:
+        """Owner-scoped task provenance rows, chronological.
+
+        Fails closed when the task has no history for this user, so a
+        foreign or invented task id can never read another owner's
+        history. Snapshots are decoded dicts or None.
+        """
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM task_history WHERE user_id=? AND task_id=? ORDER BY id",
+                (user_id, task_id),
+            ).fetchall()
+        if not rows:
+            raise StoreError("task history not found")
+        result = []
+        for row in rows:
+            item = dict(row)
+            for field in ("before_snapshot", "after_snapshot"):
+                raw = item.get(field)
+                if isinstance(raw, str):
+                    try:
+                        item[field] = json.loads(raw)
+                    except (ValueError, TypeError):
+                        item[field] = None
+            result.append(item)
+        return result
+
     def peek_memory_undo(
         self, user_id: str, key: str
     ) -> dict[str, Any] | None:

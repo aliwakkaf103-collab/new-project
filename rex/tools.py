@@ -27,7 +27,7 @@ READ_ONLY_TOOLS = {
     "task.list", "goal.list", "brief.local", "notification.list",
     "memory.list", "file.list", "approval.list", "longtask.list",
     "brief.schedule", "occurrence.list", "notification.preferences",
-    "conversation.preferences", "memory.history",
+    "conversation.preferences", "memory.history", "task.history",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -107,6 +107,10 @@ TOOL_DEFINITIONS = {
     "memory.history": {
         "title": "عرض تاريخ ذاكرة محلية", "kind": "read",
         "description": "عرض أحدث أحداث ذاكرة مملوكة واحدة بمفتاحها الدقيق (إجراء ووقت وقيم قبل/بعد مقصوصة ومصدر)، بحد أقصى محدود ودون معرّفات داخلية؛ قراءة فقط لا تصحّح ولا تحذف.",
+    },
+    "task.history": {
+        "title": "عرض تاريخ مهمة محلية", "kind": "read",
+        "description": "عرض أحدث أحداث مهمة مملوكة واحدة (إنشاء/إكمال/تأجيل/تراجع) مع العنوان والحالة والموعد قبل/بعد، بحد أقصى محدود ودون معرّفات داخلية؛ قراءة فقط لا تعدّل ولا تحذف.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -431,6 +435,17 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "key": _string(arguments.get("key"), "key", 120),
             "limit": _integer(arguments.get("limit", 20), "limit", 1, 20),
         }
+    if tool == "task.history":
+        # Read-only provenance: one owned task selector + bounded
+        # limit only. The model can never name another user, a
+        # history id, or turn a history read into an edit/deletion.
+        if not set(arguments) <= {"task_id", "title", "query", "limit"}:
+            raise ToolError("invalid task.history arguments")
+        selector = _task_selector(
+            tool, {k: v for k, v in arguments.items()
+                   if k in {"task_id", "title", "query"}})
+        limit = _integer(arguments.get("limit", 20), "limit", 1, 20)
+        return {**selector, "limit": limit}
     if tool in {"brief.local", "brief.schedule", "notification.preferences",
                 "conversation.preferences"}:
         if arguments:
@@ -1403,6 +1418,41 @@ def execute_local_tool(
         result = {
             "key": args["key"],
             "items": items,
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
+            "citation_scope": "owner_only",
+        }
+    elif tool == "task.history":
+        # Latest bounded slice, presented chronologically. Snapshot
+        # projection is title/status/due_at only -- no history ids,
+        # idempotency keys, or user ids. list_task_history is
+        # owner-scoped and fails closed without history.
+        row = _resolve_task(store, user_id, args, ALL_TASK_STATUSES, "owned")
+        rows = store.list_task_history(user_id, row["id"])
+        def _snap(snapshot):
+            if not isinstance(snapshot, dict):
+                return None
+            title = snapshot.get("title")
+            return {
+                "title": title[:500] if isinstance(title, str) else None,
+                "status": snapshot.get("status"),
+                "due_at": snapshot.get("due_at"),
+            }
+        result = {
+            "task": {
+                "id": row["id"], "title": row["title"],
+                "status": row["status"], "due_at": row["due_at"],
+            },
+            "items": [
+                {
+                    "action": r.get("action"),
+                    "created_at": r.get("created_at"),
+                    "undone_at": r.get("undone_at"),
+                    "before": _snap(r.get("before_snapshot")),
+                    "after": _snap(r.get("after_snapshot")),
+                }
+                for r in rows[-args["limit"]:]
+            ],
             "total": len(rows),
             "truncated": len(rows) > args["limit"],
             "citation_scope": "owner_only",
