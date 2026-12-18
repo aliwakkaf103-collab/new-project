@@ -1,4 +1,4 @@
-const CACHE = "rex-v1-static-v5";
+const CACHE = "rex-v1-static-v7";
 const ASSETS = [
   "./",
   "./index.html",

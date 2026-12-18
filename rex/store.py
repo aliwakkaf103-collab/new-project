@@ -5,6 +5,8 @@ queries are scoped by user id; session tokens are stored only as hashes.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -13,6 +15,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +36,8 @@ MAX_REPEAT_MINUTES = 7 * 24 * 60
 LONG_TASK_STATUSES = {"pending", "running", "paused", "interrupted", "completed", "cancelled"}
 NOTIFICATION_STATUSES = {"unread", "snoozed", "read", "cancelled"}
 SNOOZE_OPTIONS = (5, 15, 30, 60)
+MAX_FILES_PER_USER = 1000
+MAX_USER_FILE_BYTES = 50 * 1024 * 1024
 
 
 class StoreError(ValueError):
@@ -92,8 +97,24 @@ def _new_id() -> str:
     return secrets.token_urlsafe(12)
 
 
+_UNSET = object()
+
+
 def _as_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
+
+
+def _file_as_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    result = dict(row)
+    raw_overview = result.pop("overview_json", None)
+    try:
+        overview = json.loads(raw_overview) if raw_overview else {}
+    except (TypeError, json.JSONDecodeError):
+        overview = {}
+    result["overview"] = overview if isinstance(overview, dict) else {}
+    return result
 
 
 _TASK_SELECT = """
@@ -132,7 +153,7 @@ class Store:
 
     def _migrate(self) -> None:
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version > 6:
+        if version > 7:
             raise StoreError("unsupported database version")
         with self.lock, self.db:
             self.db.executescript(
@@ -161,6 +182,46 @@ class Store:
                     updated_at REAL NOT NULL,
                     PRIMARY KEY(user_id, memory_key)
                 );
+                CREATE TABLE IF NOT EXISTS memory_metadata(
+                    user_id TEXT NOT NULL,
+                    memory_key TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT 'fact',
+                    person TEXT,
+                    source_turn TEXT,
+                    origin TEXT NOT NULL DEFAULT 'stated',
+                    consent INTEGER NOT NULL DEFAULT 1,
+                    confirmed_at REAL,
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    review_reason TEXT,
+                    PRIMARY KEY(user_id,memory_key),
+                    FOREIGN KEY(user_id,memory_key) REFERENCES memories(user_id,memory_key) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS memory_history(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    memory_key TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    before_snapshot TEXT,
+                    after_snapshot TEXT,
+                    created_at REAL NOT NULL,
+                    undone_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS memory_history_key
+                    ON memory_history(user_id,memory_key,id);
+                CREATE TABLE IF NOT EXISTS memory_derivatives(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    memory_key TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    reference_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    UNIQUE(user_id,memory_key,kind,reference_id)
+                );
+                CREATE INDEX IF NOT EXISTS memory_derivatives_key
+                    ON memory_derivatives(user_id,memory_key,status);
                 CREATE TABLE IF NOT EXISTS tasks(
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -207,6 +268,15 @@ class Store:
                     created_at REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS files_user ON files(user_id);
+                CREATE TABLE IF NOT EXISTS file_metadata(
+                    file_id TEXT PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+                    format TEXT NOT NULL DEFAULT 'text',
+                    content_encoding TEXT NOT NULL DEFAULT 'utf8',
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    sha256 TEXT,
+                    safety_status TEXT NOT NULL DEFAULT 'safe',
+                    overview_json TEXT NOT NULL DEFAULT '{}'
+                );
                 CREATE TABLE IF NOT EXISTS long_tasks(
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -301,6 +371,13 @@ class Store:
                     ON task_history(user_id, task_id, id);
                 """
             )
+            file_metadata_columns = {
+                row["name"] for row in self.db.execute("PRAGMA table_info(file_metadata)").fetchall()
+            }
+            if "overview_json" not in file_metadata_columns:
+                self.db.execute(
+                    "ALTER TABLE file_metadata ADD COLUMN overview_json TEXT NOT NULL DEFAULT '{}'"
+                )
             task_columns = {
                 row["name"] for row in self.db.execute("PRAGMA table_info(tasks)").fetchall()
             }
@@ -360,7 +437,40 @@ class Store:
                         row["created_at"] if occurrence_status != "pending" else None,
                     ),
                 )
-            self.db.execute("PRAGMA user_version=6")
+            for row in self.db.execute(
+                "SELECT user_id,memory_key,created_at FROM memories"
+            ).fetchall():
+                self.db.execute(
+                    """
+                    INSERT OR IGNORE INTO memory_metadata(
+                        user_id,memory_key,category,person,source_turn,origin,consent,
+                        confirmed_at,revision,review_reason
+                    ) VALUES(?,?,'fact',NULL,NULL,'stated',1,?,1,NULL)
+                    """,
+                    (row["user_id"], row["memory_key"], row["created_at"]),
+                )
+            # Files predate the document batch.  Backfill metadata without
+            # changing the established v7 schema version or rewriting content.
+            for row in self.db.execute("SELECT id,name,mime,content FROM files").fetchall():
+                try:
+                    from .documents import document_format
+
+                    format_name = document_format(row["name"], row["mime"])
+                except Exception:
+                    format_name = "text"
+                encoded = row["content"].encode("utf-8")
+                self.db.execute(
+                    """
+                    INSERT OR IGNORE INTO file_metadata(
+                        file_id,format,content_encoding,size_bytes,sha256,safety_status
+                    ) VALUES(?,?,?,?,?,'safe')
+                    """,
+                    (
+                        row["id"], format_name, "utf8", len(encoded),
+                        hashlib.sha256(encoded).hexdigest(),
+                    ),
+                )
+            self.db.execute("PRAGMA user_version=7")
 
     def close(self) -> None:
         with self.lock:
@@ -428,78 +538,488 @@ class Store:
             self.db.execute("DELETE FROM sessions WHERE token_hash=?", (sha256(token),))
 
     # ---- memories -----------------------------------------------------------
+    @staticmethod
+    def _memory_filter(value: str) -> str:
+        return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+    def _memory_row_locked(self, user_id: str, key: str) -> sqlite3.Row | None:
+        return self.db.execute(
+            """
+            SELECT memories.*,memory_metadata.category,memory_metadata.person,
+                memory_metadata.source_turn,memory_metadata.origin,memory_metadata.consent,
+                memory_metadata.confirmed_at,memory_metadata.revision,memory_metadata.review_reason
+            FROM memories JOIN memory_metadata
+                ON memory_metadata.user_id=memories.user_id
+                AND memory_metadata.memory_key=memories.memory_key
+            WHERE memories.user_id=? AND memories.memory_key=?
+            """,
+            (user_id, key),
+        ).fetchone()
+
+    @staticmethod
+    def _memory_snapshot(row: sqlite3.Row) -> dict[str, Any]:
+        keys = (
+            "memory_key", "value", "source", "confidence", "created_at", "updated_at",
+            "category", "person", "source_turn", "origin", "consent", "confirmed_at",
+            "revision", "review_reason",
+        )
+        item = {key: row[key] for key in keys}
+        item["consent"] = bool(item["consent"])
+        return item
+
+    @staticmethod
+    def _decode_memory_history(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["before_snapshot"] = json.loads(item["before_snapshot"]) if item["before_snapshot"] else None
+        item["after_snapshot"] = json.loads(item["after_snapshot"]) if item["after_snapshot"] else None
+        return item
+
+    def _write_memory_history_locked(
+        self, user_id: str, key: str, action: str, before: dict[str, Any] | None,
+        after: dict[str, Any] | None, now: float,
+    ) -> int:
+        cur = self.db.execute(
+            """
+            INSERT INTO memory_history(
+                user_id,memory_key,action,before_snapshot,after_snapshot,created_at
+            ) VALUES(?,?,?,?,?,?)
+            """,
+            (
+                user_id, key, action,
+                canonical_json(before) if before is not None else None,
+                canonical_json(after) if after is not None else None,
+                now,
+            ),
+        )
+        return int(cur.lastrowid)
+
+    def _memory_event_locked(
+        self, user_id: str, key: str, action: str, before: sqlite3.Row | None,
+        after: sqlite3.Row | None, now: float, audit_event: str,
+    ) -> int:
+        history_id = self._write_memory_history_locked(
+            user_id, key, action,
+            self._memory_snapshot(before) if before is not None else None,
+            self._memory_snapshot(after) if after is not None else None,
+            now,
+        )
+        self._audit_locked(
+            user_id, audit_event,
+            {"history_id": history_id,
+             "revision": int(after["revision"]) if after is not None else int(before["revision"])},
+            now,
+        )
+        return history_id
+
     def save_memory(
-        self,
-        user_id: str,
-        key: str,
-        value: str,
-        source: str = "user",
-        confidence: float = 1.0,
-        now: float | None = None,
+        self, user_id: str, key: str, value: str, source: str = "user",
+        confidence: float = 1.0, now: float | None = None, *,
+        category: Any = _UNSET, person: Any = _UNSET, source_turn: Any = _UNSET,
+        origin: Any = _UNSET, consent: Any = _UNSET, confirmed_at: Any = _UNSET,
+        reason: Any = _UNSET, _audit_event: str = "memory.saved",
     ) -> dict[str, Any]:
-        now = time.time() if now is None else now
+        """Save a value and retain an immutable snapshot of every prior state."""
+        now = float(time.time() if now is None else now)
+        if not all(isinstance(item, str) for item in (key, value, source)):
+            raise StoreError("invalid memory fields")
+        key, value, source = key.strip(), value.strip(), source.strip()
+        if not key or not value or not source or len(key) > 120 or len(value) > 10_000 or len(source) > 200:
+            raise StoreError("invalid memory fields")
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
+            raise StoreError("invalid memory confidence")
         with self.lock, self.db:
-            row = self.db.execute(
-                "SELECT created_at FROM memories WHERE user_id=? AND memory_key=?", (user_id, key)
-            ).fetchone()
-            created = row["created_at"] if row else now
+            before = self._memory_row_locked(user_id, key)
+            prior = self._memory_snapshot(before) if before is not None else None
+            category = (prior["category"] if prior else "fact") if category is _UNSET else category
+            person = prior["person"] if prior and person is _UNSET else (None if person is _UNSET else person)
+            source_turn = prior["source_turn"] if prior and source_turn is _UNSET else (None if source_turn is _UNSET else source_turn)
+            origin = (prior["origin"] if prior else "stated") if origin is _UNSET else origin
+            consent = True if consent is _UNSET and prior is None else (
+                prior["consent"] if consent is _UNSET else consent
+            )
+            confirmed_at = (now if consent else None) if confirmed_at is _UNSET and prior is None else (
+                prior["confirmed_at"] if confirmed_at is _UNSET else confirmed_at
+            )
+            reason = prior["review_reason"] if prior and reason is _UNSET else (None if reason is _UNSET else reason)
+            if not isinstance(category, str) or not category.strip() or len(category.strip()) > 80:
+                raise StoreError("invalid memory category")
+            if person is not None and (not isinstance(person, str) or len(person.strip()) > 120):
+                raise StoreError("invalid memory person")
+            if source_turn is not None and (not isinstance(source_turn, str) or len(source_turn.strip()) > 200):
+                raise StoreError("invalid memory source turn")
+            if not isinstance(origin, str) or origin not in {"stated", "inferred", "imported"}:
+                raise StoreError("invalid memory origin")
+            if not isinstance(consent, bool):
+                raise StoreError("invalid memory consent")
+            if confirmed_at is not None and (
+                isinstance(confirmed_at, bool) or not isinstance(confirmed_at, (int, float))
+                or not math.isfinite(float(confirmed_at))
+            ):
+                raise StoreError("invalid memory confirmation time")
+            if reason is not None and (not isinstance(reason, str) or len(reason.strip()) > 500):
+                raise StoreError("invalid memory review reason")
+            category, person = category.strip(), person.strip() if person else None
+            source_turn = source_turn.strip() if source_turn else None
+            reason = reason.strip() if reason else None
+            revision = 1 if prior is None else int(prior["revision"]) + 1
+            created = prior["created_at"] if prior else now
             self.db.execute(
                 """
                 INSERT INTO memories(user_id,memory_key,value,source,confidence,created_at,updated_at)
                 VALUES(?,?,?,?,?,?,?)
                 ON CONFLICT(user_id,memory_key) DO UPDATE SET
-                    value=excluded.value, source=excluded.source,
-                    confidence=excluded.confidence, updated_at=excluded.updated_at
+                    value=excluded.value,source=excluded.source,
+                    confidence=excluded.confidence,updated_at=excluded.updated_at
                 """,
                 (user_id, key, value, source, confidence, created, now),
             )
-            # Memory keys and values stay out of the audit trail; the event is
-            # intentionally metadata-only.
-            self._audit_locked(user_id, "memory.saved", {}, now)
-            saved = self.db.execute(
-                "SELECT * FROM memories WHERE user_id=? AND memory_key=?", (user_id, key)
-            ).fetchone()
-        return dict(saved)
+            self.db.execute(
+                """
+                INSERT INTO memory_metadata(
+                    user_id,memory_key,category,person,source_turn,origin,consent,
+                    confirmed_at,revision,review_reason
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(user_id,memory_key) DO UPDATE SET
+                    category=excluded.category,person=excluded.person,
+                    source_turn=excluded.source_turn,origin=excluded.origin,
+                    consent=excluded.consent,confirmed_at=excluded.confirmed_at,
+                    revision=excluded.revision,review_reason=excluded.review_reason
+                """,
+                (
+                    user_id, key, category, person, source_turn, origin, int(consent),
+                    confirmed_at, revision, reason,
+                ),
+            )
+            after = self._memory_row_locked(user_id, key)
+            if prior is not None:
+                review = self.db.execute(
+                    """
+                    UPDATE memory_derivatives SET status='needs_review',updated_at=?
+                    WHERE user_id=? AND memory_key=? AND status='active'
+                    """,
+                    (now, user_id, key),
+                )
+                if review.rowcount:
+                    self._audit_locked(
+                        user_id, "memory.derivatives.needs_review",
+                        {"derivative_count": review.rowcount}, now,
+                    )
+            history_id = self._memory_event_locked(
+                user_id, key, "created" if prior is None else "corrected", before, after, now,
+                _audit_event,
+            )
+            result = dict(after)
+            result["history_id"] = history_id
+            return result
 
     def update_memory(
-        self, user_id: str, key: str, value: str, source: str, confidence: float, now: float | None = None
+        self, user_id: str, key: str, value: str, source: str, confidence: float,
+        now: float | None = None, **metadata: Any,
     ) -> dict[str, Any] | None:
-        now = time.time() if now is None else now
+        with self.lock:
+            if self._memory_row_locked(user_id, key) is None:
+                return None
+        metadata.pop("_audit_event", None)
+        return self.save_memory(
+            user_id, key, value, source, confidence, now,
+            _audit_event="memory.corrected", **metadata,
+        )
+
+    def patch_memory(
+        self, user_id: str, key: str, changes: dict[str, Any], now: float | None = None,
+    ) -> dict[str, Any]:
+        allowed = {
+            "value", "source", "confidence", "category", "person", "source_turn",
+            "origin", "consent", "confirmed_at", "reason",
+        }
+        if not isinstance(changes, dict) or not changes or any(field not in allowed for field in changes):
+            raise StoreError("no valid memory changes")
+        with self.lock:
+            row = self._memory_row_locked(user_id, key)
+            if row is None:
+                raise StoreError("memory not found")
+            current = self._memory_snapshot(row)
+        return self.save_memory(
+            user_id, key, changes.get("value", current["value"]),
+            changes.get("source", current["source"]), changes.get("confidence", current["confidence"]),
+            now, category=changes.get("category", _UNSET), person=changes.get("person", _UNSET),
+            source_turn=changes.get("source_turn", _UNSET), origin=changes.get("origin", _UNSET),
+            consent=changes.get("consent", _UNSET), confirmed_at=changes.get("confirmed_at", _UNSET),
+            reason=changes.get("reason", _UNSET), _audit_event="memory.corrected",
+        )
+
+    def list_memories(
+        self, user_id: str, *, query: str | None = None, category: str | None = None,
+        person: str | None = None, include_superseded: bool = False,
+    ) -> list[dict[str, Any]]:
+        with self.lock:
+            if include_superseded:
+                rows = self.db.execute(
+                    """
+                    SELECT * FROM memory_history WHERE user_id=? ORDER BY id DESC
+                    """,
+                    (user_id,),
+                ).fetchall()
+                return [self._decode_memory_history(row) for row in rows]
+            rows = self.db.execute(
+                """
+                SELECT memories.*,memory_metadata.category,memory_metadata.person,
+                    memory_metadata.source_turn,memory_metadata.origin,memory_metadata.consent,
+                    memory_metadata.confirmed_at,memory_metadata.revision,memory_metadata.review_reason
+                FROM memories JOIN memory_metadata
+                    ON memory_metadata.user_id=memories.user_id
+                    AND memory_metadata.memory_key=memories.memory_key
+                WHERE memories.user_id=? ORDER BY memories.updated_at DESC,memories.memory_key
+                """,
+                (user_id,),
+            ).fetchall()
+        result = []
+        needle = self._memory_filter(query or "")
+        for row in rows:
+            item = dict(row)
+            item["consent"] = bool(item["consent"])
+            if category and item["category"] != category:
+                continue
+            if person and self._memory_filter(item["person"] or "") != self._memory_filter(person):
+                continue
+            if needle and needle not in self._memory_filter(
+                f"{item['memory_key']} {item['value']} {item['person'] or ''}"
+            ):
+                continue
+            result.append(item)
+        return result
+
+    def list_memory_history(self, user_id: str, key: str) -> list[dict[str, Any]]:
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM memory_history WHERE user_id=? AND memory_key=? ORDER BY id",
+                (user_id, key),
+            ).fetchall()
+        if not rows:
+            raise StoreError("memory history not found")
+        return [self._decode_memory_history(row) for row in rows]
+
+    def undo_memory(self, user_id: str, history_id: int, now: float | None = None) -> dict[str, Any]:
+        """Undo only a correction when no later correction has superseded it."""
+        now = float(time.time() if now is None else now)
         with self.lock, self.db:
             row = self.db.execute(
-                "SELECT * FROM memories WHERE user_id=? AND memory_key=?", (user_id, key)
+                "SELECT * FROM memory_history WHERE id=? AND user_id=?", (history_id, user_id)
             ).fetchone()
             if row is None:
-                return None
+                raise StoreError("memory history not found")
+            if row["action"] != "corrected":
+                raise StoreError("only correction history can be undone")
+            if row["undone_at"] is not None:
+                raise StoreError("memory history already undone")
+            current = self._memory_row_locked(user_id, row["memory_key"])
+            after = json.loads(row["after_snapshot"]) if row["after_snapshot"] else None
+            before = json.loads(row["before_snapshot"]) if row["before_snapshot"] else None
+            if current is None or after is None or before is None or int(after["revision"]) != int(current["revision"]):
+                raise StoreError("memory changed; undo is unavailable")
             self.db.execute(
                 """
                 UPDATE memories SET value=?,source=?,confidence=?,updated_at=?
                 WHERE user_id=? AND memory_key=?
                 """,
-                (value, source, confidence, now, user_id, key),
+                (before["value"], before["source"], before["confidence"], now, user_id, row["memory_key"]),
             )
-            self._audit_locked(user_id, "memory.corrected", {}, now)
-            updated = self.db.execute(
-                "SELECT * FROM memories WHERE user_id=? AND memory_key=?", (user_id, key)
-            ).fetchone()
-        return dict(updated)
+            revision = int(current["revision"]) + 1
+            self.db.execute(
+                """
+                UPDATE memory_metadata SET category=?,person=?,source_turn=?,origin=?,consent=?,
+                    confirmed_at=?,revision=?,review_reason=? WHERE user_id=? AND memory_key=?
+                """,
+                (
+                    before["category"], before["person"], before["source_turn"], before["origin"],
+                    int(before["consent"]), before["confirmed_at"], revision,
+                    before["review_reason"], user_id, row["memory_key"],
+                ),
+            )
+            self.db.execute(
+                "UPDATE memory_history SET undone_at=? WHERE id=? AND user_id=?",
+                (now, history_id, user_id),
+            )
+            restored = self._memory_row_locked(user_id, row["memory_key"])
+            self._write_memory_history_locked(
+                user_id, row["memory_key"], "undone", self._memory_snapshot(current),
+                self._memory_snapshot(restored), now,
+            )
+            self._audit_locked(
+                user_id, "memory.undone",
+                {"history_id": history_id, "revision": revision}, now,
+            )
+            return {"undone": True, "memory": dict(restored)}
 
-    def list_memories(self, user_id: str) -> list[dict[str, Any]]:
+    def link_memory_derivative(
+        self, user_id: str, key: str, kind: str, reference_id: str, title: str,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        now = float(time.time() if now is None else now)
+        if (
+            not isinstance(kind, str) or kind not in {"task", "notification", "brief"}
+            or not isinstance(reference_id, str) or not reference_id.strip()
+            or not isinstance(title, str) or not title.strip()
+        ):
+            raise StoreError("invalid memory derivative")
+        with self.lock, self.db:
+            if self._memory_row_locked(user_id, key) is None:
+                raise StoreError("memory not found")
+            reference_id = reference_id.strip()
+            if kind == "task" and self.get_task(user_id, reference_id) is None:
+                raise StoreError("derivative task not found")
+            if kind == "notification" and self.get_notification(user_id, reference_id) is None:
+                raise StoreError("derivative notification not found")
+            derivative_id = _new_id()
+            self.db.execute(
+                """
+                INSERT INTO memory_derivatives(
+                    id,user_id,memory_key,kind,reference_id,title,status,created_at,updated_at
+                ) VALUES(?,?,?,?,?,?, 'active',?,?)
+                ON CONFLICT(user_id,memory_key,kind,reference_id) DO UPDATE SET
+                    title=excluded.title,status='active',updated_at=excluded.updated_at
+                """,
+                (derivative_id, user_id, key, kind, reference_id, title.strip(), now, now),
+            )
+            row = self.db.execute(
+                """
+                SELECT * FROM memory_derivatives
+                WHERE user_id=? AND memory_key=? AND kind=? AND reference_id=?
+                """,
+                (user_id, key, kind, reference_id.strip()),
+            ).fetchone()
+            self._audit_locked(
+                user_id, "memory.derivative.linked",
+                {"derivative_id": derivative_id, "kind": kind}, now,
+            )
+            return dict(row)
+
+    def memory_derivatives(self, user_id: str, key: str, include_inactive: bool = False) -> list[dict[str, Any]]:
         with self.lock:
-            rows = self.db.execute(
-                "SELECT * FROM memories WHERE user_id=? ORDER BY updated_at DESC,memory_key", (user_id,)
-            ).fetchall()
+            if include_inactive:
+                rows = self.db.execute(
+                    """
+                    SELECT * FROM memory_derivatives WHERE user_id=? AND memory_key=?
+                    ORDER BY created_at,id
+                    """,
+                    (user_id, key),
+                ).fetchall()
+            else:
+                rows = self.db.execute(
+                    """
+                    SELECT * FROM memory_derivatives
+                    WHERE user_id=? AND memory_key=? AND status IN ('active','needs_review')
+                    ORDER BY created_at,id
+                    """,
+                    (user_id, key),
+                ).fetchall()
         return [dict(row) for row in rows]
 
-    def delete_memory(self, user_id: str, key: str, now: float | None = None) -> bool:
-        now = time.time() if now is None else now
-        with self.lock, self.db:
-            cur = self.db.execute(
-                "DELETE FROM memories WHERE user_id=? AND memory_key=?", (user_id, key)
+    def preview_memory_deletion(self, user_id: str, key: str) -> dict[str, Any]:
+        with self.lock:
+            if self._memory_row_locked(user_id, key) is None:
+                raise StoreError("memory not found")
+        derivatives = self.memory_derivatives(user_id, key)
+        return {
+            "memory_key": key,
+            "derivative_count": len(derivatives),
+            "derivatives": derivatives,
+            "purge": "Preview only: no external service is contacted or changed.",
+        }
+
+    def _cancel_memory_task_locked(self, user_id: str, task_id: str, now: float) -> None:
+        task = self.get_task(user_id, task_id)
+        if task is None or task["status"] not in {"pending", "fired"}:
+            return
+        before = self._task_snapshot(user_id, task_id)
+        occurrences = self.db.execute(
+            """
+            SELECT * FROM task_occurrences
+            WHERE task_id=? AND status IN ('pending','fired')
+            """,
+            (task_id,),
+        ).fetchall()
+        for occurrence in occurrences:
+            self._set_occurrence_notification_state(
+                user_id, task_id, occurrence["occurrence_key"], "cancelled", now
             )
-            if cur.rowcount:
-                self._audit_locked(user_id, "memory.deleted", {}, now)
-            return bool(cur.rowcount)
+        self.db.execute(
+            "UPDATE tasks SET status='cancelled',updated_at=? WHERE id=? AND user_id=?",
+            (now, task_id, user_id),
+        )
+        self.db.execute(
+            "UPDATE task_metadata SET completed_at=? WHERE task_id=? AND user_id=?",
+            (now, task_id, user_id),
+        )
+        self.db.execute(
+            """
+            UPDATE task_occurrences SET status='cancelled',completed_at=?
+            WHERE task_id=? AND status IN ('pending','fired')
+            """,
+            (now, task_id),
+        )
+        after = self._task_snapshot(user_id, task_id)
+        self._record_task_history(
+            user_id, task_id, "memory.invalidated", before, after, now
+        )
+        self._audit_locked(
+            user_id, "task.updated",
+            {
+                "task_id": task_id, "before_status": task["status"],
+                "after_status": "cancelled", "reason": "memory_derivative_invalidated",
+            },
+            now,
+        )
+
+    def delete_memory(
+        self, user_id: str, key: str, now: float | None = None, *, confirm: bool = False,
+    ) -> bool:
+        now = float(time.time() if now is None else now)
+        with self.lock, self.db:
+            row = self._memory_row_locked(user_id, key)
+            if row is None:
+                return False
+            derivatives = self.db.execute(
+                """
+                SELECT * FROM memory_derivatives
+                WHERE user_id=? AND memory_key=? AND status IN ('active','needs_review')
+                """,
+                (user_id, key),
+            ).fetchall()
+            if derivatives and not confirm:
+                raise StoreError("linked derivatives require deletion confirmation")
+            before = self._memory_snapshot(row)
+            for derivative in derivatives:
+                self.db.execute(
+                    """
+                    UPDATE memory_derivatives SET status='invalidated',updated_at=?
+                    WHERE id=? AND user_id=?
+                    """,
+                    (now, derivative["id"], user_id),
+                )
+                if derivative["kind"] == "task":
+                    self._cancel_memory_task_locked(user_id, derivative["reference_id"], now)
+                elif derivative["kind"] == "notification":
+                    notification = self.db.execute(
+                        "SELECT * FROM notifications WHERE id=? AND user_id=?",
+                        (derivative["reference_id"], user_id),
+                    ).fetchone()
+                    if notification is not None:
+                        self._set_occurrence_notification_state(
+                            user_id, notification["task_id"], notification["occurrence_key"],
+                            "cancelled", now,
+                        )
+            self.db.execute("DELETE FROM memories WHERE user_id=? AND memory_key=?", (user_id, key))
+            history_id = self._write_memory_history_locked(user_id, key, "deleted", before, None, now)
+            self._audit_locked(
+                user_id, "memory.deleted",
+                {
+                    "history_id": history_id, "derivative_count": len(derivatives),
+                    "derivative_ids": [item["id"] for item in derivatives],
+                },
+                now,
+            )
+            return True
 
     # ---- tasks and local reminders -----------------------------------------
     def _task_snapshot(self, user_id: str, task_id: str) -> dict[str, Any] | None:
@@ -1831,6 +2351,7 @@ class Store:
                 """
                 SELECT * FROM task_history
                 WHERE user_id=? AND task_id=? AND undone_at IS NULL
+                    AND action!='memory.invalidated'
                 ORDER BY id DESC LIMIT 1
                 """,
                 (user_id, task_id),
@@ -2427,38 +2948,114 @@ class Store:
             previous = row["hash"]
         return True
 
-    # ---- text files ---------------------------------------------------------
+    # ---- user-owned inert files --------------------------------------------
     def add_file(
-        self, user_id: str, name: str, mime: str, content: str, now: float | None = None
+        self, user_id: str, name: str, mime: str, content: str, now: float | None = None,
+        *, content_encoding: str = "utf8", format_name: str = "text",
+        size_bytes: int | None = None, sha256: str | None = None,
+        safety_status: str = "safe", overview: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         now = time.time() if now is None else now
+        if not isinstance(content, str) or content_encoding not in {"utf8", "base64"}:
+            raise StoreError("invalid file content")
+        if format_name not in {"text", "markdown", "csv", "json", "pdf", "docx", "xlsx"}:
+            raise StoreError("invalid file format")
+        if safety_status not in {"safe", "quarantined"}:
+            raise StoreError("invalid file safety status")
+        if overview is None:
+            overview = {}
+        if not isinstance(overview, dict):
+            raise StoreError("invalid file overview")
+        try:
+            overview_text = canonical_json(overview)
+        except (TypeError, ValueError) as exc:
+            raise StoreError("invalid file overview") from exc
+        if len(overview_text) > 100_000:
+            raise StoreError("file overview exceeds the metadata limit")
+        try:
+            raw = content.encode("utf-8") if content_encoding == "utf8" else base64.b64decode(
+                content, validate=True
+            )
+        except (binascii.Error, ValueError) as exc:
+            raise StoreError("invalid base64 file content") from exc
+        if len(raw) > 5 * 1024 * 1024:
+            raise StoreError("file exceeds the raw upload limit")
+        actual_size = len(raw) if size_bytes is None else size_bytes
+        if isinstance(actual_size, bool) or not isinstance(actual_size, int) or actual_size != len(raw):
+            raise StoreError("file size does not match content")
+        actual_hash = hashlib.sha256(raw).hexdigest() if sha256 is None else sha256
+        if not isinstance(actual_hash, str) or len(actual_hash) != 64 or actual_hash.lower() != actual_hash:
+            raise StoreError("invalid file hash")
+        if actual_hash != hashlib.sha256(raw).hexdigest():
+            raise StoreError("file hash does not match content")
         file_id = _new_id()
         with self.lock, self.db:
+            usage = self.db.execute(
+                """
+                SELECT COUNT(*),COALESCE(SUM(file_metadata.size_bytes),0)
+                FROM files LEFT JOIN file_metadata ON file_metadata.file_id=files.id
+                WHERE files.user_id=?
+                """,
+                (user_id,),
+            ).fetchone()
+            if usage[0] >= MAX_FILES_PER_USER or usage[1] + actual_size > MAX_USER_FILE_BYTES:
+                raise StoreError("user file storage limit reached")
             self.db.execute(
                 "INSERT INTO files(id,user_id,name,mime,content,created_at) VALUES(?,?,?,?,?,?)",
                 (file_id, user_id, name, mime, content, now),
             )
-            self._audit_locked(user_id, "file.added", {"file_id": file_id}, now)
-            row = self.db.execute("SELECT * FROM files WHERE id=? AND user_id=?", (file_id, user_id)).fetchone()
-        return dict(row)
+            self.db.execute(
+                """
+                INSERT INTO file_metadata(
+                    file_id,format,content_encoding,size_bytes,sha256,safety_status,overview_json
+                ) VALUES(?,?,?,?,?,?,?)
+                """,
+                (
+                    file_id, format_name, content_encoding, actual_size, actual_hash,
+                    safety_status, overview_text,
+                ),
+            )
+            self._audit_locked(
+                user_id,
+                "file.added",
+                {"file_id": file_id, "format": format_name, "sha256": actual_hash},
+                now,
+            )
+            row = self.get_file(user_id, file_id)
+        return dict(row) if row else {}
 
     def list_files(self, user_id: str) -> list[dict[str, Any]]:
         with self.lock:
             rows = self.db.execute(
                 """
-                SELECT id,user_id,name,mime,length(content) AS size,created_at
-                FROM files WHERE user_id=? ORDER BY created_at DESC
+                SELECT files.id,files.user_id,files.name,files.mime,files.created_at,
+                    file_metadata.format,file_metadata.content_encoding,
+                    file_metadata.size_bytes,file_metadata.size_bytes AS size,
+                    file_metadata.sha256,file_metadata.safety_status,
+                    file_metadata.overview_json
+                FROM files
+                LEFT JOIN file_metadata ON file_metadata.file_id=files.id
+                WHERE files.user_id=? ORDER BY files.created_at DESC
                 """,
                 (user_id,),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [_file_as_dict(row) or {} for row in rows]
 
     def get_file(self, user_id: str, file_id: str) -> dict[str, Any] | None:
         with self.lock:
             row = self.db.execute(
-                "SELECT * FROM files WHERE id=? AND user_id=?", (file_id, user_id)
+                """
+                SELECT files.*,file_metadata.format,file_metadata.content_encoding,
+                    file_metadata.size_bytes,file_metadata.size_bytes AS size,
+                    file_metadata.sha256,file_metadata.safety_status,
+                    file_metadata.overview_json
+                FROM files
+                LEFT JOIN file_metadata ON file_metadata.file_id=files.id
+                WHERE files.id=? AND files.user_id=?
+                """,
+                (file_id, user_id),
             ).fetchone()
-        return _as_dict(row)
+        return _file_as_dict(row)
 
     def delete_file(self, user_id: str, file_id: str, now: float | None = None) -> bool:
         now = time.time() if now is None else now
@@ -2481,9 +3078,44 @@ class Store:
                 "confidence": row["confidence"],
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
+                "category": row["category"],
+                "person": row["person"],
+                "source_turn": row["source_turn"],
+                "origin": row["origin"],
+                "consent": row["consent"],
+                "confirmed_at": row["confirmed_at"],
+                "revision": row["revision"],
+                "review_reason": row["review_reason"],
             }
             for row in self.list_memories(user_id)
         ]
+        with self.lock:
+            memory_history_rows = self.db.execute(
+                """
+                SELECT memory_key,action,before_snapshot,after_snapshot,created_at,undone_at
+                FROM memory_history WHERE user_id=? ORDER BY id
+                """,
+                (user_id,),
+            ).fetchall()
+            memory_derivative_rows = self.db.execute(
+                """
+                SELECT memory_key,kind,reference_id,title,status,created_at,updated_at
+                FROM memory_derivatives WHERE user_id=? ORDER BY created_at,id
+                """,
+                (user_id,),
+            ).fetchall()
+        memory_history = [
+            {
+                "memory_key": row["memory_key"],
+                "action": row["action"],
+                "before_snapshot": json.loads(row["before_snapshot"]) if row["before_snapshot"] else None,
+                "after_snapshot": json.loads(row["after_snapshot"]) if row["after_snapshot"] else None,
+                "created_at": row["created_at"],
+                "undone_at": row["undone_at"],
+            }
+            for row in memory_history_rows
+        ]
+        memory_derivatives = [dict(row) for row in memory_derivative_rows]
         tasks = []
         task_history = []
         with self.lock:
@@ -2593,17 +3225,38 @@ class Store:
             {key: row[key] for key in notification_fields}
             for row in self.list_notifications(user_id)
         ]
+        files = []
+        for metadata in self.list_files(user_id):
+            row = self.get_file(user_id, metadata["id"])
+            if row is None:
+                continue
+            files.append({
+                "id": row["id"],
+                "name": row["name"],
+                "mime": row["mime"],
+                "content": row["content"],
+                "content_encoding": row["content_encoding"] or "utf8",
+                "format": row["format"] or "text",
+                "size_bytes": row["size_bytes"],
+                "sha256": row["sha256"],
+                "safety_status": row["safety_status"] or "safe",
+                "overview": row.get("overview") or {},
+                "created_at": row["created_at"],
+            })
         preferences = self.get_notification_preferences(user_id)
         return {
             "format": "rex-v1-backup",
             "version": 1,
             "exported_at": now,
             "memories": memories,
+            "memory_history": memory_history,
+            "memory_derivatives": memory_derivatives,
             "tasks": tasks,
             "task_history": task_history,
             "approvals": approvals,
             "long_tasks": long_tasks,
             "notifications": notifications,
+            "files": files,
             "notification_preferences": {
                 key: preferences[key]
                 for key in (
@@ -2626,12 +3279,20 @@ class Store:
         sections = {
             name: data.get(name, [])
             for name in (
-                "memories", "tasks", "task_history", "approvals", "long_tasks", "notifications"
+                "memories", "memory_history", "memory_derivatives", "tasks", "task_history",
+                "approvals", "long_tasks", "notifications", "files"
             )
         }
         if any(not isinstance(items, list) or len(items) > 1000 for items in sections.values()):
             raise StoreError("invalid backup sections")
         memories = [self._validate_backup_memory(item) for item in sections["memories"]]
+        memory_histories = [
+            self._validate_backup_memory_history(item) for item in sections["memory_history"]
+        ]
+        memory_derivatives = [
+            self._validate_backup_memory_derivative(item)
+            for item in sections["memory_derivatives"]
+        ]
         tasks = [self._validate_backup_task(item) for item in sections["tasks"]]
         task_histories = [
             self._validate_backup_task_history(item) for item in sections["task_history"]
@@ -2641,6 +3302,9 @@ class Store:
         notifications = [
             self._validate_backup_notification(item) for item in sections["notifications"]
         ]
+        files = [self._validate_backup_file(item) for item in sections["files"]]
+        if sum(item["size_bytes"] for item in files) > MAX_USER_FILE_BYTES:
+            raise StoreError("backup file content exceeds the restore limit")
         preferences = (
             self._validate_backup_preferences(data["notification_preferences"])
             if data.get("notification_preferences") is not None
@@ -2652,10 +3316,13 @@ class Store:
         with self.lock, self.db:
             self.db.execute("DELETE FROM notifications WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM task_history WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM memory_history WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM memory_derivatives WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM memories WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM tasks WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM approvals WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM long_tasks WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM files WHERE user_id=?", (user_id,))
             for item in memories:
                 self.db.execute(
                     """
@@ -2670,6 +3337,33 @@ class Store:
                         item["confidence"],
                         item["created_at"],
                         item["updated_at"],
+                    ),
+                )
+                self.db.execute(
+                    """
+                    INSERT INTO memory_metadata(
+                        user_id,memory_key,category,person,source_turn,origin,consent,
+                        confirmed_at,revision,review_reason
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        user_id, item["key"], item["category"], item["person"],
+                        item["source_turn"], item["origin"], int(item["consent"]),
+                        item["confirmed_at"], item["revision"], item["review_reason"],
+                    ),
+                )
+            for item in memory_histories:
+                self.db.execute(
+                    """
+                    INSERT INTO memory_history(
+                        user_id,memory_key,action,before_snapshot,after_snapshot,created_at,undone_at
+                    ) VALUES(?,?,?,?,?,?,?)
+                    """,
+                    (
+                        user_id, item["memory_key"], item["action"],
+                        canonical_json(item["before_snapshot"]) if item["before_snapshot"] is not None else None,
+                        canonical_json(item["after_snapshot"]) if item["after_snapshot"] is not None else None,
+                        item["created_at"], item["undone_at"],
                     ),
                 )
             task_id_map: dict[str, str] = {}
@@ -2885,6 +3579,30 @@ class Store:
                         item["created_at"], item["undone_at"],
                     ),
                 )
+            active_memory_keys = {item["key"] for item in memories}
+            for item in memory_derivatives:
+                if item["status"] != "invalidated" and item["memory_key"] not in active_memory_keys:
+                    continue
+                reference_id = item["reference_id"]
+                if item["kind"] == "task":
+                    if reference_id not in task_id_map:
+                        continue
+                    reference_id = task_id_map[reference_id]
+                elif item["kind"] == "notification":
+                    if reference_id not in notification_id_map:
+                        continue
+                    reference_id = notification_id_map[reference_id]
+                self.db.execute(
+                    """
+                    INSERT INTO memory_derivatives(
+                        id,user_id,memory_key,kind,reference_id,title,status,created_at,updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        _new_id(), user_id, item["memory_key"], item["kind"], reference_id,
+                        item["title"], item["status"], item["created_at"], item["updated_at"],
+                    ),
+                )
             if preferences is not None:
                 self.db.execute(
                     """
@@ -2907,12 +3625,30 @@ class Store:
                         preferences["updated_at"] if preferences["updated_at"] is not None else now,
                     ),
                 )
+            for item in files:
+                file_id = _new_id()
+                self.db.execute(
+                    "INSERT INTO files(id,user_id,name,mime,content,created_at) VALUES(?,?,?,?,?,?)",
+                    (file_id, user_id, item["name"], item["mime"], item["content"], item["created_at"]),
+                )
+                self.db.execute(
+                    """
+                    INSERT INTO file_metadata(
+                        file_id,format,content_encoding,size_bytes,sha256,safety_status,overview_json
+                    ) VALUES(?,?,?,?,?,?,?)
+                    """,
+                    (
+                        file_id, item["format"], item["content_encoding"],
+                        item["size_bytes"], item["sha256"], "safe", canonical_json(item["overview"]),
+                    ),
+                )
             counts = {
                 "memories": len(memories),
                 "tasks": len(tasks),
                 "approvals": len(approvals),
                 "long_tasks": len(long_tasks),
                 "notifications": len(notifications),
+                "files": len(files),
             }
             self._audit_locked(user_id, "backup.restored", counts, now)
         return counts
@@ -2942,11 +3678,121 @@ class Store:
         confidence = cls._number(item, "confidence")
         if confidence is None or not 0 <= confidence <= 1:
             raise StoreError("invalid memory confidence")
+        category = item.get("category", "fact")
+        origin = item.get("origin", "stated")
+        if not isinstance(category, str) or not category or len(category) > 80:
+            raise StoreError("invalid memory category backup")
+        if not isinstance(origin, str) or origin not in {"stated", "inferred", "imported"}:
+            raise StoreError("invalid memory origin backup")
+        person = item.get("person")
+        source_turn = item.get("source_turn")
+        review_reason = item.get("review_reason")
+        for value, maximum, label in (
+            (person, 120, "person"), (source_turn, 200, "source turn"),
+            (review_reason, 500, "review reason"),
+        ):
+            if value is not None and (not isinstance(value, str) or len(value) > maximum):
+                raise StoreError(f"invalid memory {label} backup")
+        consent = item.get("consent", True)
+        if not isinstance(consent, bool):
+            raise StoreError("invalid memory consent backup")
+        revision = item.get("revision", 1)
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+            raise StoreError("invalid memory revision backup")
+        created_at = cls._number(item, "created_at")
         return {
             "key": cls._text(item, "key", 120),
             "value": cls._text(item, "value", 10_000),
             "source": cls._text(item, "source", 200),
             "confidence": confidence,
+            "created_at": created_at,
+            "updated_at": cls._number(item, "updated_at"),
+            "category": category,
+            "person": person,
+            "source_turn": source_turn,
+            "origin": origin,
+            "consent": consent,
+            "confirmed_at": cls._number(item, "confirmed_at", optional=True)
+            if "confirmed_at" in item else (created_at if consent else None),
+            "revision": revision,
+            "review_reason": review_reason,
+        }
+
+    @classmethod
+    def _validate_backup_memory_snapshot(cls, item: Any) -> dict[str, Any] | None:
+        if item is None:
+            return None
+        if not isinstance(item, dict):
+            raise StoreError("invalid memory snapshot backup")
+        normalized = cls._validate_backup_memory(
+            {
+                "key": item.get("memory_key"),
+                "value": item.get("value"),
+                "source": item.get("source"),
+                "confidence": item.get("confidence"),
+                "created_at": item.get("created_at"),
+                "updated_at": item.get("updated_at"),
+                "category": item.get("category", "fact"),
+                "person": item.get("person"),
+                "source_turn": item.get("source_turn"),
+                "origin": item.get("origin", "stated"),
+                "consent": item.get("consent", True),
+                "confirmed_at": item.get("confirmed_at"),
+                "revision": item.get("revision", 1),
+                "review_reason": item.get("review_reason"),
+            }
+        )
+        return {
+            "memory_key": normalized["key"],
+            "value": normalized["value"],
+            "source": normalized["source"],
+            "confidence": normalized["confidence"],
+            "created_at": normalized["created_at"],
+            "updated_at": normalized["updated_at"],
+            "category": normalized["category"],
+            "person": normalized["person"],
+            "source_turn": normalized["source_turn"],
+            "origin": normalized["origin"],
+            "consent": normalized["consent"],
+            "confirmed_at": normalized["confirmed_at"],
+            "revision": normalized["revision"],
+            "review_reason": normalized["review_reason"],
+        }
+
+    @classmethod
+    def _validate_backup_memory_history(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid memory history backup")
+        action = item.get("action")
+        if not isinstance(action, str) or action not in {"created", "corrected", "undone", "deleted"}:
+            raise StoreError("invalid memory history action")
+        return {
+            "memory_key": cls._text(item, "memory_key", 120),
+            "action": action,
+            "before_snapshot": cls._validate_backup_memory_snapshot(item.get("before_snapshot")),
+            "after_snapshot": cls._validate_backup_memory_snapshot(item.get("after_snapshot")),
+            "created_at": cls._number(item, "created_at"),
+            "undone_at": cls._number(item, "undone_at", optional=True),
+        }
+
+    @classmethod
+    def _validate_backup_memory_derivative(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid memory derivative backup")
+        kind = item.get("kind")
+        status = item.get("status")
+        if (
+            not isinstance(kind, str) or not isinstance(status, str)
+            or kind not in {"task", "notification", "brief"}
+            or status not in {"active", "needs_review", "invalidated"}
+        ):
+            raise StoreError("invalid memory derivative backup")
+        return {
+            "memory_key": cls._text(item, "memory_key", 120),
+            "kind": kind,
+            "reference_id": cls._text(item, "reference_id", 180),
+            "title": cls._text(item, "title", 500),
+            "status": status,
             "created_at": cls._number(item, "created_at"),
             "updated_at": cls._number(item, "updated_at"),
         }
@@ -3049,6 +3895,7 @@ class Store:
         if action not in {
             "created", "updated", "rescheduled", "deleted",
             "occurrence.completed", "occurrence.rescheduled", "occurrence.cancelled",
+            "memory.invalidated",
         }:
             raise StoreError("invalid task history action")
         return {
@@ -3120,6 +3967,62 @@ class Store:
             "quiet_start": start,
             "quiet_end": end,
             "updated_at": cls._number(item, "updated_at", optional=True),
+        }
+
+    @classmethod
+    def _validate_backup_file(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid file backup")
+        name = cls._text(item, "name", 180)
+        if (
+            name != name.strip()
+            or name.replace("\\", "/").split("/")[-1] != name
+            or any(ord(character) < 32 for character in name)
+        ):
+            raise StoreError("invalid file name backup")
+        mime = cls._text(item, "mime", 100)
+        content = item.get("content")
+        if not isinstance(content, str):
+            raise StoreError("invalid file content backup")
+        encoding = item.get("content_encoding", "utf8")
+        if encoding not in {"utf8", "base64"}:
+            raise StoreError("invalid file encoding backup")
+        try:
+            from .documents import prepare_document, structural_overview
+
+            prepared = prepare_document(name, mime, content, content_encoding=encoding)
+        except Exception as exc:
+            raise StoreError("unsafe or invalid file in backup") from exc
+        declared_format = item.get("format", prepared["format"])
+        if declared_format != prepared["format"]:
+            raise StoreError("file format does not match backup content")
+        size = item.get("size_bytes", prepared["size_bytes"])
+        if isinstance(size, bool) or not isinstance(size, int) or size != prepared["size_bytes"]:
+            raise StoreError("file size does not match backup content")
+        digest = item.get("sha256", prepared["sha256"])
+        if digest != prepared["sha256"]:
+            raise StoreError("file hash does not match backup content")
+        overview = structural_overview(prepared)
+        if "overview" in item and item["overview"] != overview:
+            raise StoreError("file overview does not match backup content")
+        if item.get("safety_status", "safe") != "safe":
+            raise StoreError("quarantined files cannot be restored")
+        file_id = item.get("id")
+        if file_id is not None and (
+            not isinstance(file_id, str) or not file_id or len(file_id) > 180
+        ):
+            raise StoreError("invalid file id backup")
+        return {
+            "id": file_id,
+            "name": name,
+            "mime": mime,
+            "content": prepared["content"],
+            "content_encoding": prepared["content_encoding"],
+            "format": prepared["format"],
+            "size_bytes": prepared["size_bytes"],
+            "sha256": prepared["sha256"],
+            "overview": overview,
+            "created_at": cls._number(item, "created_at"),
         }
 
     @classmethod

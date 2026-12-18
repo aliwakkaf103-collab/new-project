@@ -6,15 +6,17 @@ This directory is a new, reversible V1-A prototype. It does **not** replace or m
 
 - Arabic RTL responsive web UI and an installable PWA shell with static-only offline caching.
 - Local accounts with PBKDF2 password hashes, random HTTP-only session cookies, hashed session tokens, expiry, and CSRF checks for mutations.
-- Per-user memory create/correct/delete/list/search, with source and confidence metadata.
+- Per-user memory create/correct/delete/list/search with source, confidence, category, person, origin, consent, source-turn, and revision provenance. Corrections retain immutable before/after snapshots with conflict-checked undo; linked tasks/notifications/brief registrations become `needs_review`, and deletion preview requires confirmation before local derivative invalidation. Audit events contain IDs rather than raw memory keys or values.
 - Per-user tasks with idempotent creation keys, list/priority metadata, manual/priority/due ordering, and exact overdue filters. Occurrence-scoped complete, reschedule, and cancel operations preserve recurring series and notification deduplication; before/after history supports conflict-checked undo, including deletion undo. A local seven-day follow-up view reports persisted overdue tasks and reminders without inventing promises.
 - Deterministic Arabic/Arabizi relative-time reminders. Due reminders are claimed atomically and create durable, per-occurrence in-app notifications; retries and database reopen do not duplicate them. `none`, elapsed-minute `interval`, and local-calendar `daily`/`weekly` recurrence rules are supported; daily/weekly tasks retain a naive local anchor across DST, while fixed intervals retain elapsed-time semantics. Additional overdue occurrences remain queued for subsequent claims rather than being silently skipped. Bounded snooze options retain original due time and history. Per-user quiet hours defer due tasks and snoozed notifications until the next local window end, with deterministic DST gap/fold handling for the quiet window. Delivery is **local only**.
-- Text, Markdown, CSV, and JSON file records returned as inert JSON data, with deterministic local analysis, Arabic previews, CSV formula-injection warnings, and explicit rejection of archives, binary content, NUL bytes, and unsupported PDF/office/binary types.
-- Local-only search across the current user's memory, tasks, and file names. Web search is disabled.
+- Inert TXT, Markdown, CSV, JSON, PDF, DOCX, and XLSX records with deterministic local analysis. Uploads use UTF-8 text or compact/whitespace-wrapped base64, are sniffed by content rather than extension alone, and are limited to 5 MiB raw bytes. ZIP/OLE/gzip/Rar/7z containers, macros, external OOXML relationships, XML entities, active PDF features, and archive-expansion limits are rejected before registration.
+- Structural PDF page, DOCX paragraph/table/section, and XLSX sheet/row/column overviews are persisted as bounded metadata without extracted page-text previews. Extraction returns verbatim passages with page, paragraph/table, line, or sheet/cell locators. Formulas remain inert text and are counted, never executed.
+- Local-only search across the current user's memories, tasks, file names, and file contents, with optional `file_id` scope, owner-only permission labels, verbatim (or bounded verbatim-window) quotes, citations, and Arabic normalization/root variants. There is no separate searchable text index and web search is disabled.
+- Deterministic extractive summaries with requested item bounds, source citations, key figures, recommendations, and heuristic numeric-contradiction flags. No model or external service is used.
 - Synthetic read-only Calendar/Gmail/Drive fixtures with complete, partial, rate-limited, and unavailable states, plus an honest briefing that names missing sources and never invents failed data.
 - Persistent long tasks with pause/resume/cancel, startup interruption recovery, and an atomic step ledger that prevents duplicate local effects after retries or restore.
 - Approval cards with canonical payload fingerprints, 15-minute expiry, single-use consumption, payload-change invalidation, and expiry handling.
-- Per-user hash-chained audit events and an export/restore round trip for memory, tasks, occurrence ledgers, task/undo history, long tasks, notifications, snooze history, notification preferences, and approvals. Restore remaps IDs and ownership safely and never touches another user's rows. Backups remain open JSON, not encrypted containers.
+- Per-user hash-chained audit events and an export/restore round trip for memory values/provenance, memory correction/deletion history and derivative links, tasks, occurrence ledgers, task/undo history, long tasks, notifications, snooze history, notification preferences, approvals, and user-owned files. File backups include raw content, encoding, byte size, SHA-256, safety status, and recomputed structural overviews; restore validates them again and remaps IDs without touching another user's rows. Backups remain open JSON, not encrypted containers; older v1 backups without optional sections still restore with defaults.
 
 ## Run locally
 
@@ -28,13 +30,14 @@ REX_DATA_DIR=data/rex .venv/bin/uvicorn rex.app:get_app --factory --host 0.0.0.0
 
 Open `http://127.0.0.1:8000/` for a local run, or use the platform preview when the process is started through Arena. The server binds to `0.0.0.0`; browser code uses same-origin relative URLs.
 
-`REX_DATA_DIR` is a directory. SQLite creates `rex.db` inside it. The current schema is v6; existing v4/v5 task rows are migrated in place, with one-time rows normalized to `none`, older recurring rows retained as fixed `interval` rules, and additive metadata/occurrence/history tables backfilled. The existing `.gitignore` excludes `data/`; do not commit databases, exports, cookies, or real user content.
+`REX_DATA_DIR` is a directory. SQLite creates `rex.db` inside it. The current schema remains v7; existing v4/v5/v6 rows are migrated in place, with one-time rows normalized to `none`, older recurring rows retained as fixed `interval` rules, and additive metadata/occurrence/history tables backfilled. Memory rows receive default provenance metadata; correction history and derivative tables are additive. The document batch adds an additive `file_metadata` table (including bounded structural overview JSON) and backfills existing text-file rows without rewriting their content or changing the schema version. The existing `.gitignore` excludes `data/`; do not commit databases, exports, cookies, or real user content.
 
 ## Test
 
 ```sh
-.venv/bin/pytest -q tests/test_rex_store.py tests/test_rex_service.py tests/test_rex_integrations.py tests/test_rex_long_tasks.py tests/test_rex_documents.py tests/test_rex_notifications.py tests/test_rex_scheduling.py tests/test_rex_recurrence.py tests/test_rex_api.py tests/test_rex_lifecycle.py tests/test_rex_lifecycle_api.py
-.venv/bin/ruff check rex tests/test_rex_store.py tests/test_rex_service.py tests/test_rex_integrations.py tests/test_rex_long_tasks.py tests/test_rex_documents.py tests/test_rex_notifications.py tests/test_rex_scheduling.py tests/test_rex_recurrence.py tests/test_rex_api.py tests/test_rex_lifecycle.py tests/test_rex_lifecycle_api.py
+.venv/bin/pytest -q tests/test_rex_*.py
+.venv/bin/ruff check rex tests/test_rex_*.py
+.venv/bin/bandit -q -r rex
 node --check rex/static/app.js
 node --check rex/static/sw.js
 ```
@@ -44,7 +47,8 @@ node --check rex/static/sw.js
 This is a **local foundation**, not a claim of complete V1-A, V1-B, or V1-C readiness. In particular, it does not provide or claim:
 
 - a live free model, live web search, live voice, or a real provider integration;
-- PDF/office/binary parsing or execution of uploaded code; long-task steps are inert text simulations, not code execution;
+- OCR for image-only PDFs, semantic/vector indexing, document translation, editable document creation, or file conversion; uploaded code and macros are rejected rather than executed, and long-task steps are inert text simulations;
+- at-rest encryption of the SQLite file or open JSON backups, user-selectable extracted-text retention, multipart upload endpoints, folder sharing, or production-grade malware scanning;
 - real OAuth, Telegram, payment, booking, publishing, or external approval submission;
 - external notification channels, production-grade notification frequency caps, or live calendar/follow-up synchronization;
 - ambiguous natural-language task-title resolution, L2 confirmation for deleting tasks with history, or conversation-promise tracking;
@@ -56,7 +60,8 @@ The UI labels the mode `local_mock` and `live: false`. No network client is incl
 ## Main API routes
 
 - `POST /api/auth/signup`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/me`
-- `GET|POST /api/memories`, `PATCH|DELETE /api/memories/{key}`
+- `GET|POST /api/memories` (list filters: `query`, `category`, `person`), `PATCH|DELETE /api/memories/{key}` (`DELETE ?confirm=true` is required when derivatives exist)
+- `GET /api/memories/{key}/history`, `POST /api/memories/history/{history_id}/undo`, `GET|POST /api/memories/{key}/derivatives`, `GET /api/memories/{key}/deletion-preview`
 - `GET|POST /api/tasks`, `PATCH|DELETE /api/tasks/{id}` (task payloads support `recurrence=none|interval|daily|weekly`, IANA `timezone`, list/priority metadata, idempotency keys, and the persisted local `recurrence_anchor`; list queries support `list_name`, `sort`, and `overdue`)
 - `GET /api/tasks/{id}/occurrences`, `POST /api/tasks/{id}/occurrences/{occurrence_key}/complete|reschedule|cancel`, `POST /api/tasks/{id}/undo`, `GET /api/follow-up?days=7`
 - `POST /api/chat`, `POST /api/reminders/parse`, `POST /api/reminders/claim`
@@ -66,6 +71,8 @@ The UI labels the mode `local_mock` and `live: false`. No network client is incl
 - `GET /api/integrations`, `GET /api/integrations/{provider}?scenario=...`, `POST /api/briefing`
 - `GET|POST /api/approvals`, `POST /api/approvals/{id}/approve`, `POST /api/approvals/{id}/execute`
 - `GET /api/audit`, `GET /api/export`, `POST /api/restore`
-- `GET|POST /api/files`, `GET|DELETE /api/files/{id}`, `POST /api/files/{id}/analyse`, `GET /api/search?q=...`
+- `GET|POST /api/files`, `GET|DELETE /api/files/{id}`; JSON upload fields are `name`, `mime`, `content`, and `content_encoding=utf8|base64` (5 MiB decoded limit)
+- `POST /api/files/{id}/analyse`, `POST /api/files/{id}/extract`, `POST /api/files/{id}/summarise` (alias `/summarize`; optional `max_items=1..20`)
+- `GET /api/search?q=...&file_id=...` (`file_id` is optional and restricts results to that owned file)
 
 State-changing API calls require the `X-Rex-CSRF` header returned by login/signup/`GET /api/me`.

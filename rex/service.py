@@ -316,6 +316,30 @@ class RexService:
             row = self.store.save_memory(user_id, key[:120], value[:10_000], now=now)
             return self._response(f"حفظت: {key} = {value}", memory=row)
 
+        correct = re.match(r"^(?:صحح|عدّل|correct)\s+(.+)$", cleaned, re.IGNORECASE)
+        if correct:
+            original_parts = text.strip().split(maxsplit=1)
+            expression = original_parts[1].strip() if len(original_parts) == 2 else correct.group(1).strip()
+            expression = re.sub(r"^(?:أن|ان|that)\s+", "", expression, flags=re.IGNORECASE)
+            if ":" in expression or "：" in expression:
+                key, value = re.split(r"[:：]", expression, maxsplit=1)
+            else:
+                return self._response("اكتب المفتاح والقيمة المصححة، مثلاً: صحح اللغة: العربية.")
+            key, value = key.strip(), value.strip()
+            if not key or not value:
+                return self._response("اكتب المفتاح والقيمة المصححة.")
+            current = next(
+                (row for row in self.store.list_memories(user_id) if row["memory_key"] == key), None
+            )
+            if current is None:
+                return self._response("ما لقيت ذاكرة بهذا المفتاح.")
+            row = self.store.patch_memory(
+                user_id, key, {"value": value}, now=now
+            )
+            return self._response(
+                f"صححت: {key} = {value}", memory=row, history_id=row["history_id"]
+            )
+
         forget = re.match(r"^(?:انسي|انس|احذف|forget)\s+(.+)$", cleaned, re.IGNORECASE)
         if forget:
             original_parts = text.strip().split(maxsplit=1)
@@ -331,7 +355,13 @@ class RexService:
                 return self._response("ما لقيت ذاكرة مطابقة.")
             if len(matches) > 1:
                 return self._response("في عدة نتائج. اكتب مفتاح الذاكرة بالضبط.")
-            self.store.delete_memory(user_id, matches[0]["memory_key"], now=now)
+            try:
+                self.store.delete_memory(user_id, matches[0]["memory_key"], now=now)
+            except StoreError:
+                # Keep the offline command deterministic without hiding linked work.
+                return self._response(
+                    "في مهام أو تذكيرات مرتبطة بهذه الذاكرة. افتح المعاينة وتأكيد الحذف من الواجهة."
+                )
             return self._response("حذفت الذاكرة، وما رح تظهر بالحفظ أو البحث.")
 
         if re.match(r"^(?:شو مهامي|ما هي مهامي|list tasks|tasks)$", cleaned):
@@ -378,45 +408,86 @@ class RexService:
             "جرّب «تذكر المفتاح: القيمة»، «شو بتذكر عني»، أو «ذكّرني بعد ساعتين …»."
         )
 
-    def search(self, user_id: str, query: str) -> list[dict[str, Any]]:
+    def search(
+        self, user_id: str, query: str, *, file_id: str | None = None
+    ) -> list[dict[str, Any]]:
         """Search only local user-owned records; web search is not enabled."""
+        from .documents import DocumentError, extract_document, search_segments
+
         needle = normalise_text(query)
         if not needle:
             return []
         results: list[dict[str, Any]] = []
-        for row in self.store.list_memories(user_id):
-            if needle in normalise_text(f"{row['memory_key']} {row['value']}"):
-                results.append(
-                    {
-                        "source": "memory",
-                        "id": row["memory_key"],
-                        "title": row["memory_key"],
-                        "snippet": row["value"],
-                        "updated_at": row["updated_at"],
-                    }
-                )
-        for row in self.store.list_tasks(user_id):
-            if needle in normalise_text(row["title"]):
-                results.append(
-                    {
-                        "source": "task",
-                        "id": row["id"],
-                        "title": row["title"],
-                        "snippet": local_label(row["due_at"]),
-                        "updated_at": row["updated_at"],
-                    }
-                )
+        if file_id is None:
+            for row in self.store.list_memories(user_id):
+                if needle in normalise_text(f"{row['memory_key']} {row['value']}"):
+                    results.append(
+                        {
+                            "source": "memory",
+                            "id": row["memory_key"],
+                            "title": row["memory_key"],
+                            "snippet": row["value"],
+                            "updated_at": row["updated_at"],
+                        }
+                    )
+            for row in self.store.list_tasks(user_id):
+                if needle in normalise_text(row["title"]):
+                    results.append(
+                        {
+                            "source": "task",
+                            "id": row["id"],
+                            "title": row["title"],
+                            "snippet": local_label(row["due_at"]),
+                            "updated_at": row["updated_at"],
+                        }
+                    )
         for row in self.store.list_files(user_id):
-            if needle in normalise_text(row["name"]):
-                results.append(
-                    {
+            if file_id is not None and row["id"] != file_id:
+                continue
+            full = self.store.get_file(user_id, row["id"])
+            if full is None:
+                continue
+            name_matches = search_segments(
+                [{"locator": "file name", "text": row["name"]}], query, limit=1
+            )
+            matches: list[dict[str, Any]] = []
+            try:
+                extracted = extract_document(
+                    row["id"], row["name"], row["mime"], full["content"],
+                    content_encoding=full.get("content_encoding") or "utf8",
+                )
+                matches = search_segments(extracted["segments"], query, limit=20)
+            except DocumentError:
+                # Legacy rows can predate structural validation.  They remain
+                # searchable by name, but no unvalidated content is quoted.
+                matches = []
+            if matches:
+                for match in matches:
+                    results.append({
                         "source": "file",
                         "id": row["id"],
                         "title": row["name"],
-                        "snippet": "نص محلي محفوظ",
+                        "snippet": match["quote"],
+                        "citation": match["locator"],
+                        "locator": match["locator"],
+                        "page": match.get("page"),
+                        "sheet": match.get("sheet"),
+                        "cell": match.get("cell"),
+                        "line": match.get("line"),
+                        "match": match["match"],
+                        "permission_scope": "owner_only",
                         "updated_at": row["created_at"],
-                    }
-                )
+                    })
+            elif name_matches:
+                results.append({
+                    "source": "file",
+                    "id": row["id"],
+                    "title": row["name"],
+                    "snippet": "نص محلي محفوظ",
+                    "citation": "file name",
+                    "permission_scope": "owner_only",
+                    "updated_at": row["created_at"],
+                })
         return results
 
 
