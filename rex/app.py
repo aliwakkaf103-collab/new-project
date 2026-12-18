@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .channels import channels_catalog, telegram_readiness
 from .documents import (
     DocumentError,
     analyse_document,
@@ -916,6 +917,20 @@ def create_app(
     @router.post("/api/long-tasks/{task_id}/advance")
     def advance_long_task(task_id: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
         return store.advance_long_task(context.user_id, task_id, clock())
+
+    @router.get("/api/channels")
+    def channels(_context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {
+            "items": channels_catalog(),
+            "live": False,
+            "external_delivery": False,
+        }
+
+    @router.get("/api/channels/telegram/readiness")
+    def telegram_channel_readiness(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return telegram_readiness()
 
     @router.get("/api/integrations")
     def integrations(_context: AuthContext = Depends(current_user)) -> dict[str, Any]:
