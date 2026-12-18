@@ -84,24 +84,48 @@ async function loadMemories() {
     const top = element("div", "item-top");
     top.append(element("span", "item-title", row.memory_key));
     const actions = element("div", "item-actions");
+    const path = `/api/memories/${encodeURIComponent(row.memory_key)}`;
     actions.append(
       actionButton("تصحيح", async () => {
         const value = window.prompt("القيمة الجديدة", row.value);
         if (value === null) return;
-        await api(`/api/memories/${encodeURIComponent(row.memory_key)}`, { method: "PATCH", body: { value } });
-        await loadMemories();
-        toast("تم تصحيح الذاكرة");
+        await api(path, { method: "PATCH", body: { value } });
+        await Promise.all([loadMemories(), loadAudit()]);
+        toast("تم تصحيح الذاكرة وحفظ النسخة السابقة");
+      }),
+      actionButton("السجل", async () => {
+        const history = await api(`${path}/history`);
+        const details = element("details", "occurrence-details");
+        details.open = true;
+        details.append(element("summary", "", `سجل التصحيح (${history.items.length})`));
+        const entries = element("div", "item-list");
+        history.items.forEach((entry) => {
+          const snapshot = entry.after_snapshot || entry.before_snapshot;
+          entries.append(element("div", "item-meta",
+            `${entry.action} · ${entry.created_at} · ${snapshot?.value || "—"}${entry.undone_at ? " · تم التراجع" : ""}`));
+          if (entry.action === "corrected" && !entry.undone_at) {
+            entries.append(actionButton("تراجع عن هذا التصحيح", async () => {
+              await api(`/api/memories/history/${entry.id}/undo`, { method: "POST", body: {} });
+              await Promise.all([loadMemories(), loadAudit()]);
+              toast("تم التراجع عن التصحيح");
+            }));
+          }
+        });
+        details.append(entries);
+        card.append(details);
       }),
       actionButton("حذف", async () => {
-        await api(`/api/memories/${encodeURIComponent(row.memory_key)}`, { method: "DELETE" });
-        await loadMemories();
-        await loadAudit();
-        toast("تم حذف الذاكرة");
+        const preview = await api(`${path}/deletion-preview`);
+        if (preview.derivative_count && !window.confirm(`سيتم إلغاء ${preview.derivative_count} عنصر مرتبط محلياً. متابعة؟`)) return;
+        await api(`${path}${preview.derivative_count ? "?confirm=true" : ""}`, { method: "DELETE" });
+        await Promise.all([loadMemories(), loadAudit(), loadTasks(), loadNotifications()]);
+        toast("تم حذف الذاكرة وإلغاء الروابط المحلية");
       }, "text-button danger-text"),
     );
     top.append(actions);
     card.append(top, element("div", "item-meta", row.value));
     card.append(element("div", "item-meta", `المصدر: ${row.source} · الثقة: ${Math.round(row.confidence * 100)}%`));
+    card.append(element("div", "item-meta", `التصنيف: ${row.category} · الأصل: ${row.origin} · المراجعة: ${row.revision}${row.person ? ` · الشخص: ${row.person}` : ""}`));
     return card;
   }));
 }
@@ -323,10 +347,33 @@ async function loadAudit() {
   });
 }
 
+function fileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("تعذر قراءة الملف"));
+    reader.onload = () => resolve(String(reader.result).split(",")[1] || "");
+    reader.readAsDataURL(file);
+  });
+}
+
+function showExtractedFile(card, result) {
+  const output = element("div", "item-list");
+  result.segments.forEach((segment) => {
+    const passage = element("div", "item");
+    passage.append(
+      element("div", "item-meta", segment.locator),
+      element("p", "", segment.text),
+    );
+    output.append(passage);
+  });
+  if (!result.segments.length) output.append(element("p", "empty", "لا يوجد نص مستخرج."));
+  card.append(output);
+}
+
 async function loadFiles() {
   const data = await api("/api/files");
   const list = $("#file-list");
-  if (!data.items.length) return emptyList(list, "لا توجد ملفات نصية.");
+  if (!data.items.length) return emptyList(list, "لا توجد ملفات.");
   list.replaceChildren(...data.items.map((row) => {
     const card = element("div", "item");
     const top = element("div", "item-top");
@@ -342,11 +389,19 @@ async function loadFiles() {
         card.append(analysis);
         await loadAudit();
       }),
-      actionButton("عرض", async () => {
-        const data = await api(`/api/files/${encodeURIComponent(row.id)}`);
-        const preview = element("pre", "item", data.item.content);
-        preview.style.whiteSpace = "pre-wrap";
-        card.append(preview);
+      actionButton("عرض واستخراج", async () => {
+        const result = await api(`/api/files/${encodeURIComponent(row.id)}/extract`, {
+          method: "POST", body: {},
+        });
+        showExtractedFile(card, result);
+      }),
+      actionButton("تلخيص", async () => {
+        const result = await api(`/api/files/${encodeURIComponent(row.id)}/summarise`, {
+          method: "POST", body: {},
+        });
+        const summary = element("pre", "item", JSON.stringify(result, null, 2));
+        summary.style.whiteSpace = "pre-wrap";
+        card.append(summary);
       }),
       actionButton("حذف", async () => {
         await api(`/api/files/${encodeURIComponent(row.id)}`, { method: "DELETE" });
@@ -354,7 +409,12 @@ async function loadFiles() {
       }, "text-button danger-text"),
     );
     top.append(actions);
-    card.append(top, element("div", "item-meta", `${row.mime} · ${row.size} محرف`));
+    const structure = [
+      row.overview?.page_count !== undefined ? `${row.overview.page_count} صفحات` : "",
+      row.overview?.sheet_count !== undefined ? `${row.overview.sheet_count} أوراق` : "",
+      row.overview?.paragraph_count !== undefined ? `${row.overview.paragraph_count} فقرات` : "",
+    ].filter(Boolean).join(" · ");
+    card.append(top, element("div", "item-meta", `${row.format} · ${row.size_bytes} بايت${structure ? ` · ${structure}` : ""} · ${row.safety_status}`));
     return card;
   }));
 }
@@ -511,9 +571,17 @@ function bindForms() {
     const form = event.currentTarget;
     const values = formValues(form);
     try {
-      await api("/api/memories", { method: "POST", body: values });
+      await api("/api/memories", { method: "POST", body: {
+        ...values,
+        person: values.person || null,
+        source_turn: values.source_turn || null,
+        consent: values.consent === "on",
+      } });
       form.reset();
       $("#memory-form [name=source]").value = "user";
+      $("#memory-form [name=category]").value = "fact";
+      $("#memory-form [name=origin]").value = "stated";
+      $("#memory-form [name=consent]").checked = true;
       await Promise.all([loadMemories(), loadAudit()]);
       toast("تم حفظ الذاكرة");
     } catch (error) { toast(error.message, true); }
@@ -622,11 +690,46 @@ function bindForms() {
     event.preventDefault();
     const form = event.currentTarget;
     try {
-      await api("/api/files", { method: "POST", body: formValues(form) });
+      const values = formValues(form);
+      const selected = values.upload instanceof File && values.upload.name ? values.upload : null;
+      delete values.upload;
+      if (selected) {
+        values.name = selected.name;
+        values.mime = selected.type || "application/octet-stream";
+        values.content = await fileAsBase64(selected);
+        values.content_encoding = "base64";
+      } else {
+        values.content_encoding = "utf8";
+      }
+      const created = await api("/api/files", { method: "POST", body: values });
+      const overview = created.overview || {};
+      const counts = [overview.page_count, overview.sheet_count, overview.paragraph_count]
+        .filter((value) => value !== undefined).join(" · ");
       form.reset();
       $("#file-form [name=mime]").value = "text/plain";
       await Promise.all([loadFiles(), loadAudit()]);
-      toast("تمت إضافة الملف النصي");
+      toast(`تمت إضافة الملف الآمن${counts ? ` · ${counts}` : ""}`);
+    } catch (error) { toast(error.message, true); }
+  });
+
+  $("#file-search-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const query = $("#file-search-form [name=q]").value.trim();
+    if (!query) return;
+    try {
+      const data = await api(`/api/search?q=${encodeURIComponent(query)}`);
+      const fileResults = data.results.filter((row) => row.source === "file");
+      const output = $("#file-search-results");
+      output.replaceChildren(...fileResults.map((row) => {
+        const card = element("div", "item");
+        card.append(
+          element("div", "item-title", row.title),
+          element("div", "item-meta", `${row.citation || "file"} · ${row.permission_scope || "owner_only"}`),
+          element("p", "", row.snippet),
+        );
+        return card;
+      }));
+      if (!fileResults.length) emptyList(output, "لا توجد نتائج داخل ملفاتك.");
     } catch (error) { toast(error.message, true); }
   });
 

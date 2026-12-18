@@ -93,6 +93,15 @@
               <label>المفتاح <input name="key" required maxlength="120" placeholder="اللغة"></label>
               <label>المصدر <input name="source" maxlength="200" value="user"></label>
             </div>
+            <div class="two-fields">
+              <label>التصنيف <input name="category" maxlength="80" value="fact"></label>
+              <label>الشخص (اختياري) <input name="person" maxlength="120"></label>
+            </div>
+            <div class="two-fields">
+              <label>الأصل <select name="origin"><option value="stated">مصرح به</option><option value="inferred">مستنتج محلياً</option><option value="imported">مستورد</option></select></label>
+              <label>مرجع الدور <input name="source_turn" maxlength="200" placeholder="local-chat-1"></label>
+            </div>
+            <label class="checkbox"><input name="consent" type="checkbox" checked> يسمح باستخدام هذه الذاكرة محلياً</label>
             <label>القيمة <textarea name="value" required maxlength="10000" rows="2"></textarea></label>
             <button type="submit" class="secondary">حفظ / تصحيح</button>
           </form>
@@ -180,16 +189,22 @@
         </section>
 
         <section class="card" aria-labelledby="files-title">
-          <div class="card-heading"><h3 id="files-title">الملفات النصية</h3><span class="tag">inert data</span></div>
+          <div class="card-heading"><h3 id="files-title">الملفات والوثائق</h3><span class="tag">inert data</span></div>
           <form id="file-form" class="stack compact">
+            <label>اختيار ملف <input type="file" name="upload" accept=".txt,.md,.markdown,.csv,.json,.pdf,.docx,.xlsx"></label>
             <div class="two-fields">
-              <label>الاسم <input name="name" required maxlength="180" placeholder="ملاحظات.txt"></label>
+              <label>الاسم <input name="name" maxlength="180" placeholder="يُقرأ من الملف عند الاختيار"></label>
               <label>النوع <input name="mime" maxlength="100" value="text/plain"></label>
             </div>
-            <label>المحتوى <textarea name="content" rows="3" maxlength="200000" placeholder="نص عربي أو CSV"></textarea></label>
+            <label>أو الصق المحتوى <textarea name="content" rows="3" maxlength="7100000" placeholder="نص عربي أو CSV"></textarea></label>
             <button type="submit" class="secondary">إضافة ملف</button>
           </form>
-          <p class="hint">يدعم التحليل المحلي: TXT وMarkdown وCSV وJSON. ملفات PDF والملفات الثنائية غير مدعومة في هذه المرحلة.</p>
+          <p class="hint">التدقيق المحلي: TXT وMarkdown وCSV وJSON وPDF وDOCX وXLSX. الحد 5 ميغابايت؛ الأرشيفات والمحتوى النشط مرفوض.</p>
+          <form id="file-search-form" class="stack compact">
+            <label>البحث داخل ملفاتك <input name="q" required maxlength="200" placeholder="ابحث عن نص أو جذر عربي"></label>
+            <button type="submit" class="text-button">بحث</button>
+          </form>
+          <div id="file-search-results" class="item-list" aria-live="polite"></div>
           <div id="file-list" class="item-list"></div>
         </section>
 

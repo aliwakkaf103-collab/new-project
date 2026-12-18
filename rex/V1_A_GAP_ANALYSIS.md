@@ -15,23 +15,47 @@ Acceptance focus: T-A-017, T-A-018, T-A-019, T-A-020, and T-A-026, plus restart/
 
 Evidence: 66 focused Rex tests passed, including new lifecycle store/API coverage; Ruff, JavaScript syntax checks, and Bandit passed with no findings. The final full repository run reached 1447 passed, 11 skipped, 16 deselected, with three failures outside Rex: linkguard freshness, Python tar restore compatibility, and the unavailable tree-sitter dependency. This is a lifecycle milestone, not a claim that V1-A is complete. Remaining lifecycle gaps include ambiguous-title resolution, L2 confirmation for deleting tasks with history, and conversation-promise tracking.
 
-## Next batch: memory, provenance, and deletion
+## Completed batch: memory provenance, corrections, and derivative deletion (schema v7)
+
+Implemented and tested together:
+
+1. User-scoped provenance metadata (category, person, origin, consent, source turn, confirmation time, revision, and review reason), normalized local filters, and metadata-only audit events.
+2. Immutable correction supersession snapshots, conflict-checked correction undo, and retained deletion history. Linked derivatives become `needs_review` after correction.
+3. Derivative preview and confirmed local deletion for task, notification, and brief registrations. Task/occurrence/notification cancellation is atomic and records non-undoable `memory.invalidated` history so a stale reminder cannot be resurrected by ordinary task undo.
+4. Optional v1-backup sections for memory history and derivative links, with safe reference remapping and defaults for older backups.
+
+Acceptance focus: memory provenance, correction history, tenant isolation, derivative-aware deletion, backup/restore, and honest `local_mock` / `live: false` behavior.
+
+Evidence: the complete Rex suite passed **75 tests in 9.36s**; Ruff reported all checks passed, Bandit reported no findings, and Python/JavaScript syntax checks passed. The final full repository run reached **1456 passed, 11 skipped, 16 deselected, 3 failed in 161.86s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-frozen.log`. This is a partial V1-A milestone, not full V1-A completion.
+
+## Completed batch: safe local documents and cited retrieval (additive v7 file metadata)
+
+Implemented and tested together:
+
+1. Bounded UTF-8/base64 intake with magic-byte and extension/MIME checks, a 5 MiB raw limit, archive/member/expansion limits, and rejection of macros, external OOXML relationships, XML entities, active PDF features, and unsupported containers before registration.
+2. Structural PDF page, DOCX paragraph/table/section, and XLSX sheet/row/column inspection. Bounded overviews persist without extracted page-text previews; extraction returns verbatim passages with page, paragraph/table, line, or sheet/cell locators. Formulas are counted and kept inert.
+3. Owner-scoped full-text file search with optional file scope, verbatim quotes or bounded verbatim windows, citations, and Arabic normalization/root variants. No separate text index or web search is used.
+4. Deterministic extractive summaries with requested item bounds, citations, figures, recommendations, and heuristic numeric-contradiction flags. File export/restore includes raw content, encoding, size, hash, safety status, and recomputed overviews; tampered metadata is rejected. Upload/scan/rejection/search/extract/summary audit events remain metadata-only.
+
+Acceptance focus: CAP-A-035 structural intake, CAP-A-036 tenant-scoped verbatim retrieval, and CAP-A-037 deterministic extraction/summarization. CAP-A-038 document creation and CAP-A-039 conversion remain outside this batch.
+
+Evidence: the complete Rex suite passed **86 tests in 10.66s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1468 passed, 10 skipped, 16 deselected, 3 failed in 165.06s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-frozen-documents.log`. This is a partial V1-A milestone, not full V1-A completion.
 
 ## Remaining V1-A batches
 
-### B — Memory, provenance, and deletion
+### B — Memory, provenance, and deletion (partial)
 
-- People registry with name variants and confirmed merges; goals, promises, and preferences with explicit consent and category filters.
-- Correction supersession history and dependent reminder/brief invalidation or update.
-- Derivative-aware deletion preview, verified purge, and deletion across exports/restores.
+- People registry with name variants and confirmed merges; goals, promises, and preferences with explicit consent and category filters (the v7 batch has basic category/person/consent metadata, not the full registry or goal/promise model).
+- Verified purge for external or otherwise unregistered derivative stores; v7 covers registered local task/notification/brief links and backup round trips, not external services.
 - Open-format memory/task import preview, identity deduplication, conflict handling, and lossless Arabic round trips.
+- Memory undo is intentionally limited to corrections; deletion undo and automatic natural-language derivation of task/brief links remain unimplemented. Brief derivative rows are local registrations, not external brief mutations.
 
-### C — Safe files and document workflows
+### C — Safe files and document workflows (partial)
 
-- Raw upload limits, content type sniffing, archive-bomb/ active-content rejection, and quarantine behavior.
-- PDF, DOCX, and XLSX structural inspection with page/sheet citations; preserve the existing inert TXT/Markdown/CSV/JSON path.
-- Verbatim full-text file search with Arabic root variants, tenant scoping, and page/section citations.
-- Deterministic extraction/summary with source citations, contradiction flags, editable document creation, and safe conversion boundaries.
+- OCR for image-only/scanned PDFs, semantic/vector ranking, folder sharing, and a persistent encrypted search index are not implemented. Search extracts from the owned source on demand; raw SQLite/JSON storage is not encrypted.
+- Multipart upload endpoints, user-selectable extracted-text retention, production malware scanning, and quarantine review workflows remain outside the bounded JSON/base64 intake path.
+- Summary focus/output-language controls and translation are not implemented; contradiction detection is a conservative numeric-label heuristic, not a general semantic entailment check.
+- Editable document creation (CAP-A-038), safe conversion (CAP-A-039), and document comparison (CAP-A-040) remain later boundaries.
 
 ### D — Conversation and personalization
 

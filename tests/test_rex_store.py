@@ -1,6 +1,6 @@
 import pytest
 
-from rex.store import ApprovalError, Store
+from rex.store import ApprovalError, Store, StoreError
 
 NOW = 1_700_000_000.0
 
@@ -79,6 +79,48 @@ def test_approval_binding_expiry_and_single_use(tmp_path):
     assert expiry.value.code == "expired"
 
 
+def test_v7_file_rows_receive_additive_document_metadata(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old-files.db"
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        """
+        CREATE TABLE users(id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE,password TEXT NOT NULL,created_at REAL NOT NULL);
+        INSERT INTO users VALUES('old-user','old','not-a-password',1);
+        CREATE TABLE files(
+            id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,mime TEXT NOT NULL,content TEXT NOT NULL,created_at REAL NOT NULL
+        );
+        INSERT INTO files VALUES('old-file','old-user','notes.txt','text/plain','أهلاً',1);
+        CREATE TABLE file_metadata(
+            file_id TEXT PRIMARY KEY,format TEXT NOT NULL DEFAULT 'text',
+            content_encoding TEXT NOT NULL DEFAULT 'utf8',size_bytes INTEGER NOT NULL DEFAULT 0,
+            sha256 TEXT,safety_status TEXT NOT NULL DEFAULT 'safe'
+        );
+        PRAGMA user_version=7;
+        """
+    )
+    connection.close()
+    store = Store(path)
+    row = store.get_file("old-user", "old-file")
+    assert row["format"] == "text" and row["content_encoding"] == "utf8"
+    assert row["size_bytes"] == len("أهلاً".encode("utf-8"))
+    assert row["overview"] == {} and len(row["sha256"]) == 64
+
+
+def test_file_storage_byte_limit_is_enforced(tmp_path, monkeypatch):
+    import rex.store as store_module
+
+    monkeypatch.setattr(store_module, "MAX_USER_FILE_BYTES", 10)
+    store = Store(tmp_path / "limits.db")
+    auth = make_user(store, "limited-user")
+    store.add_file(auth["id"], "first.txt", "text/plain", "12345", now=NOW)
+    with pytest.raises(StoreError, match="storage limit"):
+        store.add_file(auth["id"], "second.txt", "text/plain", "123456", now=NOW + 1)
+    assert len(store.list_files(auth["id"])) == 1
+
+
 def test_backup_restore_round_trip_does_not_touch_other_users(tmp_path):
     source = Store(tmp_path / "source.db")
     auth = make_user(source, "source-user")
@@ -93,7 +135,7 @@ def test_backup_restore_round_trip_does_not_touch_other_users(tmp_path):
     target.save_memory(other["id"], "keep", "untouched", now=NOW + 1)
     counts = target.restore_data(target_auth["id"], backup, NOW + 3)
 
-    assert counts == {"memories": 1, "tasks": 1, "approvals": 1, "long_tasks": 0, "notifications": 0}
+    assert counts == {"memories": 1, "tasks": 1, "approvals": 1, "long_tasks": 0, "notifications": 0, "files": 0}
     assert target.list_memories(target_auth["id"])[0]["value"] == "value"
     assert target.list_tasks(target_auth["id"])[0]["title"] == "task"
     assert target.list_approvals(target_auth["id"])[0]["payload"] == {"x": 1}

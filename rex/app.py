@@ -1,6 +1,7 @@
 """FastAPI entry point for the isolated Rex V1 local web/PWA build."""
 from __future__ import annotations
 
+import hashlib
 import hmac
 import os
 import sqlite3
@@ -10,12 +11,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .documents import DocumentError, analyse_document, document_format
+from .documents import (
+    DocumentError,
+    analyse_document,
+    extract_document,
+    prepare_document,
+    structural_overview,
+    summarise_document,
+)
 from .integrations import (
     PROVIDER_LABELS,
     SCENARIOS,
@@ -52,12 +60,32 @@ class MemoryIn(BaseModel):
     value: str = Field(min_length=1, max_length=10_000)
     source: str = Field(default="user", min_length=1, max_length=200)
     confidence: float = Field(default=1.0, ge=0, le=1)
+    category: str = Field(default="fact", min_length=1, max_length=80)
+    person: str | None = Field(default=None, max_length=120)
+    source_turn: str | None = Field(default=None, max_length=200)
+    origin: str = Field(default="stated", min_length=1, max_length=20)
+    consent: bool = True
+    confirmed_at: float | None = None
+    reason: str | None = Field(default=None, max_length=500)
 
 
 class MemoryPatch(BaseModel):
     value: str | None = Field(default=None, min_length=1, max_length=10_000)
     source: str | None = Field(default=None, min_length=1, max_length=200)
     confidence: float | None = Field(default=None, ge=0, le=1)
+    category: str | None = Field(default=None, min_length=1, max_length=80)
+    person: str | None = Field(default=None, max_length=120)
+    source_turn: str | None = Field(default=None, max_length=200)
+    origin: str | None = Field(default=None, min_length=1, max_length=20)
+    consent: bool | None = None
+    confirmed_at: float | None = None
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class MemoryDerivativeIn(BaseModel):
+    kind: str = Field(min_length=1, max_length=30)
+    reference_id: str = Field(min_length=1, max_length=180)
+    title: str = Field(min_length=1, max_length=500)
 
 
 class TaskIn(BaseModel):
@@ -119,8 +147,10 @@ class ApprovalExecuteIn(BaseModel):
 
 class FileIn(BaseModel):
     name: str = Field(min_length=1, max_length=180)
-    content: str = Field(max_length=200_000)
+    # Base64 for a 5 MiB binary is about 7 MiB; raw size is checked after decoding.
+    content: str = Field(max_length=7_100_000)
     mime: str = Field(default="text/plain", max_length=100)
+    content_encoding: str = Field(default="utf8", pattern="^(utf8|base64)$")
 
 
 class RestoreIn(BaseModel):
@@ -237,7 +267,7 @@ def create_app(
 
     @app.exception_handler(DocumentError)
     async def document_error(_request: Request, exc: DocumentError) -> JSONResponse:
-        return _json_error(415, str(exc), "unsupported_document")
+        return _json_error(415, str(exc), exc.code)
 
     @app.exception_handler(sqlite3.IntegrityError)
     async def integrity_error(_request: Request, _exc: sqlite3.IntegrityError) -> JSONResponse:
@@ -297,11 +327,23 @@ def create_app(
         }
 
     @router.get("/api/memories")
-    def memories(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
-        return {"items": store.list_memories(context.user_id)}
+    def memories(
+        query: str | None = None,
+        category: str | None = None,
+        person: str | None = None,
+        context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return {
+            "items": store.list_memories(
+                context.user_id, query=query, category=category, person=person
+            )
+        }
 
     @router.post("/api/memories", status_code=201)
     def save_memory(payload: MemoryIn, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        metadata = payload.model_dump(
+            exclude={"key", "value", "source", "confidence"}, exclude_unset=True
+        )
         row = store.save_memory(
             context.user_id,
             payload.key.strip(),
@@ -309,8 +351,36 @@ def create_app(
             payload.source.strip(),
             payload.confidence,
             clock(),
+            **metadata,
         )
-        return {"item": row}
+        return {"item": row, "mode": "local_mock", "live": False}
+
+    @router.get("/api/memories/{key}/history")
+    def memory_history(key: str, context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {"items": store.list_memory_history(context.user_id, key)}
+
+    @router.post("/api/memories/history/{history_id}/undo")
+    def undo_memory(
+        history_id: int, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return store.undo_memory(context.user_id, history_id, clock())
+
+    @router.get("/api/memories/{key}/derivatives")
+    def memory_derivatives(key: str, context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {"items": store.memory_derivatives(context.user_id, key, include_inactive=True)}
+
+    @router.post("/api/memories/{key}/derivatives", status_code=201)
+    def link_memory_derivative(
+        key: str, payload: MemoryDerivativeIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        row = store.link_memory_derivative(
+            context.user_id, key, payload.kind, payload.reference_id, payload.title, clock()
+        )
+        return {"item": row, "mode": "local_mock", "live": False}
+
+    @router.get("/api/memories/{key}/deletion-preview")
+    def memory_deletion_preview(key: str, context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return store.preview_memory_deletion(context.user_id, key)
 
     @router.patch("/api/memories/{key}")
     def correct_memory(
@@ -321,21 +391,31 @@ def create_app(
         )
         if current is None:
             raise HTTPException(status_code=404, detail="memory not found")
-        row = store.update_memory(
-            context.user_id,
-            key,
-            payload.value if payload.value is not None else current["value"],
-            payload.source if payload.source is not None else current["source"],
-            payload.confidence if payload.confidence is not None else current["confidence"],
-            clock(),
+        row = store.patch_memory(
+            context.user_id, key, payload.model_dump(exclude_unset=True), clock()
         )
-        return {"item": row}
+        return {"item": row, "mode": "local_mock", "live": False}
 
     @router.delete("/api/memories/{key}")
-    def delete_memory(key: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
-        if not store.delete_memory(context.user_id, key, clock()):
+    def delete_memory(
+        key: str, confirm: bool = False, context: AuthContext = Depends(write_user)
+    ) -> Any:
+        try:
+            deleted = store.delete_memory(context.user_id, key, clock(), confirm=confirm)
+        except StoreError as exc:
+            if "confirmation" not in str(exc):
+                raise
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "ok": False,
+                    "code": "confirmation_required",
+                    "preview": store.preview_memory_deletion(context.user_id, key),
+                },
+            )
+        if not deleted:
             raise HTTPException(status_code=404, detail="memory not found")
-        return {"ok": True, "deleted": True}
+        return {"ok": True, "deleted": True, "mode": "local_mock", "live": False}
 
     @router.get("/api/tasks")
     def tasks(
@@ -545,11 +625,25 @@ def create_app(
         return service.chat(context.user_id, payload.text)
 
     @router.get("/api/search")
-    def search(q: str, context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+    def search(
+        q: str = Query(..., min_length=1, max_length=200),
+        file_id: str | None = Query(default=None, max_length=180),
+        context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
         if not q.strip():
             raise HTTPException(status_code=422, detail="query is required")
+        if file_id is not None and store.get_file(context.user_id, file_id) is None:
+            raise HTTPException(status_code=404, detail="file not found")
+        results = service.search(context.user_id, q, file_id=file_id)
+        store.record_event(
+            context.user_id,
+            "file.search",
+            {"query_sha256": hashlib.sha256(q.encode("utf-8")).hexdigest(), "file_id": file_id},
+            clock(),
+        )
         return {
-            "results": service.search(context.user_id, q),
+            "results": results,
+            "permission_scope": "owner_only",
             "mode": "local_mock",
             "live": False,
             "web_search": False,
@@ -677,19 +771,55 @@ def create_app(
     @router.post("/api/files", status_code=201)
     def add_file(payload: FileIn, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
         name = payload.name.replace("\\", "/").split("/")[-1].strip()
-        if not name or name != payload.name.strip():
+        if (
+            not name or name != payload.name.strip()
+            or any(ord(character) < 32 for character in name)
+        ):
             raise HTTPException(status_code=422, detail="invalid file name")
-        raw = payload.content.encode("utf-8")
-        if b"\x00" in raw or raw.startswith((b"PK\x03\x04", b"\x1f\x8b", b"Rar!", b"7z\xbc\xaf")):
-            raise HTTPException(status_code=415, detail="archives and binary files are quarantined")
         try:
-            document_format(name, payload.mime)
+            prepared = prepare_document(
+                name, payload.mime, payload.content, content_encoding=payload.content_encoding
+            )
         except DocumentError as exc:
-            raise HTTPException(status_code=415, detail=str(exc)) from exc
-        row = store.add_file(
-            context.user_id, name, payload.mime, payload.content, clock()
+            store.record_event(
+                context.user_id,
+                "file.rejected",
+                {
+                    "name_sha256": hashlib.sha256(name.encode("utf-8")).hexdigest(),
+                    "code": exc.code,
+                },
+                clock(),
+            )
+            raise
+        store.record_event(
+            context.user_id,
+            "file.scanned",
+            {
+                "format": prepared["format"], "size_bytes": prepared["size_bytes"],
+                "sha256": prepared["sha256"], "safety_status": prepared["safety_status"],
+            },
+            clock(),
         )
-        return {"item": {key: value for key, value in row.items() if key != "content"}}
+        overview = structural_overview(prepared)
+        row = store.add_file(
+            context.user_id,
+            name,
+            payload.mime,
+            prepared["content"],
+            clock(),
+            content_encoding=prepared["content_encoding"],
+            format_name=prepared["format"],
+            size_bytes=prepared["size_bytes"],
+            sha256=prepared["sha256"],
+            safety_status=prepared["safety_status"],
+            overview=overview,
+        )
+        return {
+            "item": {key: value for key, value in row.items() if key != "content"},
+            "overview": overview,
+            "safety": {"status": prepared["safety_status"], "active_content": False},
+            "live": False,
+        }
 
     @router.post("/api/files/{file_id}/analyse")
     def analyse_file(
@@ -698,11 +828,52 @@ def create_app(
         row = store.get_file(context.user_id, file_id)
         if row is None:
             raise HTTPException(status_code=404, detail="file not found")
-        result = analyse_document(file_id, row["name"], row["mime"], row["content"])
+        result = analyse_document(
+            file_id, row["name"], row["mime"], row["content"],
+            content_encoding=row.get("content_encoding") or "utf8",
+        )
         store.record_event(
             context.user_id,
             "file.analysed",
             {"file_id": file_id, "format": result["format"]},
+            clock(),
+        )
+        return result
+
+    @router.post("/api/files/{file_id}/extract")
+    def extract_file(file_id: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        row = store.get_file(context.user_id, file_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="file not found")
+        result = extract_document(
+            file_id, row["name"], row["mime"], row["content"],
+            content_encoding=row.get("content_encoding") or "utf8",
+        )
+        store.record_event(
+            context.user_id, "file.extracted", {"file_id": file_id, "format": result["format"]}, clock()
+        )
+        return result
+
+    @router.post("/api/files/{file_id}/summarise")
+    @router.post("/api/files/{file_id}/summarize")
+    def summarise_file(
+        file_id: str, max_items: int = 5, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        row = store.get_file(context.user_id, file_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="file not found")
+        try:
+            result = summarise_document(
+                file_id, row["name"], row["mime"], row["content"],
+                content_encoding=row.get("content_encoding") or "utf8", max_items=max_items,
+            )
+        except DocumentError as exc:
+            if exc.code == "invalid_summary_length":
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise
+        store.record_event(
+            context.user_id, "file.summarised",
+            {"file_id": file_id, "format": result["format"], "summary_length": result["summary_length"]},
             clock(),
         )
         return result
