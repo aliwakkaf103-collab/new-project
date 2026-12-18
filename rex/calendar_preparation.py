@@ -15,7 +15,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .calendar import (
+    MAX_CALENDAR_CONFLICT_PREVIEW_ITEMS,
+    MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
     MAX_CALENDAR_EVENT_SECONDS,
+    MAX_CALENDAR_EVENTS_PER_USER,
     CalendarError,
     _buffer,
     _local_label,
@@ -178,6 +181,13 @@ def calendar_sync_contract() -> dict[str, Any]:
         "owner_scope": "user_id",
         "sync_persistence": "none",
         "fixture_source": "synthetic://calendar",
+        "conflict_limits": {
+            "report_items": MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
+            "preview_items": MAX_CALENDAR_CONFLICT_PREVIEW_ITEMS,
+            "event_scan_limit": MAX_CALENDAR_EVENTS_PER_USER,
+            "early_stop": True,
+            "partial_fields": ["partial", "truncated", "total_count_exact"],
+        },
         "canonical_fields": list(_CANONICAL_FIELDS),
         "timestamp_policy": {
             "storage": "UTC epoch seconds",
@@ -530,6 +540,14 @@ def simulate_calendar_sync(
         "matching_policy": "exact sync key/content only; changed matches require review",
         "warnings": [fixture_result.get("warning")] if fixture_result.get("warning") else [],
     }
+    partial_reasons: list[str] = []
+    if expected_status == "partial":
+        partial_reasons.append("partial_synthetic_fixture")
+    elif expected_status in {"rate_limited", "unavailable"}:
+        partial_reasons.append(f"{expected_status}_synthetic_fixture")
+    result["partial"] = bool(partial_reasons)
+    result["truncated"] = False
+    result["partial_reasons"] = partial_reasons
     if scenario in {"rate_limited", "unavailable"}:
         result.update({
             "local_event_count": len(local), "fixture_event_count": 0,

@@ -5,7 +5,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from rex.app import create_app
-from rex.calendar import CalendarError
+from rex.calendar import (
+    MAX_CALENDAR_CONFLICT_PREVIEW_ITEMS,
+    MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
+    CalendarError,
+)
 from rex.calendar_preparation import (
     calendar_sync_contract,
     calendar_timezone_evidence,
@@ -67,6 +71,11 @@ def test_sync_contract_is_disabled_and_explicitly_provider_agnostic():
     assert "remote_delete" in contract["blocked_operations"]
     assert contract["timestamp_policy"]["storage"] == "UTC epoch seconds"
     assert contract["matching_policy"]["missing_remote_means_delete"] is False
+    assert contract["conflict_limits"]["report_items"] == MAX_CALENDAR_CONFLICT_REPORT_ITEMS
+    assert contract["conflict_limits"]["preview_items"] == MAX_CALENDAR_CONFLICT_PREVIEW_ITEMS
+    assert contract["conflict_limits"]["early_stop"] is True
+    assert "partial" in contract["conflict_limits"]["partial_fields"]
+    assert "truncated" in contract["conflict_limits"]["partial_fields"]
 
 
 def test_canonical_event_is_deterministic_and_rejects_untrusted_fields():
@@ -175,6 +184,10 @@ def test_conflict_preview_is_non_persisting_and_owner_scoped(tmp_path):
     ))
     assert preview["has_conflicts"] is True
     assert preview["requires_confirmation"] is True
+    assert preview["count"] == 1
+    assert preview["total_count"] == 1
+    assert preview["total_count_exact"] is True
+    assert preview["truncated"] is False and preview["partial"] is False
     assert [item["id"] for item in preview["conflicts"]] == [created["item"]["id"]]
     assert other_owner["item"]["id"] not in {item["id"] for item in preview["conflicts"]}
     assert preview["mutated"] is False
@@ -208,9 +221,128 @@ def test_conflict_report_counts_each_pair_once_and_includes_buffers(tmp_path):
     create_event(store, other["id"], "آخر", "2026-12-18T10:00:00", "2026-12-18T11:00:00")
     report = store.calendar_conflict_report(auth["id"])
     assert report["count"] == 1
+    assert report["total_count"] == 1
+    assert report["total_count_exact"] is True
+    assert report["truncated"] is False and report["partial"] is False
     assert report["items"][0]["event_ids"] == sorted([first["item"]["id"], second["item"]["id"]])
     assert report["items"][0]["overlap_seconds"] == 15 * 60
     assert store.calendar_conflict_report(other["id"])["count"] == 0
+
+
+def test_conflict_caps_have_exact_and_partial_boundaries(tmp_path, monkeypatch):
+    store = Store(tmp_path / "conflict-caps.db")
+    auth = make_user(store, "conflict-caps")
+
+    def add(title: str, start: str, end: str):
+        return create_event(
+            store, auth["id"], title, start, end, confirm_conflicts=True
+        )["item"]
+
+    # C-A and A-B are the only two pairs in the exact-limit fixture.
+    add("C", "2026-12-18T09:00:00", "2026-12-18T10:15:00")
+    add("A", "2026-12-18T10:00:00", "2026-12-18T11:00:00")
+    add("B", "2026-12-18T10:30:00", "2026-12-18T12:00:00")
+    exact = store.calendar_conflict_report(auth["id"], limit=2)
+    assert len(exact["items"]) == exact["count"] == 2
+    assert exact["total_count"] == 2
+    assert exact["total_count_exact"] is True
+    assert exact["truncated"] is False and exact["partial"] is False
+    assert exact["limit"] == 2
+
+    # D adds only B-D, making three pairs.  The report stops at pair three
+    # instead of materializing the remaining pair set or inventing a total.
+    add("D", "2026-12-18T11:30:00", "2026-12-18T12:30:00")
+    capped = store.calendar_conflict_report(auth["id"], limit=2)
+    assert len(capped["items"]) == capped["count"] == 2
+    assert capped["total_count"] is None
+    assert capped["total_count_exact"] is False
+    assert capped["truncated"] is True and capped["partial"] is True
+    assert capped["conflict_truncated"] is True
+    assert capped["event_scan_truncated"] is False
+
+    simulated = store.simulate_calendar_sync(
+        auth["id"], now=NOW, conflict_limit=2
+    )
+    assert len(simulated["local_conflicts"]) == 2
+    assert simulated["local_conflicts_meta"]["limit"] == 2
+    assert simulated["local_conflicts_meta"]["total_count"] is None
+    assert simulated["local_conflicts_meta"]["total_count_exact"] is False
+    assert simulated["local_conflicts_truncated"] is True
+    assert simulated["local_conflicts_partial"] is True
+    assert simulated["truncated"] is True and simulated["partial"] is True
+    assert "local_conflict_report_truncated" in simulated["partial_reasons"]
+
+    exact_simulation = store.simulate_calendar_sync(
+        auth["id"], now=NOW, conflict_limit=3
+    )
+    assert len(exact_simulation["local_conflicts"]) == 3
+    assert exact_simulation["local_conflicts_meta"]["total_count"] == 3
+    assert exact_simulation["local_conflicts_meta"]["total_count_exact"] is True
+    assert exact_simulation["truncated"] is False
+    assert exact_simulation["partial"] is False
+
+    candidate = event_payload(
+        "candidate", "2026-12-18T09:00:00", "2026-12-18T13:00:00"
+    )
+    preview = store.preview_calendar_event(auth["id"], candidate, limit=2)
+    assert len(preview["conflicts"]) == preview["count"] == 2
+    assert preview["total_count"] is None
+    assert preview["total_count_exact"] is False
+    assert preview["truncated"] is True and preview["partial"] is True
+    assert preview["has_conflicts"] is True
+    assert preview["requires_confirmation"] is True
+    exact_preview = store.preview_calendar_event(auth["id"], candidate, limit=4)
+    assert len(exact_preview["conflicts"]) == 4
+    assert exact_preview["total_count"] == 4
+    assert exact_preview["total_count_exact"] is True
+    assert exact_preview["truncated"] is False and exact_preview["partial"] is False
+
+    for bad_limit in (0, -1, True, MAX_CALENDAR_CONFLICT_REPORT_ITEMS + 1):
+        with pytest.raises(CalendarError):
+            store.calendar_conflict_report(auth["id"], limit=bad_limit)
+    for bad_limit in (0, True, MAX_CALENDAR_CONFLICT_PREVIEW_ITEMS + 1):
+        with pytest.raises(CalendarError):
+            store.preview_calendar_event(auth["id"], candidate, limit=bad_limit)
+    for bad_limit in (0, MAX_CALENDAR_CONFLICT_REPORT_ITEMS + 1):
+        with pytest.raises(CalendarError):
+            store.simulate_calendar_sync(
+                auth["id"], now=NOW, conflict_limit=bad_limit
+            )
+
+    # The scan bound is independent of the response-item bound.  Simulate a
+    # legacy over-cap store with a small test-only event cap.
+    monkeypatch.setattr("rex.calendar.MAX_CALENDAR_EVENTS_PER_USER", 2)
+    event_capped = store.calendar_conflict_report(auth["id"], limit=100)
+    assert event_capped["event_scan_truncated"] is True
+    assert event_capped["events_scanned"] == 2
+    assert event_capped["event_scan_limit"] == 2
+    assert event_capped["total_count"] is None
+    assert event_capped["partial"] is True
+    event_simulation = store.simulate_calendar_sync(auth["id"], now=NOW)
+    assert event_simulation["local_conflicts_partial"] is True
+    assert "local_conflict_event_scan_truncated" in event_simulation["partial_reasons"]
+
+
+def test_dense_calendar_uses_default_conflict_cap(tmp_path):
+    store = Store(tmp_path / "dense-conflicts.db")
+    auth = make_user(store, "dense-conflicts")
+    for index in range(15):
+        create_event(
+            store, auth["id"], f"event-{index}",
+            "2026-12-18T10:00:00", "2026-12-18T11:00:00",
+            confirm_conflicts=True,
+        )
+    report = store.calendar_conflict_report(auth["id"])
+    assert report["limit"] == MAX_CALENDAR_CONFLICT_REPORT_ITEMS
+    assert len(report["items"]) == report["count"] == MAX_CALENDAR_CONFLICT_REPORT_ITEMS
+    assert report["total_count"] is None
+    assert report["total_count_exact"] is False
+    assert report["truncated"] is True and report["partial"] is True
+    simulated = store.simulate_calendar_sync(auth["id"], now=NOW)
+    assert len(simulated["local_conflicts"]) == MAX_CALENDAR_CONFLICT_REPORT_ITEMS
+    assert simulated["local_conflicts_meta"]["limit"] == MAX_CALENDAR_CONFLICT_REPORT_ITEMS
+    assert simulated["local_conflicts_truncated"] is True
+    assert simulated["partial"] is True
 
 
 def test_store_simulation_uses_only_synthetic_fixture_and_does_not_mutate(tmp_path):
@@ -233,6 +365,9 @@ def test_store_simulation_uses_only_synthetic_fixture_and_does_not_mutate(tmp_pa
     assert result["counts"]["would_create"] == 1
     assert result["counts"]["would_import"] == 2
     assert result["local_conflicts"] == []
+    assert result["local_conflicts_meta"]["total_count"] == 0
+    assert result["local_conflicts_meta"]["total_count_exact"] is True
+    assert result["partial"] is False and result["truncated"] is False
     assert store.db.execute("SELECT COUNT(*) FROM calendar_events").fetchone()[0] == before_rows
     assert store.db.execute("SELECT COUNT(*) FROM audit").fetchone()[0] == before_audit
     assert store.get_calendar_event(auth["id"], created["item"]["id"]) is not None
@@ -280,6 +415,8 @@ def test_simulation_partial_outages_and_malformed_fixtures_fail_closed():
     local = [event_payload()]
     partial = simulate_calendar_sync(local, fixture([], scenario="partial"), scenario="partial")
     assert partial["status"] == "partial"
+    assert partial["partial"] is True
+    assert "partial_synthetic_fixture" in partial["partial_reasons"]
     assert partial["fixture_event_count"] == 0
     assert partial["counts"] == {"would_create": 1}
     for scenario in ("rate_limited", "unavailable"):
@@ -389,4 +526,47 @@ def test_api_simulation_invalid_input_does_not_create_events(tmp_path):
             "/api/calendar/sync/simulate", json={"timezone": "Not/A_Zone"}, headers=headers
         )
         assert response.status_code == 400
+        assert client.get("/api/calendar/conflicts?limit=0").status_code == 422
+        assert client.get(
+            "/api/calendar/conflicts",
+            params={"limit": MAX_CALENDAR_CONFLICT_REPORT_ITEMS + 1},
+        ).status_code == 422
+        assert client.post(
+            "/api/calendar/sync/simulate", json={"conflict_limit": 0}, headers=headers
+        ).status_code == 422
+        assert client.post(
+            "/api/calendar/sync/simulate",
+            json={"conflict_limit": MAX_CALENDAR_CONFLICT_REPORT_ITEMS + 1},
+            headers=headers,
+        ).status_code == 422
+        assert client.post(
+            "/api/calendar/conflicts/preview",
+            json=event_payload(conflict_limit=0), headers=headers,
+        ).status_code == 422
+        assert client.post(
+            "/api/calendar/conflicts/preview",
+            json=event_payload(
+                conflict_limit=MAX_CALENDAR_CONFLICT_PREVIEW_ITEMS + 1
+            ), headers=headers,
+        ).status_code == 422
+
+        conflicts = client.get("/api/calendar/conflicts?limit=1")
+        assert conflicts.status_code == 200
+        assert conflicts.json()["limit"] == 1
+        assert conflicts.json()["total_count"] == 0
+        assert conflicts.json()["total_count_exact"] is True
+        assert conflicts.json()["partial"] is False
+        simulated = client.post(
+            "/api/calendar/sync/simulate", json={"conflict_limit": 1}, headers=headers
+        )
+        assert simulated.status_code == 200
+        assert simulated.json()["local_conflicts_meta"]["limit"] == 1
+        assert simulated.json()["partial"] is False
+        preview = client.post(
+            "/api/calendar/conflicts/preview",
+            json=event_payload(conflict_limit=1), headers=headers,
+        )
+        assert preview.status_code == 200
+        assert preview.json()["limit"] == 1
+        assert preview.json()["partial"] is False
         assert client.get("/api/calendar/events").json()["items"] == []

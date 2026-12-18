@@ -16,7 +16,11 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .calendar import CalendarError
+from .calendar import (
+    MAX_CALENDAR_CONFLICT_PREVIEW_ITEMS,
+    MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
+    CalendarError,
+)
 from .calendar_preparation import calendar_sync_contract
 from .calendar_preparation import calendar_timezone_evidence as build_timezone_evidence
 from .channels import channels_catalog, telegram_readiness
@@ -295,12 +299,20 @@ class CalendarConflictPreviewIn(BaseModel):
     status: str | None = None
     buffer_before_minutes: int | None = Field(default=None, ge=0, le=1440)
     buffer_after_minutes: int | None = Field(default=None, ge=0, le=1440)
+    conflict_limit: int = Field(
+        default=MAX_CALENDAR_CONFLICT_PREVIEW_ITEMS,
+        ge=1, le=MAX_CALENDAR_CONFLICT_PREVIEW_ITEMS,
+    )
     model_config = {"extra": "forbid"}
 
 
 class CalendarSyncSimulationIn(BaseModel):
     scenario: str = Field(default="complete", max_length=40)
     timezone: str = Field(default=DEFAULT_TIMEZONE, max_length=100)
+    conflict_limit: int = Field(
+        default=MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
+        ge=1, le=MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
+    )
     model_config = {"extra": "forbid"}
 
 
@@ -733,7 +745,10 @@ def create_app(
     async def calendar_error(_request: Request, exc: CalendarError) -> JSONResponse:
         status = 404 if exc.code == "not_found" else (
             409 if exc.code in {"conflict", "confirmation_required"} else (
-                422 if exc.code in {"invalid_calendar_sync", "invalid_timezone_evidence"} else 400
+                422 if exc.code in {
+                    "invalid_calendar_sync", "invalid_timezone_evidence",
+                    "invalid_calendar_conflict_limit",
+                } else 400
             )
         )
         return _json_error(status, str(exc), exc.code)
@@ -1213,10 +1228,14 @@ def create_app(
 
     @router.get("/api/calendar/conflicts")
     def calendar_conflicts(
+        limit: int = Query(
+            default=MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
+            ge=1, le=MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
+        ),
         context: AuthContext = Depends(current_user),
     ) -> dict[str, Any]:
         return {
-            **store.calendar_conflict_report(context.user_id),
+            **store.calendar_conflict_report(context.user_id, limit=limit),
             "live": False, "external_action": False,
         }
 
@@ -1226,8 +1245,11 @@ def create_app(
         context: AuthContext = Depends(write_user),
     ) -> dict[str, Any]:
         values = payload.model_dump(exclude_unset=True)
+        values.pop("conflict_limit", None)
         event_id = values.pop("event_id", None)
-        return store.preview_calendar_event(context.user_id, values, event_id)
+        return store.preview_calendar_event(
+            context.user_id, values, event_id, limit=payload.conflict_limit
+        )
 
     @router.post("/api/calendar/sync/simulate")
     def simulate_calendar_sync(
@@ -1237,7 +1259,7 @@ def create_app(
         """Synthetic-fixture dry run only; no event or remote state is changed."""
         return store.simulate_calendar_sync(
             context.user_id, scenario=payload.scenario, now=clock(),
-            timezone_name=payload.timezone,
+            timezone_name=payload.timezone, conflict_limit=payload.conflict_limit,
         )
 
     @router.get("/api/calendar/events")
