@@ -49,7 +49,7 @@ WRITE_TOOLS = {
     "brief.schedule.set",
     "occurrence.complete", "occurrence.cancel",
     "occurrence.reschedule", "notification.preferences.set",
-    "conversation.preferences.set",
+    "conversation.preferences.set", "brief.outbox.clear",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -323,6 +323,11 @@ TOOL_DEFINITIONS = {
     "notification.preferences.set": {
         "title": "ضبط تفضيلات الإشعارات المحلية", "kind": "write",
         "description": "ضبط المنطقة الزمنية وساعات الهدوء المحلية كما ذكرها المستخدم بعد موافقة تطابق الحمولة تماماً؛ الإشعارات محلية ولا تُرسل خارجيًا.",
+    },
+    "brief.outbox.clear": {
+        "title": "مسح سجل الموجزات المحلية",
+        "kind": "write",
+        "description": "مسح سجل الموجزات المحلية المملوك فقط بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت عدد السجلات قبل البطاقة، فإذا وصل موجز جديد بعدها يفشل مغلقًا، وجدولة الموجز نفسها لا تتغير ولا يُرسل شي خارجيًا.",
     },
     "conversation.preferences.set": {
         "title": "ضبط تفضيلات سياق المحادثة المحلية", "kind": "write",
@@ -1251,6 +1256,18 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             result["step_index"] = _integer(
                 arguments.get("step_index"), "step_index", 0, 19)
         return result
+    if tool == "brief.outbox.clear":
+        # Proposal form is empty: the model never names a count.
+        # Local review pins the exact current ledger size into the
+        # approval payload; that normalized form is re-validated
+        # here at execution.
+        if set(arguments) == {"expected_count"}:
+            return {"expected_count": _integer(
+                arguments.get("expected_count"), "expected_count",
+                1, 100000)}
+        if arguments:
+            raise ToolError("brief.outbox.clear needs no arguments")
+        return {}
     raise ToolError("unknown local tool", "unknown_tool")
 
 
@@ -2692,6 +2709,23 @@ def execute_local_tool(
             "title": resolved["title"][:200],
             "status": resolved["status"],
             "decision": resolved["decision"],
+            "live": False, "external_delivery": False,
+        }
+    elif tool == "brief.outbox.clear":
+        # Execution requires the review-pinned count: a bare proposal
+        # never clears a ledger whose size the user did not approve.
+        # The store re-checks the count under its lock inside the
+        # approval transaction, so a brief that arrived after the
+        # card fails closed instead of being silently deleted.
+        if "expected_count" not in args:
+            raise ToolError(
+                "brief.outbox.clear needs review-pinned arguments",
+                "not_reviewed")
+        cleared = store.clear_brief_outbox(
+            user_id, now, expected_count=args["expected_count"],
+            _manage_transaction=manage_transaction)
+        result = {
+            "cleared": cleared, "remaining": 0,
             "live": False, "external_delivery": False,
         }
     elif tool in {"notification.snooze", "notification.read"}:

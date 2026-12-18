@@ -4272,9 +4272,40 @@ class Store:
             ).fetchall()
         return [self._brief_outbox_dict(row) for row in rows]
 
-    def clear_brief_outbox(self, user_id: str, now: float | None = None) -> int:
+    def count_brief_outbox(self, user_id: str) -> int:
+        with self.lock:
+            return int(self.db.execute(
+                "SELECT COUNT(*) FROM brief_outbox WHERE user_id=?",
+                (user_id,),
+            ).fetchone()[0])
+
+    def clear_brief_outbox(
+        self, user_id: str, now: float | None = None, *,
+        expected_count: int | None = None,
+        _manage_transaction: bool = True,
+    ) -> int:
+        # Owner-scoped ledger clear. When expected_count is pinned by
+        # local review, a ledger that changed since the approval card
+        # (a brief arrived or was already cleared) fails closed
+        # instead of deleting rows the user never saw counted.
+        # _manage_transaction=False lets an approval executor clear
+        # inside the approval transaction so both commit/roll back.
+        if expected_count is not None and (
+                isinstance(expected_count, bool)
+                or not isinstance(expected_count, int)
+                or expected_count < 1):
+            raise StoreError("invalid brief outbox expected count")
         now = time.time() if now is None else now
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            if expected_count is not None:
+                current = int(self.db.execute(
+                    "SELECT COUNT(*) FROM brief_outbox WHERE user_id=?",
+                    (user_id,),
+                ).fetchone()[0])
+                if current != expected_count:
+                    raise StoreError(
+                        "brief outbox changed since approval")
             count = self.db.execute(
                 "DELETE FROM brief_outbox WHERE user_id=?", (user_id,)
             ).rowcount

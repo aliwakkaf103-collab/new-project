@@ -444,6 +444,23 @@ class RexService:
                 + normalized["decision"] + " kind=" + row["kind"]
                 + " title=" + str(row.get("title") or "")[:120]]
             normalized = {**normalized, "derivative_id": row["id"]}
+        if tool == "brief.outbox.clear":
+            # Pin the exact current ledger size now, so the approval
+            # payload names how many records will be cleared and an
+            # empty ledger is rejected visibly instead of becoming a
+            # dead card.
+            try:
+                count = self.store.count_brief_outbox(user_id)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            if count < 1:
+                item["review"]["findings"] = findings + [
+                    "brief.outbox.clear ledger is already empty"]
+                return item, None
+            findings = findings + [
+                f"brief.outbox.clear records={count}"]
+            normalized = {"expected_count": count}
         if tool == "memory.correct":
             # A correction for a key the user does not have can never
             # execute; reject visibly instead of a dead approval card.
