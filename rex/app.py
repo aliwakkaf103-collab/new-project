@@ -171,6 +171,12 @@ class ChatIn(BaseModel):
     text: str = Field(min_length=1, max_length=4_000)
 
 
+class ConversationPreferencesIn(BaseModel):
+    enabled: bool
+    max_turns: int = Field(default=20, ge=1, le=100)
+    clear: bool = False
+
+
 class ApprovalIn(BaseModel):
     action: str = Field(min_length=1, max_length=120)
     payload: dict[str, Any]
@@ -664,6 +670,37 @@ def create_app(
         notification_id: str, context: AuthContext = Depends(write_user)
     ) -> dict[str, Any]:
         return {"item": store.mark_notification_read(context.user_id, notification_id, clock())}
+
+    @router.get("/api/conversation")
+    def conversation(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        preferences = store.get_conversation_preferences(context.user_id)
+        return {
+            "enabled": preferences["enabled"], "max_turns": preferences["max_turns"],
+            "items": store.list_conversation(context.user_id), "live": False,
+        }
+
+    @router.patch("/api/conversation/preferences")
+    def conversation_preferences(
+        payload: ConversationPreferencesIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            "item": store.set_conversation_preferences(
+                context.user_id, payload.enabled, payload.max_turns, clock(), clear=payload.clear
+            ),
+            "live": False,
+        }
+
+    @router.delete("/api/conversation")
+    def clear_conversation(context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        return {"ok": True, "cleared": store.clear_conversation(context.user_id, clock())}
+
+    @router.get("/api/conversation/export")
+    def export_conversation(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {
+            "format": "rex-conversation-v1",
+            "items": store.list_conversation(context.user_id, 1000),
+            "data_only": True, "live": False,
+        }
 
     @router.post("/api/chat")
     def chat(payload: ChatIn, context: AuthContext = Depends(write_user)) -> dict[str, Any]:

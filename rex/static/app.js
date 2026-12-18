@@ -75,6 +75,15 @@ function formValues(form) {
   return Object.fromEntries(new FormData(form).entries());
 }
 
+async function loadConversation() {
+  const data = await api("/api/conversation");
+  $("#conversation-enabled").checked = data.enabled;
+  $("#conversation-status").textContent = data.enabled
+    ? `سياق المحادثة محفوظ محلياً · ${data.items.length} رسائل محفوظة (الحد ${data.max_turns}).`
+    : `سياق المحادثة غير محفوظ افتراضياً · ${data.items.length} رسائل محفوظة.`;
+  $("#clear-conversation").disabled = data.items.length === 0;
+}
+
 async function loadMemories() {
   const data = await api("/api/memories");
   const list = $("#memory-list");
@@ -547,7 +556,7 @@ function renderBriefing(data) {
 }
 
 async function loadAll() {
-  await Promise.all([loadMemories(), loadGoals(), loadTasks(), loadNotifications(), loadNotificationPreferences(), loadLongTasks(), loadApprovals(), loadAudit(), loadFiles(), loadFollowUp()]);
+  await Promise.all([loadMemories(), loadConversation(), loadGoals(), loadTasks(), loadNotifications(), loadNotificationPreferences(), loadLongTasks(), loadApprovals(), loadAudit(), loadFiles(), loadFollowUp()]);
 }
 
 function appendMessage(text, role) {
@@ -605,6 +614,27 @@ function bindForms() {
     } catch (error) { toast(error.message, true); }
   });
 
+  $("#conversation-enabled").addEventListener("change", async (event) => {
+    const checkbox = event.currentTarget;
+    const enabled = checkbox.checked;
+    try {
+      await api("/api/conversation/preferences", { method: "PATCH", body: { enabled, max_turns: 20 } });
+      await loadConversation();
+      toast(enabled ? "تم تفعيل حفظ سياق المحادثة محلياً" : "تم إيقاف حفظ سياق جديد؛ المحفوظ يبقى حتى حذفه");
+    } catch (error) {
+      checkbox.checked = !enabled;
+      toast(error.message, true);
+    }
+  });
+  $("#clear-conversation").addEventListener("click", async () => {
+    if (!window.confirm("هل تريد حذف سياق المحادثة المحفوظ لهذا المستخدم؟")) return;
+    try {
+      await api("/api/conversation", { method: "DELETE" });
+      await loadConversation();
+      toast("تم حذف سياق المحادثة المحلي");
+    } catch (error) { toast(error.message, true); }
+  });
+
   $("#chat-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.currentTarget;
@@ -616,7 +646,7 @@ function bindForms() {
     try {
       const data = await api("/api/chat", { method: "POST", body: { text } });
       appendMessage(data.text, "assistant");
-      await Promise.all([loadMemories(), loadGoals(), loadTasks(), loadAudit()]);
+      await Promise.all([loadMemories(), loadConversation(), loadGoals(), loadTasks(), loadAudit()]);
     } catch (error) { appendMessage(error.message, "assistant"); toast(error.message, true); }
   });
 

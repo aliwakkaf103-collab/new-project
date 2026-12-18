@@ -42,6 +42,8 @@ MAX_FILES_PER_USER = 1000
 MAX_USER_FILE_BYTES = 50 * 1024 * 1024
 MAX_GOALS_PER_USER = 1000
 MAX_TOOL_RESULT_BYTES = 100_000
+MAX_CONVERSATION_TURNS = 100
+MAX_CONVERSATION_HISTORY = 1000
 
 
 class StoreError(ValueError):
@@ -369,6 +371,22 @@ class Store:
                     quiet_end INTEGER,
                     updated_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS conversation_preferences(
+                    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    max_turns INTEGER NOT NULL DEFAULT 20,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS conversation_turns(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    context_json TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS conversation_turns_user
+                    ON conversation_turns(user_id, id);
                 CREATE TABLE IF NOT EXISTS task_metadata(
                     task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -573,6 +591,128 @@ class Store:
             return
         with self.lock, self.db:
             self.db.execute("DELETE FROM sessions WHERE token_hash=?", (sha256(token),))
+
+    # ---- opt-in conversation context ---------------------------------------
+    @staticmethod
+    def _conversation_turn_dict(row: sqlite3.Row) -> dict[str, Any]:
+        result = dict(row)
+        try:
+            context = json.loads(result.pop("context_json") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            context = {}
+        result["context"] = context if isinstance(context, dict) else {}
+        return result
+
+    def get_conversation_preferences(self, user_id: str) -> dict[str, Any]:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM conversation_preferences WHERE user_id=?", (user_id,)
+            ).fetchone()
+        if row is None:
+            return {"enabled": False, "max_turns": 20, "updated_at": None}
+        return {
+            "enabled": bool(row["enabled"]), "max_turns": row["max_turns"],
+            "updated_at": row["updated_at"],
+        }
+
+    def set_conversation_preferences(
+        self, user_id: str, enabled: bool, max_turns: int = 20,
+        now: float | None = None, *, clear: bool = False,
+    ) -> dict[str, Any]:
+        now = time.time() if now is None else now
+        if not isinstance(enabled, bool) or isinstance(max_turns, bool) or not isinstance(max_turns, int) or not 1 <= max_turns <= MAX_CONVERSATION_TURNS:
+            raise StoreError("invalid conversation preferences")
+        with self.lock, self.db:
+            cleared = 0
+            if clear:
+                cleared = self.db.execute(
+                    "DELETE FROM conversation_turns WHERE user_id=?", (user_id,)
+                ).rowcount
+            self.db.execute(
+                """
+                INSERT INTO conversation_preferences(user_id,enabled,max_turns,updated_at)
+                VALUES(?,?,?,?)
+                ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled,
+                    max_turns=excluded.max_turns,updated_at=excluded.updated_at
+                """,
+                (user_id, int(enabled), max_turns, now),
+            )
+            self._audit_locked(
+                user_id, "conversation.preferences",
+                {"enabled": enabled, "max_turns": max_turns, "cleared": cleared}, now,
+            )
+            row = self.db.execute(
+                "SELECT * FROM conversation_preferences WHERE user_id=?", (user_id,)
+            ).fetchone()
+        return {"enabled": bool(row["enabled"]), "max_turns": row["max_turns"], "updated_at": row["updated_at"]}
+
+    def append_conversation_turn(
+        self, user_id: str, role: str, content: str, now: float | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Append a turn only while the user has explicitly enabled local history."""
+        now = time.time() if now is None else now
+        if role not in {"user", "assistant"} or not isinstance(content, str):
+            raise StoreError("invalid conversation turn")
+        maximum = 4000 if role == "user" else 10000
+        if not content.strip() or len(content) > maximum:
+            raise StoreError("invalid conversation content")
+        context = context or {}
+        if not isinstance(context, dict) or len(canonical_json(context)) > 10000:
+            raise StoreError("invalid conversation context")
+        with self.lock, self.db:
+            preferences = self.db.execute(
+                "SELECT enabled,max_turns FROM conversation_preferences WHERE user_id=?", (user_id,)
+            ).fetchone()
+            if preferences is None or not preferences["enabled"]:
+                return None
+            max_turns = int(preferences["max_turns"])
+            self.db.execute(
+                """
+                DELETE FROM conversation_turns WHERE user_id=? AND id NOT IN (
+                    SELECT id FROM conversation_turns WHERE user_id=? ORDER BY id DESC LIMIT ?
+                )
+                """,
+                (user_id, user_id, max(0, max_turns - 1)),
+            )
+            cursor = self.db.execute(
+                """
+                INSERT INTO conversation_turns(user_id,role,content,context_json,created_at)
+                VALUES(?,?,?,?,?)
+                """,
+                (user_id, role, content, canonical_json(context), now),
+            )
+            row = self.db.execute(
+                "SELECT * FROM conversation_turns WHERE id=? AND user_id=?",
+                (cursor.lastrowid, user_id),
+            ).fetchone()
+            self._audit_locked(
+                user_id, "conversation.turn_saved",
+                {"turn_id": cursor.lastrowid, "role": role}, now,
+            )
+        return self._conversation_turn_dict(row)
+
+    def list_conversation(self, user_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_CONVERSATION_HISTORY:
+            raise StoreError("invalid conversation limit")
+        with self.lock:
+            rows = self.db.execute(
+                """
+                SELECT * FROM conversation_turns WHERE user_id=?
+                ORDER BY id DESC LIMIT ?
+                """,
+                (user_id, limit),
+            ).fetchall()
+        return [self._conversation_turn_dict(row) for row in reversed(rows)]
+
+    def clear_conversation(self, user_id: str, now: float | None = None) -> int:
+        now = time.time() if now is None else now
+        with self.lock, self.db:
+            count = self.db.execute(
+                "DELETE FROM conversation_turns WHERE user_id=?", (user_id,)
+            ).rowcount
+            self._audit_locked(user_id, "conversation.cleared", {"cleared": count}, now)
+            return count
 
     # ---- memories -----------------------------------------------------------
     @staticmethod
@@ -3634,6 +3774,8 @@ class Store:
                 "created_at": row["created_at"],
             })
         preferences = self.get_notification_preferences(user_id)
+        conversation_preferences = self.get_conversation_preferences(user_id)
+        conversation_turns = self.list_conversation(user_id, MAX_CONVERSATION_HISTORY)
         return {
             "format": "rex-v1-backup",
             "version": 1,
@@ -3658,6 +3800,14 @@ class Store:
                     "updated_at",
                 )
             },
+            "conversation_preferences": conversation_preferences,
+            "conversation_turns": [
+                {
+                    "role": row["role"], "content": row["content"],
+                    "context": row["context"], "created_at": row["created_at"],
+                }
+                for row in conversation_turns
+            ],
         }
 
     def restore_data(self, user_id: str, data: dict[str, Any], now: float | None = None) -> dict[str, int]:
@@ -3671,7 +3821,8 @@ class Store:
             name: data.get(name, [])
             for name in (
                 "memories", "memory_history", "memory_derivatives", "tasks", "task_history",
-                "approvals", "long_tasks", "notifications", "files", "goals"
+                "approvals", "long_tasks", "notifications", "files", "goals",
+                "conversation_turns"
             )
         }
         if any(not isinstance(items, list) or len(items) > 1000 for items in sections.values()):
@@ -3695,6 +3846,15 @@ class Store:
         ]
         files = [self._validate_backup_file(item) for item in sections["files"]]
         goals = [self._validate_backup_goal(item) for item in sections["goals"]]
+        conversation_turns = [
+            self._validate_backup_conversation_turn(item) for item in sections["conversation_turns"]
+        ]
+        conversation_preferences = (
+            self._validate_backup_conversation_preferences(data["conversation_preferences"])
+            if data.get("conversation_preferences") is not None else None
+        )
+        if conversation_preferences is not None and len(conversation_turns) > conversation_preferences["max_turns"]:
+            raise StoreError("conversation backup exceeds its retention bound")
         if sum(item["size_bytes"] for item in files) > MAX_USER_FILE_BYTES:
             raise StoreError("backup file content exceeds the restore limit")
         preferences = (
@@ -3716,6 +3876,8 @@ class Store:
             self.db.execute("DELETE FROM long_tasks WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM files WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM goals WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM conversation_turns WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM conversation_preferences WHERE user_id=?", (user_id,))
             for item in memories:
                 self.db.execute(
                     """
@@ -4042,6 +4204,29 @@ class Store:
                         preferences["updated_at"] if preferences["updated_at"] is not None else now,
                     ),
                 )
+            if conversation_preferences is not None:
+                self.db.execute(
+                    """
+                    INSERT INTO conversation_preferences(user_id,enabled,max_turns,updated_at)
+                    VALUES(?,?,?,?)
+                    """,
+                    (
+                        user_id, int(conversation_preferences["enabled"]),
+                        conversation_preferences["max_turns"],
+                        conversation_preferences["updated_at"] if conversation_preferences["updated_at"] is not None else now,
+                    ),
+                )
+            for item in conversation_turns:
+                self.db.execute(
+                    """
+                    INSERT INTO conversation_turns(user_id,role,content,context_json,created_at)
+                    VALUES(?,?,?,?,?)
+                    """,
+                    (
+                        user_id, item["role"], item["content"], canonical_json(item["context"]),
+                        item["created_at"],
+                    ),
+                )
             for file_index, item in enumerate(files):
                 file_id = restored_file_ids[file_index]
                 self.db.execute(
@@ -4081,6 +4266,7 @@ class Store:
                 "notifications": len(notifications),
                 "files": len(files),
                 "goals": len(goals),
+                "conversation_turns": len(conversation_turns),
             }
             self._audit_locked(user_id, "backup.restored", counts, now)
         return counts
@@ -4428,6 +4614,39 @@ class Store:
             **values,
             "created_at": cls._number(item, "created_at"),
             "updated_at": cls._number(item, "updated_at"),
+        }
+
+    @classmethod
+    def _validate_backup_conversation_preferences(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid conversation preferences backup")
+        enabled = item.get("enabled", False)
+        max_turns = item.get("max_turns", 20)
+        if not isinstance(enabled, bool) or isinstance(max_turns, bool) or not isinstance(max_turns, int) or not 1 <= max_turns <= MAX_CONVERSATION_TURNS:
+            raise StoreError("invalid conversation preferences backup")
+        return {
+            "enabled": enabled,
+            "max_turns": max_turns,
+            "updated_at": cls._number(item, "updated_at", optional=True),
+        }
+
+    @classmethod
+    def _validate_backup_conversation_turn(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid conversation turn backup")
+        role = item.get("role")
+        if role not in {"user", "assistant"}:
+            raise StoreError("invalid conversation role backup")
+        content = item.get("content")
+        maximum = 4000 if role == "user" else 10000
+        if not isinstance(content, str) or not content.strip() or len(content) > maximum:
+            raise StoreError("invalid conversation content backup")
+        context = item.get("context", {})
+        if not isinstance(context, dict) or len(canonical_json(context)) > 10000:
+            raise StoreError("invalid conversation context backup")
+        return {
+            "role": role, "content": content, "context": context,
+            "created_at": cls._number(item, "created_at"),
         }
 
     @classmethod

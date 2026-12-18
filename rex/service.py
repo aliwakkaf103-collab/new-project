@@ -293,8 +293,164 @@ class RexService:
             if normalise_text(row["title"]) == normalized or normalized in normalise_text(row["title"])
         ]
 
+    @staticmethod
+    def _context_row(row: Any) -> dict[str, str] | None:
+        if not isinstance(row, dict):
+            return None
+        if row.get("memory_key"):
+            return {"id": row["memory_key"], "title": row["memory_key"]}
+        if row.get("id") and row.get("title"):
+            return {"id": row["id"], "title": row["title"]}
+        return None
+
+    @classmethod
+    def _conversation_context(cls, response: dict[str, Any]) -> dict[str, Any]:
+        context: dict[str, Any] = {}
+        for key in ("goals", "tasks", "memories"):
+            rows = response.get(key)
+            if isinstance(rows, list):
+                context[key] = [item for row in rows if (item := cls._context_row(row))]
+        for key in ("goal", "task", "memory"):
+            item = cls._context_row(response.get(key))
+            if item:
+                context[key] = item
+        return context
+
+    @staticmethod
+    def _followup_turns(turns: list[dict[str, Any]]) -> tuple[str | None, dict[str, Any]]:
+        previous_user: str | None = None
+        previous_context: dict[str, Any] = {}
+        for turn in reversed(turns):
+            if previous_user is None and turn["role"] == "user":
+                previous_user = turn["content"]
+            if turn["role"] == "assistant" and turn.get("context") and not previous_context:
+                previous_context = turn["context"]
+        return previous_user, previous_context
+
+    @staticmethod
+    def _negation_value(text: str) -> str | None:
+        match = re.match(
+            r"^\s*(?:لا|la|laa|wrong)\s*[,،:]?\s*(.+)$", text.strip(), re.IGNORECASE
+        )
+        if match is None:
+            return None
+        return match.group(1).strip(" .!?؟")
+
+    @staticmethod
+    def _memory_command_parts(command: str) -> tuple[str, str] | None:
+        parts = command.strip().split(maxsplit=1)
+        if len(parts) != 2 or not re.match(
+            r"^(?:تذكر|احفظ|remember|صحح|عدّل|correct)\b", parts[0], re.IGNORECASE
+        ):
+            return None
+        expression = re.sub(r"^(?:أن|ان|that)\s+", "", parts[1], flags=re.IGNORECASE)
+        if ":" not in expression and "：" not in expression:
+            return None
+        key, value = re.split(r"[:：]", expression, maxsplit=1)
+        if not key.strip() or not value.strip():
+            return None
+        return key.strip(), value.strip()
+
+    @staticmethod
+    def _goal_command_title(command: str) -> str | None:
+        match = re.match(
+            r"^(?:هدفي|اريد هدف|أريد هدف|goal)\s*(?::|：)?\s*(.+)$",
+            command.strip(), re.IGNORECASE,
+        )
+        return match.group(1).strip(" .!?؟") if match else None
+
+    def _resolve_conversation_followup(
+        self, user_id: str, text: str, turns: list[dict[str, Any]], now: float
+    ) -> dict[str, Any] | None:
+        previous_user, context = self._followup_turns(turns)
+        if previous_user is None:
+            return None
+        normalized = normalise_text(text)
+        ordinal = re.match(
+            r"^(?:(انجز|انهي|احذف|حذف|complete|delete)\s+)?(الاول|الثاني|الثالث|الرابع|الخامس)$",
+            normalized,
+        )
+        goals = context.get("goals") or ([context["goal"]] if context.get("goal") else [])
+        if ordinal and goals:
+            indexes = {"الاول": 0, "الثاني": 1, "الثالث": 2, "الرابع": 3, "الخامس": 4}
+            selected = goals[indexes[ordinal.group(2)]] if indexes[ordinal.group(2)] < len(goals) else None
+            if selected is None:
+                return self._response("سؤال واحد: ما رقم الهدف الذي تقصده؟", clarification=True)
+            action = ordinal.group(1)
+            if action in {"انجز", "انهي", "complete"}:
+                row = self.store.complete_goal(user_id, selected["id"], now=now)
+                return self._response(f"أنجزت هدف: {row['title']}", goal=row, followup=True)
+            if action in {"احذف", "حذف", "delete"}:
+                self.store.delete_goal(user_id, selected["id"], now=now)
+                return self._response(f"حذفت هدف: {selected['title']}", followup=True)
+            return self._response(
+                f"سؤال واحد: هل تقصد إكمال هدف «{selected['title']}» أم تعديله؟",
+                clarification=True,
+            )
+
+        corrected_value = self._negation_value(text)
+        if corrected_value:
+            memory_parts = self._memory_command_parts(previous_user)
+            if memory_parts:
+                key, _ = memory_parts
+                current = next(
+                    (
+                        row for row in self.store.list_memories(user_id)
+                        if normalise_text(row["memory_key"]) == normalise_text(key)
+                    ),
+                    None,
+                )
+                if current is None:
+                    return self._response("سؤال واحد: ما مفتاح الذاكرة الذي تقصده؟", clarification=True)
+                row = self.store.patch_memory(
+                    user_id, current["memory_key"], {"value": corrected_value}, now=now
+                )
+                return self._response(
+                    f"صححت: {row['memory_key']} = {row['value']}",
+                    memory=row, history_id=row["history_id"], followup=True,
+                )
+            if self._goal_command_title(previous_user):
+                goals_now = self.store.list_goals(user_id)
+                selected = context.get("goal")
+                if selected and self.store.get_goal(user_id, selected["id"]) is not None:
+                    goal_id = selected["id"]
+                elif goals_now:
+                    goal_id = goals_now[0]["id"]
+                else:
+                    return self._response("سؤال واحد: ما الهدف الذي تقصده؟", clarification=True)
+                row = self.store.update_goal(user_id, goal_id, {"title": corrected_value}, now=now)
+                return self._response(f"صححت هدفك: {row['title']}", goal=row, followup=True)
+            if _TRIGGER.match(normalise_text(previous_user)):
+                return self._response(
+                    "سؤال واحد: هل تقصد تعديل التذكير السابق أم إنشاء تذكير جديد؟",
+                    clarification=True,
+                )
+
+        if context and normalized in {"لا", "صحح", "عدّل", "wrong", "correct"}:
+            return self._response(
+                "سؤال واحد: اكتب المفتاح أو الهدف والتصحيح المطلوب، مثلاً: صحح اللغة: English.",
+                clarification=True,
+            )
+        return None
+
     def chat(self, user_id: str, text: str) -> dict[str, Any]:
         now = self._now()
+        preferences = self.store.get_conversation_preferences(user_id)
+        if not preferences["enabled"]:
+            return self._chat(user_id, text, now)
+        turns = self.store.list_conversation(user_id, 4)
+        response = self._resolve_conversation_followup(user_id, text, turns, now)
+        if response is None:
+            response = self._chat(user_id, text, now)
+        self.store.append_conversation_turn(user_id, "user", text, now)
+        self.store.append_conversation_turn(
+            user_id, "assistant", response["text"], now,
+            context=self._conversation_context(response),
+        )
+        return response
+
+    def _chat(self, user_id: str, text: str, now: float | None = None) -> dict[str, Any]:
+        now = self._now() if now is None else now
         cleaned = normalise_text(text)
         if not cleaned:
             return self._response("اكتب رسالتك من فضلك.")

@@ -68,6 +68,12 @@
             <button type="submit" class="primary">إرسال</button>
           </form>
           <p class="hint">جرّب: «تذكر اللغة: العربية»، «شو بتذكر عني»، أو «ذكّرني بعد ساعتين اشرب مي».</p>
+          <div class="button-row conversation-controls">
+            <label class="checkbox"><input id="conversation-enabled" type="checkbox"> حفظ سياق المحادثة محلياً</label>
+            <button id="clear-conversation" class="text-button danger-text" type="button">حذف سياق المحادثة</button>
+            <a class="text-button" href="./api/conversation/export" download>تصدير المحادثة</a>
+          </div>
+          <p id="conversation-status" class="hint" aria-live="polite">سياق المحادثة غير محفوظ افتراضياً.</p>
         </section>
 
         <section class="card briefing-card" aria-labelledby="briefing-title">

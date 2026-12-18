@@ -67,6 +67,17 @@ Acceptance focus: safe local tools are integrated with the existing personal dat
 
 Evidence: the complete Rex suite passed **97 tests in 14.59s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1479 passed, 10 skipped, 16 deselected, 3 failed in 166.86s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-tools-final.log`. This remains a partial V1-A milestone, not a claim of complete product parity or a live model/integration.
 
+## Completed batch: opt-in conversation context and Syrian follow-ups
+
+Implemented and tested together:
+
+1. Conversation history is disabled by default. Explicit opt-in enables bounded per-user user/assistant turns; disabling stops new retention without silently deleting existing history, and a confirmed clear action removes it.
+2. A deterministic follow-up subset handles Arabic/Arabizi negation and correction of saved memory/goals, ordinal goal completion/deletion, and one-question clarification for ambiguous reminder changes. It does not claim general NLP or live-model understanding.
+3. Owner-scoped conversation list/export/clear APIs and validated backup/restore. Conversation roles, content, context, and retention are bounded; older backups without conversation preferences restore with history disabled. Audit events contain metadata rather than message content.
+4. RTL chat controls for consent, retained-history status, clear, and export.
+
+Evidence: the complete Rex suite passed **100 tests in 16.54s**; Ruff, Bandit, Python/JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1482 passed, 10 skipped, 16 deselected, 3 failed in 168.60s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-conversation-final.log`. This is a partial V1-A milestone; persistent history does not imply a live model, cross-user sharing, or general conversation branching.
+
 ## Remaining V1-A batches
 
 ### B — Memory, provenance, and deletion (partial)
@@ -85,9 +96,9 @@ Evidence: the complete Rex suite passed **97 tests in 14.59s**; Ruff, Bandit, Py
 
 ### D — Conversation and personalization
 
-- Persistent conversation state, Arabic/Arabizi negation/correction/ellipsis handling, ordinal references, and one-question clarification.
+- Persistent opt-in conversation state and a bounded deterministic Arabic/Arabizi negation/correction/ordinal subset are implemented. General ellipsis resolution, full Arabic/Arabizi negation, ordinal references outside goals, and one-question clarification for every ambiguous intent remain unimplemented.
 - Consent-based tone/preference proposals and rollback; no silent durable learning.
-- Open conversation export/branching without system prompts, cross-user data, or inherited external approvals.
+- Open conversation export is implemented without system prompts or cross-user data; conversation branching and inherited external approvals remain unimplemented.
 - Live free-model routing remains declared degradation. The environment probe found no local `transformers`/`torch`/`ollama` runtime, LiteLLM could not reach its model-cost endpoint, and no authorized free provider credential is available; no paid fallback or real account connection is enabled.
 - Proactive briefs are on-demand, read-only snapshots of local state; background scheduling, push delivery, channels, and specialist-agent orchestration remain later batches.
 
