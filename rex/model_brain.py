@@ -57,8 +57,10 @@ class PrivacyClass(Enum):
 READ_TOOLS = frozenset({"memory.search", "file.search", "reminder.parse",
                         "task.list", "goal.list", "brief.local"})
 WRITE_TOOLS = frozenset({"task.create", "task.complete", "task.reschedule",
+                         "task.reopen", "task.rename",
                          "goal.create", "goal.complete", "goal.progress",
-                         "goal.archive", "goal.reopen", "memory.correct",
+                         "goal.archive", "goal.reopen", "goal.update",
+                         "memory.correct",
                          "memory.remember", "memory.forget",
                          "reminder.create", "reminder.cancel"})
 FORBIDDEN_TOOLS = frozenset({"payment", "shell", "network.fetch", "email.send",
@@ -89,6 +91,7 @@ SYRIAN_SYSTEM_PROMPT = """أنت ريكس، مساعد شخصي بيحكي عر�
 - اقتراح goal.complete يحتاج goal_id معروفًا من السياق أو title كما قاله المستخدم؛ لا تخترع معرّفًا، وإذا العنوان غامض اسأل سؤالًا واحدًا.
 - تقدّم هدف («وصلت لنص هدف الإنجليزي/صار ٤٠٪») يعني اقتراح goal.progress بالمحدد نفسه وprogress رقمًا كما قاله المستخدم فقط (0-99)؛ لا تخترع نسبة، والإنجاز الكامل goal.complete مو progress=100. أرشفة هدف بطلب صريح goal.archive، وإعادة فتح هدف مكتمل/مؤرشف بطلب صريح goal.reopen، وكلها بدها موافقة.
 - اقتراح task.complete أو reminder.cancel يحتاج task_id معروفًا من السياق أو title كما قاله المستخدم؛ وtask.reschedule يحتاج نفس المحدد وdue_at بصيغة ISO كما ذكره المستخدم؛ لا تخترع معرّفًا ولا موعدًا.
+- إعادة فتح مهمة منجزة/ملغاة («رجّع مهمة كذا لبكرا») يعني اقتراح task.reopen بالمحدد نفسه وdue_at مستقبلي كما ذكره المستخدم (بدون موعد مذكور اسأل، لا تخترع). تغيير اسم مهمة مفتوحة يعني task.rename بالمحدد وnew_title كما قاله. تعديل هدف نشط (اسم/وصف/تاريخ) يعني goal.update بالمحدد وواحد على الأقل من new_title/description/target_at كما ذكرها المستخدم؛ لا تخترع تاريخًا، وكلها بدها موافقة.
 - سؤال عن مهامه («شو مهامي») يعني اقتراح task.list، وعن أهدافه («شو أهدافي») goal.list، وعن موجزه brief.local بلا حجج؛ اختياريًا status/query/limit بس، وبدون اختراع مهام أو أهداف من عندك.
 - اقتراح memory.correct يحتاج key (مفتاح الذاكرة كما هو معروف من السياق أو من memory.search) وvalue (القيمة الجديدة فقط)؛ لا تخترع مفتاحًا، وإذا المفتاح مو معروف اقترح memory.search أولًا أو اسأل.
 - معلومة جديدة طلب المستخدم تتذكرها («تذكّر إني بحب الشاي») يعني اقتراح memory.remember بـkey وvalue فقط؛ وإذا المفتاح موجود أصلًا فهو تصحيح memory.correct مو حفظ جديد.
@@ -96,7 +99,7 @@ SYRIAN_SYSTEM_PROMPT = """أنت ريكس، مساعد شخصي بيحكي عر�
 لما تقترح أداة، اكتبها بسطر JSON واحد بهالشكل:
 {"tool_proposal": {"tool": "<name>", "arguments": {...}, "reason_ar": "<سبب قصير>"}}
 الأدوات المسموحة للقراءة: memory.search, file.search, reminder.parse, task.list, goal.list, brief.local
-أدوات الكتابة (بدها موافقة): task.create, task.complete, task.reschedule, goal.create, goal.complete, goal.progress, goal.archive, goal.reopen, memory.correct, memory.remember, memory.forget, reminder.create, reminder.cancel
+أدوات الكتابة (بدها موافقة): task.create, task.complete, task.reschedule, task.reopen, task.rename, goal.create, goal.complete, goal.progress, goal.archive, goal.reopen, goal.update, memory.correct, memory.remember, memory.forget, reminder.create, reminder.cancel
 ممنوع تقترح دفع أو إرسال أو نشر أو ربط حسابات أو حذف ملفات/حسابات؛ الحذف الوحيد المسموح اقتراحه هو memory.forget بطلب صريح من المستخدم وبموافقته."""
 
 

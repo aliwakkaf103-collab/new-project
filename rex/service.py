@@ -440,24 +440,36 @@ class RexService:
                 item["review"]["findings"] = findings + [
                     "memory.correct key not found for this user"]
                 return item, None
-        if tool in {"task.complete", "task.reschedule", "reminder.cancel"}:
+        if tool in {"task.complete", "task.reschedule", "reminder.cancel",
+                    "task.reopen", "task.rename"}:
             # Resolve title/query (or verify the id) against this user's
             # open tasks now, so the approval payload carries the exact
             # task_id and an ambiguous/missing/finished task is rejected
             # visibly instead of becoming a dead or wrong approval card.
+            _normalise = normalise_text
             try:
-                from .tools import resolve_open_task
+                from .tools import resolve_open_task, resolve_reopenable_task
 
-                row = resolve_open_task(self.store, user_id, normalized)
+                resolver = (resolve_reopenable_task if tool == "task.reopen"
+                            else resolve_open_task)
+                row = resolver(self.store, user_id, normalized)
             except Exception as exc:
                 item["review"]["findings"] = findings + [str(exc)[:200]]
                 return item, None
-            reviewed_due_at = normalized.get("due_at")
-            normalized = {"task_id": row["id"]}
-            if tool == "task.reschedule":
-                normalized["due_at"] = reviewed_due_at
+            if tool == "task.rename" and _normalise is not None and (
+                _normalise(row.get("title", ""))
+                == _normalise(normalized.get("new_title", ""))
+            ):
+                item["review"]["findings"] = findings + [
+                    "task.rename new_title is unchanged"]
+                return item, None
+            findings = findings + [
+                f"{tool} current status={row.get('status')}"]
+            reviewed = {k: normalized[k] for k in ("due_at", "new_title")
+                        if k in normalized}
+            normalized = {"task_id": row["id"], **reviewed}
         if tool in {"goal.complete", "goal.progress", "goal.archive",
-                    "goal.reopen"}:
+                    "goal.reopen", "goal.update"}:
             # Same gate as task lifecycle tools: resolve title/query (or
             # verify the id) against this user's goals in the status the
             # transition requires, so the approval payload carries the
@@ -483,10 +495,20 @@ class RexService:
             findings = findings + [
                 f"{tool} current status={row.get('status')} "
                 f"progress={row.get('progress', 0)}"]
-            reviewed_progress = normalized.get("progress")
-            normalized = {"goal_id": row["id"]}
-            if tool == "goal.progress":
-                normalized["progress"] = reviewed_progress
+            if tool == "goal.update":
+                current = {"new_title": row.get("title"),
+                           "description": row.get("description"),
+                           "target_at": row.get("target_at")}
+                supplied = {k: normalized[k] for k in current
+                            if k in normalized}
+                if all(current[k] == v for k, v in supplied.items()):
+                    item["review"]["findings"] = findings + [
+                        "goal.update changes nothing"]
+                    return item, None
+            reviewed = {k: normalized[k]
+                        for k in ("progress", "new_title", "description",
+                                  "target_at") if k in normalized}
+            normalized = {"goal_id": row["id"], **reviewed}
         requires_approval = tool in WRITE_TOOLS
         item.update({
             "arguments": normalized,

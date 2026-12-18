@@ -26,9 +26,10 @@ READ_ONLY_TOOLS = {
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
+    "task.reopen", "task.rename",
     "reminder.create", "reminder.cancel",
     "goal.create", "goal.complete", "goal.progress", "goal.archive",
-    "goal.reopen", "memory.correct",
+    "goal.reopen", "goal.update", "memory.correct",
     "memory.remember", "memory.forget",
 }
 TOOL_DEFINITIONS = {
@@ -68,6 +69,14 @@ TOOL_DEFINITIONS = {
         "title": "تأجيل مهمة محلية", "kind": "write",
         "description": "نقل موعد مهمة مفتوحة ومملوكة بعد موافقة تطابق الحمولة تماماً.",
     },
+    "task.reopen": {
+        "title": "إعادة فتح مهمة محلية", "kind": "write",
+        "description": "إعادة مهمة منجزة أو ملغاة ومملوكة إلى مفتوحة بموعد مستقبلي بعد موافقة تطابق الحمولة تماماً.",
+    },
+    "task.rename": {
+        "title": "إعادة تسمية مهمة محلية", "kind": "write",
+        "description": "تغيير عنوان مهمة مفتوحة ومملوكة بعد موافقة تطابق الحمولة تماماً؛ لا تغيير موعد أو حالة.",
+    },
     "reminder.create": {
         "title": "إنشاء تذكير محلي", "kind": "write",
         "description": "إنشاء تذكير SQLite من نص المستخدم بعد موافقة تطابق الحمولة تماماً؛ الوقت يحسمه المحلل المحلي لا النموذج.",
@@ -95,6 +104,10 @@ TOOL_DEFINITIONS = {
     "goal.reopen": {
         "title": "إعادة فتح هدف محلي", "kind": "write",
         "description": "إعادة هدف مكتمل أو مؤرشف ومملوك إلى نشط بعد موافقة تطابق الحمولة تماماً.",
+    },
+    "goal.update": {
+        "title": "تعديل هدف محلي", "kind": "write",
+        "description": "تعديل عنوان أو وصف أو تاريخ هدف نشط ومملوك بعد موافقة تطابق الحمولة تماماً؛ لا تغيير حالة أو تقدّم.",
     },
     "memory.correct": {
         "title": "تصحيح ذاكرة محلية", "kind": "write",
@@ -319,6 +332,32 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         if not math.isfinite(parsed_due) or parsed_due <= now:
             raise ToolError("task.reschedule due_at must be in the future")
         return {**selector, "due_at": parsed_due}
+    if tool == "task.reopen":
+        # Reopening needs a future due_at the user stated: a finished
+        # task's old due time is in the past, and reopening onto it
+        # would fire immediately -- an invented schedule.
+        allowed = {"task_id", "title", "query", "due_at"}
+        if not set(arguments) <= allowed or "due_at" not in arguments:
+            raise ToolError("invalid task.reopen arguments")
+        selector = _task_selector(
+            tool, {k: v for k, v in arguments.items() if k != "due_at"})
+        due_at = arguments.get("due_at")
+        if isinstance(due_at, bool) or not isinstance(due_at, (str, int, float)):
+            raise ToolError("invalid task due_at")
+        parsed_due = parse_datetime(due_at, now)
+        if not math.isfinite(parsed_due) or parsed_due <= now:
+            raise ToolError("task.reopen due_at must be in the future")
+        return {**selector, "due_at": parsed_due}
+    if tool == "task.rename":
+        # Selector names the current task; new_title is distinct so the
+        # model cannot confuse which title identifies and which replaces.
+        if "new_title" not in arguments:
+            raise ToolError("task.rename needs new_title")
+        selector = _task_selector(
+            tool, {k: v for k, v in arguments.items() if k != "new_title"})
+        return {**selector,
+                "new_title": _string(arguments.get("new_title"),
+                                     "new_title", 500)}
     if tool == "goal.create":
         allowed = {"title", "description", "target_at"}
         if not set(arguments) <= allowed or "title" not in arguments:
@@ -332,7 +371,10 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
                 target_at, (str, int, float)
             ):
                 raise ToolError("invalid goal target_at")
-            target_at = parse_datetime(target_at, now)
+            try:
+                target_at = parse_datetime(target_at, now)
+            except Exception as exc:
+                raise ToolError("invalid goal target_at") from exc
             if not math.isfinite(target_at):
                 raise ToolError("invalid goal target_at")
         return {
@@ -353,6 +395,40 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         return {**selector,
                 "progress": _integer(arguments.get("progress"),
                                      "progress", 0, 99)}
+    if tool == "goal.update":
+        # Active-goal edit only: at least one of new_title/description/
+        # target_at, never status/progress (their own tools). target_at
+        # may be explicit null to clear a target the user removed.
+        change_keys = {"new_title", "description", "target_at"}
+        if not change_keys & set(arguments):
+            raise ToolError("goal.update needs a change")
+        selector = _goal_selector(
+            tool, {k: v for k, v in arguments.items()
+                   if k not in change_keys})
+        result = dict(selector)
+        if "new_title" in arguments:
+            result["new_title"] = _string(
+                arguments.get("new_title"), "new_title", 500)
+        if "description" in arguments:
+            description = arguments.get("description")
+            if not isinstance(description, str) or len(description) > 5000:
+                raise ToolError("invalid tool field: description")
+            result["description"] = description
+        if "target_at" in arguments:
+            target_at = arguments.get("target_at")
+            if target_at is not None:
+                if isinstance(target_at, bool) or not isinstance(
+                    target_at, (str, int, float)
+                ):
+                    raise ToolError("invalid goal target_at")
+                try:
+                    target_at = parse_datetime(target_at, now)
+                except Exception as exc:
+                    raise ToolError("invalid goal target_at") from exc
+                if not math.isfinite(target_at):
+                    raise ToolError("invalid goal target_at")
+            result["target_at"] = target_at
+        return result
     if tool in {"memory.correct", "memory.remember"}:
         # Only the key and the value: the model must never set
         # provenance/consent/confidence metadata for a memory write.
@@ -385,41 +461,55 @@ def tool_catalog() -> list[dict[str, Any]]:
 
 
 OPEN_TASK_STATUSES = {"pending", "fired"}
+FINISHED_TASK_STATUSES = {"done", "cancelled"}
 
 
-def resolve_open_task(store: Store, user_id: str,
-                      selector: dict[str, Any]) -> dict[str, Any]:
-    """Resolve a selector to exactly one open owned task, fail closed.
+def _resolve_task(store: Store, user_id: str, selector: dict[str, Any],
+                  statuses: set[str], label: str) -> dict[str, Any]:
+    """Resolve a selector to exactly one owned task in ``statuses``.
 
-    Missing, foreign, already-finished, or ambiguous (zero or several
-    title matches) selectors raise instead of guessing, so an approval
-    card can never point at the wrong task.
+    Missing, foreign, wrong-status, or ambiguous (zero or several title
+    matches) selectors raise instead of guessing, so an approval card
+    can never point at the wrong task.
     """
     task_id = selector.get("task_id")
     if task_id:
         row = store.get_task(user_id, task_id)
         if row is None:
             raise ToolError("task not found for this user", "not_found")
-        if row.get("status") not in OPEN_TASK_STATUSES:
-            raise ToolError("task is not open", "not_open")
+        if row.get("status") not in statuses:
+            raise ToolError(f"task is not {label}", "not_open")
         return row
     wanted = normalise_text(selector.get("title") or selector.get("query") or "")
     if not wanted:
         raise ToolError("task selector is empty")
-    open_rows = [
+    rows = [
         row for row in store.list_tasks(user_id)
-        if row.get("status") in OPEN_TASK_STATUSES
+        if row.get("status") in statuses
     ]
-    exact = [r for r in open_rows if normalise_text(r.get("title", "")) == wanted]
+    exact = [r for r in rows if normalise_text(r.get("title", "")) == wanted]
     matches = exact or [
-        r for r in open_rows if wanted in normalise_text(r.get("title", ""))
+        r for r in rows if wanted in normalise_text(r.get("title", ""))
     ]
     if len(matches) != 1:
         raise ToolError(
-            f"task selector matched {len(matches)} open tasks",
+            f"task selector matched {len(matches)} {label} tasks",
             "ambiguous_task" if matches else "not_found",
         )
     return matches[0]
+
+
+def resolve_open_task(store: Store, user_id: str,
+                      selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one open owned task (complete/reschedule/cancel/rename)."""
+    return _resolve_task(store, user_id, selector, OPEN_TASK_STATUSES, "open")
+
+
+def resolve_reopenable_task(store: Store, user_id: str,
+                            selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one done/cancelled owned task (reopen), fail closed."""
+    return _resolve_task(
+        store, user_id, selector, FINISHED_TASK_STATUSES, "done or cancelled")
 
 
 def _resolve_goal(store: Store, user_id: str, selector: dict[str, Any],
@@ -622,6 +712,26 @@ def execute_local_tool(
         )
         if result is None:
             raise ToolError("task not found for this user", "not_found")
+    elif tool in {"task.reopen", "task.rename"}:
+        # Re-resolve at execution: state may have changed after the
+        # approval card, and a stale transition or a no-op rename must
+        # fail closed instead of mutating the wrong task.
+        if tool == "task.reopen":
+            row = resolve_reopenable_task(store, user_id, args)
+            changes = {"status": "pending", "due_at": args["due_at"]}
+        else:
+            row = resolve_open_task(store, user_id, args)
+            if normalise_text(row.get("title", "")) == normalise_text(
+                    args["new_title"]):
+                raise ToolError("task.rename new_title is unchanged",
+                                "no_change")
+            changes = {"title": args["new_title"]}
+        result = store.update_task(
+            user_id, row["id"], now=now,
+            _manage_transaction=manage_transaction, **changes,
+        )
+        if result is None:
+            raise ToolError("task not found for this user", "not_found")
     elif tool == "goal.create":
         result = store.create_goal(
             user_id,
@@ -653,6 +763,24 @@ def execute_local_tool(
                 # A reopened completed goal starts again from zero;
                 # an archived goal keeps the progress it had.
                 changes["progress"] = 0
+        result = store.update_goal(
+            user_id, row["id"], changes, now,
+            _manage_transaction=manage_transaction,
+        )
+    elif tool == "goal.update":
+        # Re-resolve active at execution; a no-op edit (every supplied
+        # field already equal) fails closed instead of writing history
+        # for a change that is not one.
+        row = resolve_active_goal(store, user_id, args)
+        changes: dict[str, Any] = {}
+        if "new_title" in args:
+            changes["title"] = args["new_title"]
+        if "description" in args:
+            changes["description"] = args["description"]
+        if "target_at" in args:
+            changes["target_at"] = args["target_at"]
+        if all(row.get(key) == value for key, value in changes.items()):
+            raise ToolError("goal.update changes nothing", "no_change")
         result = store.update_goal(
             user_id, row["id"], changes, now,
             _manage_transaction=manage_transaction,
@@ -718,5 +846,6 @@ __all__ = [
     "OPEN_TASK_STATUSES", "READ_ONLY_TOOLS", "TOOL_DEFINITIONS",
     "WRITE_TOOLS", "ToolError", "execute_local_tool", "normalize_tool_call",
     "resolve_active_goal", "resolve_archivable_goal",
-    "resolve_open_task", "resolve_reopenable_goal", "tool_catalog",
+    "resolve_open_task", "resolve_reopenable_goal",
+    "resolve_reopenable_task", "tool_catalog",
 ]
