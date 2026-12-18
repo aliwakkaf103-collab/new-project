@@ -2353,10 +2353,14 @@ class Store:
             return [dict(row) for row in rows]
 
     def complete_occurrence(
-        self, user_id: str, task_id: str, occurrence_key: str, now: float | None = None
+        self, user_id: str, task_id: str, occurrence_key: str,
+        now: float | None = None, _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor complete
+        # one occurrence inside the approval-consumption transaction.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             task, occurrence = self._task_occurrence(user_id, task_id, occurrence_key)
             if occurrence["status"] in {"completed", "cancelled"}:
                 raise TaskError("occurrence is already resolved", "invalid_state")
@@ -2401,12 +2405,16 @@ class Store:
         occurrence_key: str,
         due_at: float,
         now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
         if isinstance(due_at, bool) or not isinstance(due_at, (int, float)) or not math.isfinite(due_at):
             raise TaskError("invalid occurrence date", "invalid_occurrence")
         due_at = float(due_at)
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor move one
+        # occurrence inside the approval-consumption transaction.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             task, occurrence = self._task_occurrence(user_id, task_id, occurrence_key)
             if occurrence["status"] not in {"pending", "fired"}:
                 raise TaskError("only a pending or fired occurrence can be rescheduled", "invalid_state")
@@ -2501,10 +2509,14 @@ class Store:
             }
 
     def cancel_occurrence(
-        self, user_id: str, task_id: str, occurrence_key: str, now: float | None = None
+        self, user_id: str, task_id: str, occurrence_key: str,
+        now: float | None = None, _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor cancel
+        # one occurrence inside the approval-consumption transaction.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             task, occurrence = self._task_occurrence(user_id, task_id, occurrence_key)
             if occurrence["status"] in {"completed", "cancelled"}:
                 raise TaskError("occurrence is already resolved", "invalid_state")

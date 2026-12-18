@@ -598,6 +598,35 @@ class RexService:
                 + str(normalized["key"])]
             normalized = {"key": normalized["key"],
                           "history_id": peek["history_id"]}
+        if tool in {"occurrence.complete", "occurrence.cancel",
+                    "occurrence.reschedule"}:
+            # Pin the exact occurrence (task_id + occurrence_key +
+            # due_at) the card would change; an ambiguous, missing,
+            # resolved, or one-time-task selector is rejected visibly
+            # instead of becoming a dead or series-wide card. Current
+            # occurrence due/status go into findings; the key itself
+            # never enters findings.
+            new_due_at = normalized.get("new_due_at")
+            try:
+                from .tools import resolve_occurrence_target
+
+                resolved = resolve_occurrence_target(
+                    self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                f"{tool} occurrence due_at="
+                f"{resolved['occurrence'].get('due_at')} "
+                f"status={resolved['occurrence'].get('status')} "
+                f"recurrence={resolved['task'].get('recurrence')}"]
+            normalized = {
+                "task_id": resolved["task"]["id"],
+                "occurrence_key": resolved["occurrence"]["occurrence_key"],
+                "due_at": float(resolved["occurrence"]["due_at"]),
+            }
+            if tool == "occurrence.reschedule":
+                normalized["new_due_at"] = float(new_due_at)
         if tool == "brief.schedule.set":
             # Pin the exact interval into the approval payload (the
             # current one when the user did not state a new interval)

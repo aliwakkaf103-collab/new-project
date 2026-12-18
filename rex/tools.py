@@ -26,7 +26,7 @@ READ_ONLY_TOOLS = {
     "memory.search", "file.search", "reminder.parse",
     "task.list", "goal.list", "brief.local", "notification.list",
     "memory.list", "file.list", "approval.list", "longtask.list",
-    "brief.schedule",
+    "brief.schedule", "occurrence.list",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -38,6 +38,8 @@ WRITE_TOOLS = {
     "notification.snooze", "notification.read",
     "longtask.create", "longtask.pause", "longtask.resume",
     "longtask.cancel", "brief.schedule.set",
+    "occurrence.complete", "occurrence.cancel",
+    "occurrence.reschedule",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -87,6 +89,10 @@ TOOL_DEFINITIONS = {
     "brief.schedule": {
         "title": "عرض جدولة الموجز المحلي", "kind": "read",
         "description": "عرض جدولة موجز المستخدم المحلي فقط (مفعّلة/الفاصل/الموعد التالي)؛ لا إرسال خارجي.",
+    },
+    "occurrence.list": {
+        "title": "عرض أحداث مهمة متكررة", "kind": "read",
+        "description": "عرض أحداث مهمة مملوكة واحدة (موعد وحالة) بحد أقصى محدود، دون مفاتيح داخلية.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -188,6 +194,18 @@ TOOL_DEFINITIONS = {
         "title": "ضبط جدولة الموجز المحلي", "kind": "write",
         "description": "تفعيل أو إيقاف جدولة الموجز المحلي بفاصل محدود كما ذكره المستخدم بعد موافقة تطابق الحمولة تماماً؛ الموجز محلي ولا يُرسل خارجيًا.",
     },
+    "occurrence.complete": {
+        "title": "إكمال حدث واحد من سلسلة متكررة", "kind": "write",
+        "description": "إكمال حدث واحد معلّق أو مُطلَق من مهمة متكررة مملوكة بعد موافقة تطابق الحمولة تماماً؛ السلسلة نفسها تبقى.",
+    },
+    "occurrence.cancel": {
+        "title": "إلغاء حدث واحد من سلسلة متكررة", "kind": "write",
+        "description": "إلغاء حدث واحد معلّق أو مُطلَق من مهمة متكررة مملوكة بعد موافقة تطابق الحمولة تماماً؛ لا حذف ولا إلغاء للسلسلة.",
+    },
+    "occurrence.reschedule": {
+        "title": "تأجيل حدث واحد من سلسلة متكررة", "kind": "write",
+        "description": "نقل حدث واحد معلّق أو مُطلَق من مهمة متكررة مملوكة إلى موعد مستقبلي بعد موافقة تطابق الحمولة تماماً؛ بقية السلسلة لا تتغير.",
+    },
 }
 
 # Bounded brief intervals the model may propose (minutes): half-hourly
@@ -214,6 +232,18 @@ def _integer(value: Any, key: str, minimum: int, maximum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
         raise ToolError(f"invalid tool field: {key}")
     return value
+
+
+def _epoch(value: Any, key: str, now: float, *, future: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise ToolError(f"invalid tool field: {key}")
+    try:
+        parsed = parse_datetime(value, now)
+    except Exception as exc:
+        raise ToolError(f"invalid tool field: {key}") from exc
+    if not math.isfinite(parsed) or (future and parsed <= now):
+        raise ToolError(f"invalid tool field: {key}")
+    return float(parsed)
 
 
 def _task_selector(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -394,6 +424,68 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
                     "brief.schedule.set interval_minutes must be one of "
                     + "/".join(str(o) for o in BRIEF_INTERVAL_OPTIONS))
             result["interval_minutes"] = interval
+        return result
+    if tool == "occurrence.list":
+        # One owned task selector plus optional status/limit only; the
+        # model can never name another user or pull occurrence keys.
+        if not set(arguments) <= {"task_id", "title", "query", "status", "limit"}:
+            raise ToolError("invalid occurrence.list arguments")
+        selector = _task_selector(
+            tool, {k: v for k, v in arguments.items()
+                   if k in {"task_id", "title", "query"}})
+        status = arguments.get("status", "all")
+        if status not in {"pending", "fired", "completed", "cancelled", "all"}:
+            raise ToolError("invalid occurrence.list status")
+        limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
+        return {**selector, "status": status, "limit": limit}
+    if tool in {"occurrence.complete", "occurrence.cancel",
+                "occurrence.reschedule"}:
+        # Proposal form: one task selector, an optional exact
+        # occurrence_due_at the user stated (omitted means the series'
+        # current occurrence), and for reschedule a future new_due_at.
+        # The model never names an occurrence_key; local review pins
+        # task_id + occurrence_key + due_at into the approval payload,
+        # and that pinned form is re-validated here at execution.
+        pinned = {"task_id", "occurrence_key", "due_at"}
+        if tool == "occurrence.reschedule":
+            pinned = pinned | {"new_due_at"}
+        if set(arguments) == pinned:
+            result = {
+                "task_id": _string(arguments.get("task_id"), "task_id", 180),
+                "occurrence_key": _string(
+                    arguments.get("occurrence_key"), "occurrence_key", 300),
+                "due_at": _epoch(arguments.get("due_at"), "due_at", now),
+            }
+            if tool == "occurrence.reschedule":
+                result["new_due_at"] = _epoch(
+                    arguments.get("new_due_at"), "new_due_at", now,
+                    future=True)
+                if result["new_due_at"] == result["due_at"]:
+                    raise ToolError(
+                        "occurrence.reschedule new_due_at is unchanged",
+                        "no_change")
+            return result
+        allowed = {"task_id", "title", "query", "occurrence_due_at"}
+        if tool == "occurrence.reschedule":
+            allowed = allowed | {"new_due_at"}
+            if "new_due_at" not in arguments:
+                raise ToolError("occurrence.reschedule needs new_due_at")
+        if not set(arguments) <= allowed:
+            raise ToolError(f"invalid {tool} arguments")
+        selector = _task_selector(
+            tool, {k: v for k, v in arguments.items()
+                   if k in {"task_id", "title", "query"}})
+        result = dict(selector)
+        if "occurrence_due_at" in arguments:
+            result["occurrence_due_at"] = _epoch(
+                arguments.get("occurrence_due_at"), "occurrence_due_at", now)
+        if tool == "occurrence.reschedule":
+            result["new_due_at"] = _epoch(
+                arguments.get("new_due_at"), "new_due_at", now, future=True)
+            if result.get("occurrence_due_at") == result["new_due_at"]:
+                raise ToolError(
+                    "occurrence.reschedule new_due_at is unchanged",
+                    "no_change")
         return result
     if tool == "task.create":
         allowed = {
@@ -803,6 +895,59 @@ def _resolve_goal(store: Store, user_id: str, selector: dict[str, Any],
     return matches[0]
 
 
+OPEN_OCCURRENCE_STATUSES = {"pending", "fired"}
+
+
+def resolve_occurrence_target(store: Store, user_id: str,
+                              args: dict[str, Any]) -> dict[str, Any]:
+    """Pin one unresolved occurrence of one owned recurring series.
+
+    The target is the occurrence at the exact ``occurrence_due_at`` the
+    user stated, or -- when unstated -- the series' current occurrence
+    (the one at the task's own due_at). A pinned ``occurrence_key``
+    must still match that exact due time and status, so a stale card
+    (occurrence resolved, moved, or series ended after review) fails
+    closed instead of mutating a different occurrence. One-time tasks
+    are rejected: their lifecycle is task.complete/reminder.cancel.
+    """
+    row = _resolve_task(store, user_id, args, ALL_TASK_STATUSES, "owned")
+    if row.get("recurrence") in {None, "", "none"}:
+        raise ToolError("task is not a recurring series", "not_recurring")
+    occurrences = store.list_task_occurrences(user_id, row["id"])
+    if "occurrence_key" in args:
+        matches = [
+            o for o in occurrences
+            if o.get("occurrence_key") == args["occurrence_key"]
+            and float(o.get("due_at")) == float(args["due_at"])
+            and o.get("status") in OPEN_OCCURRENCE_STATUSES
+        ]
+    else:
+        wanted_due = float(args.get("occurrence_due_at", row["due_at"]))
+        matches = [
+            o for o in occurrences
+            if float(o.get("due_at")) == wanted_due
+            and o.get("status") in OPEN_OCCURRENCE_STATUSES
+        ]
+    if len(matches) != 1:
+        raise ToolError(
+            f"occurrence selector matched {len(matches)} open occurrences",
+            "ambiguous_occurrence" if matches else "not_found",
+        )
+    occurrence = matches[0]
+    if "new_due_at" in args:
+        if float(args["new_due_at"]) == float(occurrence["due_at"]):
+            raise ToolError(
+                "occurrence.reschedule new_due_at is unchanged", "no_change")
+        if any(
+            o.get("occurrence_key") != occurrence.get("occurrence_key")
+            and float(o.get("due_at")) == float(args["new_due_at"])
+            for o in occurrences
+        ):
+            raise ToolError(
+                "another occurrence already uses this date", "invalid_state")
+    return {"task": row, "occurrence": occurrence}
+
+
 def resolve_active_goal(store: Store, user_id: str,
                         selector: dict[str, Any]) -> dict[str, Any]:
     """Exactly one active owned goal (complete/progress), fail closed."""
@@ -1021,6 +1166,28 @@ def execute_local_tool(
             "citation_scope": "owner_only",
             "live": False,
             "external_delivery": False,
+        }
+    elif tool == "occurrence.list":
+        row = _resolve_task(store, user_id, args, ALL_TASK_STATUSES, "owned")
+        rows = store.list_task_occurrences(user_id, row["id"])
+        if args["status"] != "all":
+            rows = [r for r in rows if r.get("status") == args["status"]]
+        result = {
+            "task": {
+                "id": row["id"], "title": row["title"],
+                "status": row["status"], "due_at": row["due_at"],
+                "recurrence": row.get("recurrence"),
+            },
+            "items": [
+                {
+                    "due_at": r["due_at"], "status": r["status"],
+                    "completed_at": r.get("completed_at"),
+                }
+                for r in rows[:args["limit"]]
+            ],
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
+            "citation_scope": "owner_only",
         }
     elif tool == "notification.list":
         rows = store.list_notifications(user_id)
@@ -1424,6 +1591,45 @@ def execute_local_tool(
             "updated_at": updated.get("updated_at"),
             "live": False,
             "external_delivery": False,
+        }
+    elif tool in {"occurrence.complete", "occurrence.cancel",
+                  "occurrence.reschedule"}:
+        # Execution requires the review-pinned form: a bare selector
+        # has no pinned occurrence, so it can never guess which one.
+        # Re-resolving also fails a stale card closed (occurrence
+        # resolved/moved, series ended, or date now conflicting).
+        if "occurrence_key" not in args:
+            raise ToolError(
+                f"{tool} needs a review-pinned occurrence_key", "not_found")
+        resolved = resolve_occurrence_target(store, user_id, args)
+        task_id = resolved["task"]["id"]
+        occurrence_key = resolved["occurrence"]["occurrence_key"]
+        if tool == "occurrence.complete":
+            updated = store.complete_occurrence(
+                user_id, task_id, occurrence_key, now=now,
+                _manage_transaction=manage_transaction)
+        elif tool == "occurrence.cancel":
+            updated = store.cancel_occurrence(
+                user_id, task_id, occurrence_key, now=now,
+                _manage_transaction=manage_transaction)
+        else:
+            updated = store.reschedule_occurrence(
+                user_id, task_id, occurrence_key, args["new_due_at"],
+                now=now, _manage_transaction=manage_transaction)
+        task = updated.get("task") or {}
+        occurrence = updated.get("occurrence") or {}
+        result = {
+            "task": {
+                "id": task.get("id"), "title": task.get("title"),
+                "status": task.get("status"), "due_at": task.get("due_at"),
+                "recurrence": task.get("recurrence"),
+            },
+            "occurrence": {
+                "due_at": occurrence.get("due_at"),
+                "status": occurrence.get("status"),
+                "completed_at": occurrence.get("completed_at"),
+            },
+            "series_preserved": bool(updated.get("series_preserved")),
         }
     elif tool == "memory.correct":
         # patch_memory fails closed when the key does not exist, so a
