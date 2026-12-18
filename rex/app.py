@@ -113,6 +113,12 @@ from .whatsapp import (
     validate_template,
     whatsapp_readiness,
 )
+from .whatsapp_durable import (
+    consent_store_design,
+    template_lifecycle,
+    transition_template,
+    withdrawal_evidence,
+)
 
 COOKIE = "rex_session"
 STATIC_DIR = Path(__file__).parent / "static"
@@ -171,6 +177,14 @@ class WhatsAppSimulateIn(BaseModel):
     opted_in: bool = False
     window_opened_at: float | None = None
     outcome: str = Field(default="accepted", min_length=1, max_length=40)
+    model_config = {"extra": "forbid"}
+
+
+class WhatsAppTemplateTransitionIn(BaseModel):
+    template_id: str = Field(min_length=1, max_length=80)
+    from_state: str = Field(min_length=1, max_length=40)
+    to_state: str = Field(min_length=1, max_length=40)
+    approved: bool = False
     model_config = {"extra": "forbid"}
 
 
@@ -1799,6 +1813,41 @@ def create_app(
             return simulate_outbound(
                 payload.template_id, payload.variables, consent=consent,
                 window=window, outcome=payload.outcome, owner=context.user_id,
+            )
+        except WhatsAppPreparationError as exc:
+            raise HTTPException(status_code=422, detail={"message": str(exc), "code": exc.code}) from exc
+
+    @router.get("/api/channels/whatsapp/consent-design")
+    def whatsapp_consent_design(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Durable consent store design; nothing is created or written."""
+        return consent_store_design()
+
+    @router.get("/api/channels/whatsapp/withdrawal-evidence")
+    def whatsapp_withdrawal_evidence(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Withdrawal propagation evidence over synthetic queues; sends nothing."""
+        return withdrawal_evidence(clock())
+
+    @router.get("/api/channels/whatsapp/template-lifecycle")
+    def whatsapp_template_lifecycle(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Template lifecycle manifest; active state unreachable in preparation."""
+        return template_lifecycle()
+
+    @router.post("/api/channels/whatsapp/template-lifecycle/transition")
+    def whatsapp_template_transition(
+        payload: WhatsAppTemplateTransitionIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Simulated lifecycle transition; activation always fails closed."""
+        try:
+            return transition_template(
+                payload.template_id, payload.from_state, payload.to_state,
+                approved=payload.approved,
             )
         except WhatsAppPreparationError as exc:
             raise HTTPException(status_code=422, detail={"message": str(exc), "code": exc.code}) from exc
