@@ -3,8 +3,10 @@ from fastapi.testclient import TestClient
 
 from rex.app import create_app
 from rex.documents import (
+    MAX_CONVERTED_DOCUMENT_BYTES,
     MAX_CREATED_DOCUMENT_BYTES,
     DocumentError,
+    convert_document,
     create_document,
 )
 from rex.store import Store, StoreError
@@ -35,6 +37,37 @@ def test_create_document_rejects_binary_active_and_oversized_content(tmp_path):
         create_document("bad.json", "{not json", format_name="json")
     with pytest.raises(DocumentError):
         create_document("../escape.txt", "safe")
+
+
+def test_convert_document_round_trips_csv_and_preserves_arabic_data():
+    source = "name,value\nالتأمين,100\nملاحظة,نص"
+    as_json = convert_document("rows.csv", "text/csv", source, "json")
+    assert as_json["source_format"] == "csv" and as_json["target_format"] == "json"
+    assert "التأمين" in as_json["content"]
+    assert as_json["live"] is False and as_json["instructions_executed"] is False
+    round_trip = convert_document(
+        "rows.json", "application/json", as_json["content"], "csv"
+    )
+    assert round_trip["content"].rstrip("\n") == source
+    as_text = convert_document("rows.csv", "text/csv", source, "text")
+    assert "row 1: name | value" in as_text["content"]
+
+
+def test_convert_document_rejects_unsupported_shapes_and_bounds():
+    with pytest.raises(DocumentError) as binary:
+        convert_document("report.pdf", "application/pdf", b"%PDF-1.4", "text")
+    assert binary.value.code in {"conversion_unsupported", "active_content", "invalid_pdf"}
+    with pytest.raises(DocumentError) as target:
+        convert_document("note.txt", "text/plain", "hello", "pdf")
+    assert target.value.code == "conversion_unsupported"
+    with pytest.raises(DocumentError) as shape:
+        convert_document("value.json", "application/json", '{"a": 1}', "csv")
+    assert shape.value.code == "conversion_unsupported"
+    with pytest.raises(DocumentError) as oversized:
+        convert_document(
+            "large.txt", "text/plain", "x" * MAX_CONVERTED_DOCUMENT_BYTES, "json"
+        )
+    assert oversized.value.code == "file_too_large"
 
 
 def test_document_creation_api_retention_expiry_and_backup(tmp_path):
@@ -89,6 +122,40 @@ def test_document_creation_api_retention_expiry_and_backup(tmp_path):
         assert client.get(f"/api/files/{file_id}/retained-text").status_code == 404
         assert client.get(f"/api/files/{file_id}").json()["item"]["retain_extracted_text"] is False
         assert client.get(f"/api/files/{file_id}").json()["item"]["content"]
+
+
+def test_document_conversion_api_creates_new_inert_file(tmp_path):
+    app = create_app(tmp_path / "documents-c2.db", clock=lambda: NOW)
+    with TestClient(app) as client:
+        auth = client.post(
+            "/api/auth/signup", json={"name": "document-c2", "password": "synthetic-password"}
+        ).json()
+        headers = {"X-Rex-CSRF": auth["csrf"]}
+        source = client.post(
+            "/api/documents/create",
+            headers=headers,
+            json={"name": "rows.csv", "content": "name,value\nالتأمين,100", "format": "csv"},
+        )
+        assert source.status_code == 201, source.text
+        source_id = source.json()["item"]["id"]
+        payload = {
+            "file_id": source_id, "target_format": "json",
+            "retain_extracted_text": True, "retention_seconds": 60,
+        }
+        assert client.post("/api/documents/convert", json=payload).status_code == 403
+        converted = client.post("/api/documents/convert", json=payload, headers=headers)
+        assert converted.status_code == 201, converted.text
+        result = converted.json()
+        output_id = result["item"]["id"]
+        assert output_id != source_id and result["item"]["format"] == "json"
+        assert result["source"]["file_id"] == source_id
+        assert result["conversion"]["semantic_preservation"] == "not_assessed"
+        assert result["external_action"] is False
+        output = client.get(f"/api/files/{output_id}").json()["item"]
+        assert "التأمين" in output["content"]
+        assert client.get(f"/api/files/{source_id}").json()["item"]["content"] == "name,value\nالتأمين,100"
+        assert client.get(f"/api/files/{output_id}/retained-text").status_code == 200
+        assert len(client.get("/api/export").json()["files"]) == 2
 
 
 def test_file_retention_requires_confirmation_and_is_owner_scoped(tmp_path):

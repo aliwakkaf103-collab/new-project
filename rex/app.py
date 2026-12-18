@@ -28,6 +28,7 @@ from .documents import (
     structural_overview,
     summarise_document,
 )
+from .documents import convert_document as convert_inert_document
 from .documents import create_document as build_document
 from .google_readonly import google_readonly_plan
 from .integration_factory import create_integration, integration_factory_catalog
@@ -316,6 +317,17 @@ class DocumentCreateIn(BaseModel):
     mime: str | None = Field(default=None, max_length=100)
     format: str | None = Field(default=None, max_length=30)
     content_encoding: str = Field(default="utf8", pattern="^(utf8|base64)$")
+    retain_extracted_text: bool = False
+    retention_seconds: int | None = Field(
+        default=DEFAULT_FILE_RETENTION_SECONDS, ge=1, le=MAX_FILE_RETENTION_SECONDS
+    )
+    model_config = {"extra": "forbid"}
+
+
+class DocumentConvertIn(BaseModel):
+    file_id: str = Field(min_length=1, max_length=180)
+    target_format: str = Field(min_length=1, max_length=30)
+    output_name: str | None = Field(default=None, max_length=180)
     retain_extracted_text: bool = False
     retention_seconds: int | None = Field(
         default=DEFAULT_FILE_RETENTION_SECONDS, ge=1, le=MAX_FILE_RETENTION_SECONDS
@@ -1550,6 +1562,41 @@ def create_app(
         else:
             counts = store.restore_data(context.user_id, payload.data, clock())
         return {"ok": True, "restored": counts, "live": False}
+
+    @router.post("/api/documents/convert", status_code=201)
+    def convert_stored_document(
+        payload: DocumentConvertIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        source = store.get_file(context.user_id, payload.file_id, clock())
+        if source is None:
+            raise HTTPException(status_code=404, detail="source file not found")
+        converted = convert_inert_document(
+            source["name"], source["mime"], source["content"], payload.target_format,
+            content_encoding=source.get("content_encoding") or "utf8",
+            output_name=payload.output_name,
+        )
+        row = _save_inert_document(
+            store, context.user_id, converted["name"], converted["mime"], converted,
+            clock(), payload.retain_extracted_text, payload.retention_seconds,
+        )
+        store.record_event(
+            context.user_id, "document.converted",
+            {"source_file_id": source["id"], "file_id": row["id"],
+             "source_sha256": source["sha256"], "target_format": row["format"]}, clock(),
+        )
+        return {
+            "item": {key: value for key, value in row.items() if key != "content"},
+            "source": {"file_id": source["id"], "sha256": source["sha256"]},
+            "conversion": {
+                "method": converted["conversion_method"],
+                "semantic_preservation": converted["semantic_preservation"],
+            },
+            "retention": {
+                "retain_extracted_text": row["retain_extracted_text"],
+                "retention_expires_at": row["retention_expires_at"],
+            },
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
 
     @router.post("/api/documents/create", status_code=201)
     def create_inert_document(

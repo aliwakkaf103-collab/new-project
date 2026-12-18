@@ -140,6 +140,19 @@ Evidence: the focused creation/document/portability/security set passed **27 tes
 
 Limits: creation is not a word-processor or office/PDF generator. Raw files retain the existing per-user count/byte limits and are deleted only explicitly; expiry applies only to optional derived text. OCR, semantic indexing, multipart upload, and production malware/quarantine review remain unimplemented.
 
+## Completed batch C2: deterministic safe text conversion
+
+Implemented and tested together:
+
+1. Added bounded conversion among inert text, Markdown, CSV, and JSON using local standard-library parsers/serializers only.
+2. Text/Markdown conversion is line-oriented, CSV conversion preserves rows, and JSON is handled as data with Arabic text preserved. CSV output uses deterministic quoting and line endings.
+3. Binary office/PDF sources, unsupported target formats, malformed input, ambiguous JSON-to-CSV shapes, and outputs above 1 MiB are rejected. No model, external converter, upload, macro, or code execution is involved.
+4. `POST /api/documents/convert` requires an owned source file, creates a separate inert output file, supports the same optional retention controls as C1, and leaves the source unchanged.
+
+Evidence: the focused creation/conversion/document/portability/security set passed **30 tests**; the complete Rex suite passed **216 tests**; the full repository run passed **1603 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: conversion is structural, not semantic; semantic preservation is explicitly `not_assessed`. JSON-to-CSV accepts only arrays of rows/objects or the converter's row envelope. Office/PDF conversion, translation, OCR, and external upload remain unimplemented.
+
 ## Completed batch: task and reminder lifecycle (schema v6)
 
 Implemented and focused-tested together:
@@ -242,7 +255,7 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 - OCR for image-only/scanned PDFs, semantic/vector ranking, folder sharing, and a persistent encrypted search index are not implemented. Search extracts from the owned source on demand. SQLite/JSON storage is plaintext by default; optional SQLCipher/AES-256-GCM requires an explicit high-entropy environment key and offline migration for an existing database, and legacy plaintext backups are not retroactively encrypted.
 - Multipart upload endpoints and production malware scanning/quarantine review remain outside the bounded JSON/base64 intake path. C1 adds optional expiring extracted-text retention; raw source files remain until explicit deletion.
 - Summary focus/output-language controls and translation are not implemented; contradiction detection is a conservative numeric-label heuristic, not a general semantic entailment check.
-- C1 editable creation (CAP-A-038) is complete for bounded text formats. Safe conversion (CAP-A-039) and document comparison (CAP-A-040) remain later C boundaries.
+- C1 editable creation (CAP-A-038) and C2 bounded text conversion (CAP-A-039) are complete. Document comparison (CAP-A-040) remains the next C boundary; binary/office/PDF conversion is intentionally unsupported.
 
 ### D — Conversation and personalization
 

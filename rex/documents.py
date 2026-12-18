@@ -53,6 +53,7 @@ OVERVIEW_KEYS = (
 )
 MAX_FILE_BYTES = 5 * 1024 * 1024
 MAX_CREATED_DOCUMENT_BYTES = 1024 * 1024
+MAX_CONVERTED_DOCUMENT_BYTES = 1024 * 1024
 DEFAULT_FILE_RETENTION_SECONDS = 7 * 24 * 60 * 60
 MAX_FILE_RETENTION_SECONDS = 365 * 24 * 60 * 60
 MAX_RETAINED_EXTRACTED_CHARS = 200_000
@@ -516,6 +517,7 @@ def create_document(
     result = {key: value for key, value in prepared.items() if not key.startswith("_")}
     result.update({
         "source_file_id": None,
+        "name": name,
         "mime": resolved_mime,
         "editable": True,
         "mode": "local_mock",
@@ -523,6 +525,129 @@ def create_document(
         "data_only": True,
         "instructions_executed": False,
         "warnings": [],
+    })
+    return result
+
+
+def _conversion_rows(value: Any) -> list[list[Any]]:
+    """Return only JSON shapes that have an unambiguous CSV representation."""
+    if isinstance(value, dict) and isinstance(value.get("rows"), list):
+        value = value["rows"]
+    if not isinstance(value, list) or not value:
+        raise DocumentError("JSON-to-CSV conversion needs an array of rows", "conversion_unsupported")
+    if all(isinstance(row, dict) for row in value):
+        headers: list[str] = []
+        for row in value:
+            for key in row:
+                if not isinstance(key, str):
+                    raise DocumentError("JSON object keys must be strings", "conversion_unsupported")
+                if key not in headers:
+                    headers.append(key)
+        return [headers] + [
+            [_csv_cell(row.get(header)) for header in headers] for row in value
+        ]
+    if all(isinstance(row, list) for row in value):
+        return [[_csv_cell(cell) for cell in row] for row in value]
+    if all(not isinstance(row, (dict, list)) for row in value):
+        return [["value"]] + [[_csv_cell(row)] for row in value]
+    raise DocumentError("JSON-to-CSV conversion needs consistent rows", "conversion_unsupported")
+
+
+def _csv_cell(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _converted_text(value: Any, source_format: str, target_format: str, content: str) -> str:
+    if source_format in {"text", "markdown"} and target_format in {"text", "markdown"}:
+        return content
+    if target_format == "json":
+        if source_format in {"text", "markdown"}:
+            value = {
+                "lines": [
+                    {"line": index, "text": line}
+                    for index, line in enumerate(content.splitlines(), start=1)
+                ]
+            }
+        elif source_format == "csv":
+            value = {"rows": list(csv.reader(io.StringIO(content)))}
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    if target_format == "csv":
+        if source_format == "csv":
+            rows = list(csv.reader(io.StringIO(content)))
+        elif source_format == "json":
+            rows = _conversion_rows(value)
+        else:
+            rows = [["line", "text"]] + [
+                [str(index), line] for index, line in enumerate(content.splitlines(), start=1)
+            ]
+        output = io.StringIO(newline="")
+        writer = csv.writer(output, lineterminator="\n")
+        writer.writerows(rows)
+        return output.getvalue()
+    if source_format == "csv":
+        return "\n".join(
+            f"row {index}: " + " | ".join(row)
+            for index, row in enumerate(csv.reader(io.StringIO(content)), start=1)
+        )
+    return json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
+
+
+def convert_document(
+    name: str, mime: str, content: str | bytes, target_format: str, *,
+    content_encoding: str = "utf8", output_name: str | None = None,
+) -> dict[str, Any]:
+    """Convert bounded inert text formats without running document content.
+
+    Text/Markdown conversion is line-oriented, CSV uses its rows, and JSON is
+    treated as data. Binary office/PDF formats and ambiguous JSON-to-CSV shapes
+    are rejected rather than silently losing structure.
+    """
+    if target_format not in EDITABLE_FORMATS:
+        raise DocumentError("target format is not supported", "conversion_unsupported")
+    prepared = _prepare(name, mime, content, content_encoding)
+    source_format = prepared["format"]
+    if source_format not in EDITABLE_FORMATS:
+        raise DocumentError("binary document conversion is not supported", "conversion_unsupported")
+    source_content = prepared["content"]
+    if source_format == "json":
+        try:
+            value = json.loads(source_content)
+            _json_depth(value)
+        except (json.JSONDecodeError, TypeError, DocumentError) as exc:
+            raise DocumentError("invalid JSON", "invalid_json") from exc
+    elif source_format == "csv":
+        try:
+            rows = list(csv.reader(io.StringIO(source_content)))
+        except csv.Error as exc:
+            raise DocumentError("invalid CSV", "invalid_csv") from exc
+        if len(rows) > MAX_ROWS or any(len(row) > MAX_COLUMNS for row in rows):
+            raise DocumentError("conversion row or column limit exceeded", "document_too_large")
+        value = rows
+    else:
+        value = source_content
+    converted = _converted_text(value, source_format, target_format, source_content)
+    if len(converted.encode("utf-8")) > MAX_CONVERTED_DOCUMENT_BYTES:
+        raise DocumentError("converted document exceeds the conversion limit", "file_too_large")
+    if output_name is None:
+        base = name.rsplit(".", 1)[0] if "." in name else name
+        output_name = base + FORMAT_EXTENSION[target_format]
+    result = create_document(
+        output_name, converted, format_name=target_format,
+        mime=FORMAT_MIME[target_format], content_encoding="utf8",
+    )
+    result.update({
+        "source_format": source_format,
+        "target_format": target_format,
+        "source_sha256": prepared["sha256"],
+        "conversion_method": "deterministic local data conversion; no model or external service",
+        "semantic_preservation": "not_assessed",
+        "warnings": list(result.get("warnings", [])),
     })
     return result
 
@@ -838,8 +963,8 @@ def summarise_document(
 
 __all__ = [
     "BINARY_FORMATS", "DocumentError", "EDITABLE_FORMATS", "MAX_FILE_BYTES",
-    "MAX_CREATED_DOCUMENT_BYTES", "DEFAULT_FILE_RETENTION_SECONDS",
+    "MAX_CREATED_DOCUMENT_BYTES", "MAX_CONVERTED_DOCUMENT_BYTES", "DEFAULT_FILE_RETENTION_SECONDS",
     "MAX_FILE_RETENTION_SECONDS", "MAX_RETAINED_EXTRACTED_CHARS", "SUPPORTED_MIME",
-    "analyse_document", "create_document", "document_format", "extract_document",
+    "analyse_document", "convert_document", "create_document", "document_format", "extract_document",
     "prepare_document", "search_segments", "structural_overview", "summarise_document",
 ]
