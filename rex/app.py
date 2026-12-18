@@ -9,7 +9,7 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -75,6 +75,12 @@ from .store import (
     Store,
     StoreError,
     TaskError,
+)
+from .telegram import (
+    TelegramPreparationError,
+    simulate_update_decisions,
+    telegram_command_catalog,
+    telegram_mention_rules,
 )
 from .tools import (
     READ_ONLY_TOOLS,
@@ -455,6 +461,26 @@ class SyrianTranscriptIn(BaseModel):
 class SyrianTranscriptCorrectIn(BaseModel):
     text: str = Field(max_length=MAX_TRANSCRIPT_CHARACTERS)
     corrected_text: str = Field(max_length=MAX_TRANSCRIPT_CHARACTERS)
+    model_config = {"extra": "forbid"}
+
+
+class TelegramSimulatedUpdate(BaseModel):
+    update_id: int
+    chat_id: str = Field(max_length=100)
+    message_id: str = Field(max_length=100)
+    chat_type: Literal["group", "private"]
+    sender_id: str = Field(max_length=100)
+    text: str = Field(max_length=500)
+    consented: bool
+    mentions_bot: bool = False
+    reply_to_bot: bool = False
+    command_addressed_to_bot: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class TelegramSimulationIn(BaseModel):
+    updates: list[TelegramSimulatedUpdate] = Field(max_length=50)
+    bot_user_id: str = Field(default="synthetic-bot", max_length=100)
     model_config = {"extra": "forbid"}
 
 
@@ -1611,6 +1637,34 @@ def create_app(
         _context: AuthContext = Depends(current_user),
     ) -> dict[str, Any]:
         return telegram_readiness()
+
+    @router.get("/api/channels/telegram/commands")
+    def telegram_commands(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Prepared bot command catalog; nothing is wired, looked up, or sent."""
+        return telegram_command_catalog()
+
+    @router.get("/api/channels/telegram/mentions")
+    def telegram_mentions(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Directed-mention rules; prepared policy only, no live bot."""
+        return telegram_mention_rules()
+
+    @router.post("/api/channels/telegram/simulate-updates")
+    def telegram_simulate_updates(
+        payload: TelegramSimulationIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Local decision labels for a synthetic update stream; sends nothing."""
+        try:
+            return simulate_update_decisions(
+                [update.model_dump() for update in payload.updates],
+                bot_user_id=payload.bot_user_id,
+            )
+        except TelegramPreparationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.get("/api/channels/whatsapp/readiness")
     def whatsapp_channel_readiness(

@@ -578,3 +578,61 @@ coordinates merges; activation remains gated on Ali's explicit approval.
 - Factory proposals reuse the existing owner-scoped approval store. `POST /api/integrations/factory/proposals` creates a pending, exact-payload proposal; approval is a separate CSRF-protected human action; execution requires the approved status and exact payload, consumes the approval once, and returns only validated synthetic fixture data. Owner isolation, payload tampering, replay, unknown providers/scenarios, unsafe adapter metadata, and the generic approval execution route are covered by regressions.
 - Evidence on 2026-12-18 UTC: the complete Rex suite passed **265 tests in 38.11s**; the full repository run passed **1652 tests, 10 skipped, 16 deselected, 30 warnings in 130.08s**. Ruff, Bandit, Python compilation, Node syntax checks, and `git diff --check` passed. Full-run log: `/tmp/specialist-factory-rebased-final.log`.
 - Limits: this is deterministic local review and simulated fixture-fetch evidence only. No live provider/model/notification call, external delivery, real account connection, measured specialist quality, deployment, or merge was performed.
+
+## Completed batch: deepened disabled Telegram preparation (command catalog, directed-mention rules, loop/duplicate evidence, consent and activation blockers)
+
+Extends the disabled Telegram surface with prepared manifests and a local
+decision simulator. Simulation only: no token lookup, no network, no sending —
+every outcome is a decision label with `messages_sent: 0`.
+
+- **Bot command catalog** (`GET /api/channels/telegram/commands`): four
+  proposed commands (`/start`, `/stop`, `/help`, `/status`), each
+  `prepared_not_wired` with `requires_live_bot: true`, `network_enabled:
+  false`, `sending: false`, and planned behavior that explicitly states no
+  message is sent; `/start` and `/stop` carry consent effects (record/revoke
+  intent for a per-chat consent flow that is not stored). Group addressing
+  requires `/command@botname`. Blockers: activation approval, token lookup
+  disabled until approval, consent flow proven before any response or send.
+- **Directed-mention rules** (`GET /api/channels/telegram/mentions`): groups
+  respond only on explicit @bot mention, a direct reply to the bot, or an
+  addressed `/command@botname`; ambient group messages, replies to other
+  members, unmentioned forwards, self-authored messages (loop guard), and
+  already-handled (chat, message) pairs (duplicate guard) are ignored.
+  Private chats require per-chat consent. Rules are prepared policy only —
+  no live bot enforces them.
+- **Duplicate/loop prevention evidence**
+  (`POST /api/channels/telegram/simulate-updates`): a strict, bounded
+  synthetic update stream (≤50 updates, bounded fields, unknown fields and
+  bad types rejected with 422) is run through the prepared rules in order —
+  loop guard (self-authored), duplicate guard on the (chat, message) pair,
+  per-chat consent, directed-mention gate — returning per-update
+  `would_respond`/`ignored` decisions with reasons, counts by reason,
+  `duplicate_ignored`, `loop_ignored`, and `messages_sent: 0`. The same
+  stream yields byte-identical decisions (deterministic). A decision label is
+  explicitly not a send.
+- **Consent and activation blockers**: readiness gained a consent policy
+  (`required: true`, `granted: false`, `status: not_requested`,
+  `scope: per_chat_opt_in_before_any_response_or_send`, `revocable: true`,
+  `stored: false` — no consent record exists and the simulation fails closed
+  without an explicit consented flag) and three added activation blockers
+  (token lookup stays disabled until approval; per-chat consent flow proven
+  before any response or send; directed-mention, duplicate, and loop
+  prevention evidence recorded before group use), alongside the original
+  owner-approval, bot-registration, and CHAN-Z02 isolation blockers. The
+  existing blocked capabilities (send/delete/publish/account-link) are
+  unchanged, and there is deliberately no send route.
+
+Evidence (local Python 3.11 venv, `tests/test_rex_*.py` glob):
+- targeted `tests/test_rex_telegram.py` + `tests/test_rex_channels.py`: **8 passed / 0.80s** (6 new Telegram regression tests + 2 existing channel tests unchanged);
+- Rex suite `tests/test_rex_*.py`: **276 passed / 35.09s** (270 at the previous batch + 6 new);
+- full repository `pytest -q`: **1663 passed, 10 skipped, 16 deselected, 0 failed / 122.01s** (1657 at the previous batch + 6);
+- ruff check clean, bandit on `rex/telegram.py` clean, `py_compile` clean, `git diff --check` clean.
+
+Not done here (honest limits): no bot token is read (the env name is declared
+only), no network request, no message sent, and no command handler is wired to
+a real bot — the catalog and rules are prepared policies, and the simulator's
+`would_respond` is a local label under those policies, not delivery evidence.
+Per-chat consent exists as a fail-closed policy block, not a stored record.
+Group-visibility and identity isolation (CHAN-Z02) remain unproven until an
+explicitly approved test-bot batch. Instinct coordinates merges; activation
+remains gated on Ali's explicit approval.
