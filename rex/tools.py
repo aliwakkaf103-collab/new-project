@@ -32,7 +32,7 @@ READ_ONLY_TOOLS = {
     "task.detail", "goal.detail", "memory.detail", "file.detail",
     "notification.detail", "approval.detail", "brief.outbox",
     "longtask.history", "memory.derivatives", "followup.local",
-    "upcoming.local", "conversation.history",
+    "upcoming.local", "calendar.list", "conversation.history",
     "conversation.search", "data.summary", "memory.review",
 }
 WRITE_TOOLS = {
@@ -180,6 +180,10 @@ TOOL_DEFINITIONS = {
     "upcoming.local": {
         "title": "عرض القادم المحلي", "kind": "read",
         "description": "عرض المهام والتذكيرات المحلية المملوكة القادمة وأهداف نشطة موعدها ضمن نافذة أيام محدودة (عنوان وحالة وموعد) دون معرّفات داخلية؛ قراءة فقط لا تنفّذ ولا ترسل شيئًا.",
+    },
+    "calendar.list": {
+        "title": "عرض أحداث التقويم المحلي", "kind": "read",
+        "description": "عرض أحداث تقويم المستخدم المحلية المؤكدة ضمن نافذة أيام محدودة (عنوان وبداية/نهاية ومكان مقصوص) بحد أقصى محدود ودون معرّفات أو وصف؛ قراءة فقط لا تنشئ ولا تعدّل ولا تلغي حدثًا ولا مزامنة خارجية.",
     },
     "conversation.history": {
         "title": "عرض تاريخ المحادثة المحفوظ", "kind": "read",
@@ -738,6 +742,15 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         # The model can never name a user or turn this into a send.
         if not set(arguments) <= {"days", "limit"}:
             raise ToolError("invalid upcoming.local arguments")
+        return {
+            "days": _integer(arguments.get("days", 7), "days", 1, 90),
+            "limit": _integer(arguments.get("limit", 20), "limit", 1, 50),
+        }
+    if tool == "calendar.list":
+        # Read-only local calendar window: bounded days + limit only.
+        # The model can never name a user, a provider, or an event id.
+        if not set(arguments) <= {"days", "limit"}:
+            raise ToolError("invalid calendar.list arguments")
         return {
             "days": _integer(arguments.get("days", 7), "days", 1, 90),
             "limit": _integer(arguments.get("limit", 20), "limit", 1, 50),
@@ -2765,6 +2778,46 @@ def execute_local_tool(
             "truncated": (len(tasks) > args["limit"]
                           or len(reminders) > args["limit"]
                           or len(goals) > args["limit"]),
+            "live": False,
+            "external_delivery": False,
+            "citation_scope": "owner_only",
+        }
+    elif tool == "calendar.list":
+        # Owner-scoped confirmed local events overlapping the window
+        # (an event already running counts); project title/times/
+        # truncated location only -- raw rows carry ids, user_id and
+        # descriptions that never leave through this read. Local
+        # calendar only: no provider sync, invite, or delivery.
+        data = store.list_calendar_events(
+            user_id, start_at=now, end_at=now + args["days"] * 86400,
+            now=now)
+        rows = data.get("items") or []
+        def _event(r):
+            title = r.get("title")
+            location = r.get("location")
+            return {
+                "title": title[:200] if isinstance(title, str) else None,
+                "title_truncated": isinstance(title, str)
+                                   and len(title) > 200,
+                "start_at": r.get("start_at"),
+                "end_at": r.get("end_at"),
+                "start_local": r.get("start_local"),
+                "end_local": r.get("end_local"),
+                "timezone": r.get("timezone"),
+                "location": location[:200]
+                            if isinstance(location, str) and location
+                            else None,
+                "location_truncated": isinstance(location, str)
+                                      and len(location) > 200,
+                "status": r.get("status"),
+            }
+        result = {
+            "window": {"start_at": data.get("start_at"),
+                       "end_at": data.get("end_at"),
+                       "days": args["days"]},
+            "items": [_event(r) for r in rows[:args["limit"]]],
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
             "live": False,
             "external_delivery": False,
             "citation_scope": "owner_only",
