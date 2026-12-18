@@ -229,6 +229,31 @@ def test_account_deletion_previews_and_removes_all_derived_rows(tmp_path):
     assert len(store.list_people(second["id"])) == 1
 
 
+def test_account_deletion_covers_goal_and_long_task_history(tmp_path):
+    store = Store(tmp_path / "delete-history.db")
+    first = store.create_user("history-first", "synthetic-password", now=NOW)
+    second = store.create_user("history-second", "synthetic-password", now=NOW)
+    for user in (first, second):
+        goal = store.create_goal(user["id"], "هدف", now=NOW + 1)
+        store.create_long_task(user["id"], "شغل طويل", ["خطوة"], now=NOW + 1)
+        with store.lock, store.db:
+            store.db.execute(
+                "INSERT INTO goal_history(user_id,goal_id,action,created_at) VALUES(?,?,?,?)",
+                (user["id"], goal["id"], "updated", NOW + 2),
+            )
+    preview = store.preview_account_deletion(first["id"])
+    assert preview["tables"]["goal_history"] >= 1
+    assert preview["tables"]["long_task_history"] >= 1
+    result = store.delete_user(first["id"], NOW + 3, confirm=True)
+    assert result["remaining_rows"] == 0
+    for table in ("goal_history", "long_task_history"):
+        rows = store.db.execute(
+            f"SELECT user_id FROM {table}"
+        ).fetchall()
+        assert rows and {row["user_id"] for row in rows} == {second["id"]}
+    assert store.preview_account_deletion(second["id"])["tables"]["goal_history"] >= 1
+
+
 def test_account_deletion_api_requires_confirmation_and_clears_session(tmp_path):
     app = create_app(tmp_path, clock=lambda: NOW)
     with TestClient(app) as client:
