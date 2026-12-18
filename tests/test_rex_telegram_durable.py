@@ -79,6 +79,13 @@ def test_consent_row_validates_owner_binding_and_state():
         telegram_consent_row("synthetic-chat", "owner-1", "opted_in", now=True)
     with pytest.raises(TelegramPreparationError):
         telegram_consent_row("synthetic-chat", "owner-1", "opted_in", now="now")
+    # Padded and control-character ids are invalid identifiers, not variants.
+    with pytest.raises(TelegramPreparationError):
+        telegram_consent_row(" synthetic-chat", "owner-1", "opted_in", now=NOW)
+    with pytest.raises(TelegramPreparationError):
+        telegram_consent_row("synthetic-chat", "owner-1 ", "opted_in", now=NOW)
+    with pytest.raises(TelegramPreparationError):
+        telegram_consent_row("synthetic\u0001chat", "owner-1", "opted_in", now=NOW)
 
 
 def test_stop_propagation_revokes_suppresses_and_sends_nothing():
@@ -161,6 +168,18 @@ def test_stop_propagation_revokes_suppresses_and_sends_nothing():
         telegram_stop_propagation(
             chat_id="synthetic-chat", owner_user_id="owner-1",
             sender_user_id="owner-1",
+            pending_message_ids=[" synthetic-msg-1 "], now=NOW,
+        )
+    with pytest.raises(TelegramPreparationError):
+        telegram_stop_propagation(
+            chat_id="synthetic-chat", owner_user_id="owner-1",
+            sender_user_id="owner-1",
+            pending_message_ids=["synthetic\u0001msg"], now=NOW,
+        )
+    with pytest.raises(TelegramPreparationError):
+        telegram_stop_propagation(
+            chat_id="synthetic-chat", owner_user_id="owner-1",
+            sender_user_id="owner-1",
             pending_message_ids=["synthetic-msg"] * 51, now=NOW,
         )
     with pytest.raises(TelegramPreparationError):
@@ -229,6 +248,72 @@ def test_duplicate_guard_skips_replays_and_never_double_writes():
             owner_user_id="owner-1",
             events=[{"event_id": "synthetic-u1", "kind": "opt_in"}] * 51,
         )
+    # The ledger always partitions its inputs: nothing is processed twice,
+    # nothing valid is dropped, and every event lands in exactly one bucket.
+    assert (
+        guard["processed"] + guard["skipped_duplicates"] + guard["rejected_invalid"]
+        == guard["events_total"]
+    )
+    assert len(guard["ledger"]) == guard["events_total"]
+
+
+def test_duplicate_guard_rejects_invalid_event_identifiers():
+    """Regression: whitespace/control-character ids must never be processed.
+
+    A padded variant like " synthetic-u1 " must neither count as a unique
+    event (inflating consent writes) nor poison the dedup set so the clean
+    id is later mistaken for a duplicate — the ledger evidence has to stay
+    consistent with the identifier rules.
+    """
+    guard = telegram_duplicate_guard(
+        owner_user_id="owner-1",
+        events=[
+            {"event_id": "synthetic-u1", "kind": "opt_in"},          # clean
+            {"event_id": "   ", "kind": "opt_in"},                   # blank
+            {"event_id": " synthetic-u1 ", "kind": "opt_in"},        # padded
+            {"event_id": "synthetic-u1", "kind": "opt_in"},          # clean replay
+            {"event_id": "synthetic\u0001u2", "kind": "stop"},       # control char
+            {"event_id": 123, "kind": "opt_in"},                     # non-string
+            {"event_id": "", "kind": "opt_in"},                      # empty
+        ],
+    )
+    assert guard["events_total"] == 7
+    assert guard["processed"] == 1
+    assert guard["skipped_duplicates"] == 1
+    assert guard["rejected_invalid"] == 5
+    assert guard["consent_writes_designed"] == 1
+    assert guard["duplicate_writes_suppressed"] == 1
+    # Partition invariant: every event lands in exactly one bucket.
+    assert (
+        guard["processed"] + guard["skipped_duplicates"] + guard["rejected_invalid"]
+        == guard["events_total"]
+    )
+    assert len(guard["ledger"]) == guard["events_total"]
+
+    # Only the clean id is processed; every invalid id is rejected in-ledger
+    # with zero consent writes and never enters the dedup set.
+    actions = [entry["action"] for entry in guard["ledger"]]
+    assert actions == [
+        "processed",
+        "rejected_invalid",
+        "rejected_invalid",
+        "skipped_duplicate",
+        "rejected_invalid",
+        "rejected_invalid",
+        "rejected_invalid",
+    ]
+    writes = [entry["consent_write"] for entry in guard["ledger"]]
+    assert writes == [1, 0, 0, 0, 0, 0, 0]
+    id_reason = guard["ledger"][1]["reason"]
+    assert "whitespace-free" in id_reason
+    assert "control-character-free" in id_reason
+    for index in (1, 2, 4, 5, 6):
+        assert guard["ledger"][index]["event_id"] is None
+        assert guard["ledger"][index]["consent_write"] == 0
+    # The padded variant did not poison the dedup set: the clean replay is
+    # recognized as the duplicate of the clean original.
+    assert guard["ledger"][3]["event_id"] == "synthetic-u1"
+    assert guard["ledger"][3]["action"] == "skipped_duplicate"
     # Missing/oversized event ids are rejected inside the ledger, not processed.
     mixed = telegram_duplicate_guard(
         owner_user_id="owner-1",
@@ -363,6 +448,8 @@ def test_telegram_consent_api_is_authenticated_and_sends_nothing(monkeypatch):
                     {"event_id": "synthetic-u1", "kind": "opt_in"},
                     {"event_id": "synthetic-u1", "kind": "opt_in"},
                     {"event_id": "synthetic-u2", "kind": "publish"},
+                    {"event_id": "   ", "kind": "opt_in"},
+                    {"event_id": " synthetic-u1 ", "kind": "opt_in"},
                 ],
             },
         )
@@ -370,7 +457,14 @@ def test_telegram_consent_api_is_authenticated_and_sends_nothing(monkeypatch):
         guard_body = guard.json()
         assert guard_body["processed"] == 1
         assert guard_body["skipped_duplicates"] == 1
-        assert guard_body["rejected_invalid"] == 1
+        assert guard_body["rejected_invalid"] == 3
+        assert guard_body["consent_writes_designed"] == 1
+        assert (
+            guard_body["processed"]
+            + guard_body["skipped_duplicates"]
+            + guard_body["rejected_invalid"]
+            == guard_body["events_total"]
+        )
         assert guard_body["consent_rows_written"] == 0
         assert guard_body["messages_sent"] == 0
 

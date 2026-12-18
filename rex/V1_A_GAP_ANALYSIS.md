@@ -878,7 +878,9 @@ evidence with counters pinned to zero.
   `INSERT ... ON CONFLICT DO NOTHING`. Command mapping: `/start`→`opted_in`,
   `/stop`→`opted_out` (both previously documented as "not stored"; this is
   the storage design). `telegram_consent_row` validates chat/owner ids
-  (bounded, non-blank), allowlisted states (`opted_in`, `opted_out`,
+  (bounded, whitespace-free, control-character-free — one shared
+  `_is_valid_id` rule, also enforced by the ledger), allowlisted states
+  (`opted_in`, `opted_out`,
   `pending_opt_in`), and finite timestamps — every failure raises
   `TelegramPreparationError` (422 via the route). Everything
   `designed_not_applied`, `durable_records_written: 0`.
@@ -899,8 +901,12 @@ evidence with counters pinned to zero.
   exactly one designed consent write, replays are skipped
   (`duplicate_writes_suppressed`, ledger reason
   "update_id already in telegram_processed_updates"), unknown event kinds
-  are rejected without processing, and malformed entries (missing/oversized
-  ids) are rejected in-ledger with `consent_write: 0`. Hardening notes state
+  are rejected without processing, and malformed entries (missing, blank,
+  whitespace-padded, control-character, or oversized
+  ids) are rejected in-ledger with `consent_write: 0` — a padded variant
+  like `" synthetic-u1 "` can neither count as a unique event nor poison
+  the dedup set, so `processed + skipped_duplicates + rejected_invalid ==
+  events_total` always partitions the ledger. Hardening notes state
   the delta vs the per-simulation in-memory set in
   `simulate_update_decisions`: persistence behind primary keys, restart- and
   worker-safe double-processing impossibility, no second consent write for a
@@ -917,15 +923,17 @@ evidence with counters pinned to zero.
   response).
 
 Evidence (local Python 3.11 venv, `tests/test_rex_*.py` glob):
-- targeted `tests/test_rex_telegram_durable.py`: **6 passed / 0.59s** (store
-  design DDL/PKs, row validation, /stop chain + owner mismatch + bounds,
-  duplicate ledger + hardening claims, combined evidence determinism,
-  authenticated API with 401/403/422, token never echoed, existing
-  simulate-updates unchanged, no generic send route);
-- Rex suite `tests/test_rex_*.py`: **327 passed / 39.54s** (321 at baseline
-  after PR #24 + 6 new);
-- full repository `pytest -q`: **1714 passed, 10 skipped, 16 deselected,
-  0 failed / 128.39s**;
+- targeted `tests/test_rex_telegram_durable.py`: **7 passed / 0.84s** (store
+  design DDL/PKs, row validation incl. padded/control-char ids, /stop chain
+  + owner mismatch + bounds, duplicate ledger + hardening claims,
+  invalid-identifier ledger regression (blank/padded/control/non-string
+  ids rejected in-ledger with the partition invariant), combined evidence
+  determinism, authenticated API with 401/403/422, token never echoed,
+  existing simulate-updates unchanged, no generic send route);
+- Rex suite `tests/test_rex_*.py`: **346 passed / 42.45s** (345 at merge
+  baseline after PR #25 + 1 new regression);
+- full repository `pytest -q`: **1733 passed, 10 skipped, 16 deselected,
+  0 failed / 132.18s**;
 - ruff check clean, bandit over `rex/` 0 issues (4 false-positive B105
   `token_read` keys annotated `# nosec B105`, matching the existing
   convention in `channels.py`/`whatsapp.py`), `py_compile` clean,

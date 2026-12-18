@@ -60,13 +60,26 @@ _CONSENT_NON_ACTIONS = (
 )
 
 
+def _is_valid_id(value: Any) -> bool:
+    """Single source of truth for identifier validity across this module.
+
+    An id must be a bounded, non-blank string with no leading/trailing
+    whitespace (so padded variants cannot process as distinct events or
+    poison the dedup set) and no control characters.
+    """
+    if not isinstance(value, str) or not 1 <= len(value) <= TELEGRAM_CONSENT_MAX_ID_LENGTH:
+        return False
+    if not value.strip() or value != value.strip():
+        return False
+    return not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
 def _require_id(value: Any, field: str) -> str:
-    if (
-        not isinstance(value, str)
-        or not 1 <= len(value) <= TELEGRAM_CONSENT_MAX_ID_LENGTH
-        or not value.strip()
-    ):
-        raise TelegramPreparationError(f"{field} must be a bounded non-empty string")
+    if not _is_valid_id(value):
+        raise TelegramPreparationError(
+            f"{field} must be a bounded, whitespace-free, "
+            "control-character-free non-empty string"
+        )
     return value
 
 
@@ -230,10 +243,14 @@ def telegram_duplicate_guard(
             raise TelegramPreparationError("each event must be an object")
         event_id = raw.get("event_id")
         kind = raw.get("kind")
-        if not isinstance(event_id, str) or not 1 <= len(event_id) <= TELEGRAM_CONSENT_MAX_ID_LENGTH:
+        if not _is_valid_id(event_id):
             ledger.append({
                 "event_id": None, "kind": kind, "action": "rejected_invalid",
-                "consent_write": 0, "reason": "event_id must be a bounded string",
+                "consent_write": 0,
+                "reason": (
+                    "event_id must be a bounded, whitespace-free, "
+                    "control-character-free string"
+                ),
             })
             rejected_invalid += 1
             continue
