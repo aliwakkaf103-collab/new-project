@@ -131,13 +131,13 @@ Limits: digest grouping is per notification and in-app only; no external channel
 
 Implemented and tested together:
 
-1. Derived read-only missed-promise items from overdue pending/fired task occurrences, joining their existing reminders without duplicating a task and its notification. Occurrence keys provide stable per-occurrence IDs across reminder snooze and recurrence.
-2. Added the additive v7 `missed_promise_states` table. It stores only owner, task/occurrence identity, and local acknowledgement/snooze timestamps; it does not store task completion or notification delivery state.
+1. Derived read-only missed-promise items from overdue pending/fired task occurrences, joining their existing reminders without duplicating a task and its notification. Occurrence keys provide stable per-occurrence IDs across reminder snooze and recurrence; due-time binding makes rescheduling invalidate the old acknowledgement/snooze decision.
+2. Added the additive v7 `missed_promise_states` table with owner, task/occurrence identity, due-time binding, and local acknowledgement/snooze timestamps. It does not store task completion or notification delivery state. The per-owner 1,000-state cap is shared by writes, export, and restore; writes reaching the cap prune resolved, rescheduled, and expired-snooze rows, and over-cap legacy exports fail closed rather than emitting an unrestorable backup.
 3. Added owner-scoped acknowledgement and bounded snooze transitions using 5, 15, 30, or 60 minutes. Acknowledgement suppresses only the local prompt, and snooze defers only that prompt. Neither action completes/reschedules a task, reads/snoozes its notification, or performs external delivery.
-4. Integrated visible prompts into the read-only proactive brief and follow-up counts while retaining the existing brief kinds and 20-item cap. Added authenticated, CSRF-protected local list/acknowledge/snooze routes without repurposing consent-based `/api/promises` CRUD.
-5. Added validated backup/restore with fresh task/occurrence ID remapping, legacy-backup compatibility, additive v7 migration coverage, and account-deletion enumeration/cascade coverage.
+4. Added bounded list pages with total counts and indexed single-occurrence action lookup. The proactive brief fetches only visible prompts and fairly interleaves missed, goal, and paused-task groups within its 20-item cap. Authenticated, CSRF-protected local list/acknowledge/snooze routes do not repurpose consent-based `/api/promises` CRUD.
+5. Added validated backup/restore with fresh task/occurrence ID remapping, legacy-backup compatibility, due-binding migration coverage, strict snooze/timestamp/extra-field validation, and account-deletion enumeration/cascade coverage.
 
-Evidence: the focused missed-promise regression set passed **7 tests**; the final complete repository run passed **1659 passed, 10 skipped, 16 deselected, 30 warnings in 132.48s**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. Full-run log: `/tmp/missed-promise-full-final.log`.
+Evidence: the focused missed-promise regression set passed **13 tests**; the final complete repository run passed **1665 passed, 10 skipped, 16 deselected, 30 warnings in 133.26s**. Ruff, Bandit, Python compilation, JavaScript syntax checks, query-plan inspection, and `git diff --check` passed. Full-run log: `/tmp/missed-promise-review-final.log`.
 
 Limits: this is a local prompt-state layer, not general conversation-promise tracking, external delivery, notification synchronization, or a substitute for explicit task completion/rescheduling. Brief digest/cap scheduling and production device/offline acceptance remain separate work.
 

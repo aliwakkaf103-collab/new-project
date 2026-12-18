@@ -49,7 +49,12 @@ from .integrations import (
     build_briefing,
     fetch_provider,
 )
-from .missed_promises import MISSED_PROMISE_SNOOZE_OPTIONS, MissedPromiseError
+from .missed_promises import (
+    DEFAULT_MISSED_PROMISE_LIST_LIMIT,
+    MAX_MISSED_PROMISE_LIST_ITEMS,
+    MISSED_PROMISE_SNOOZE_OPTIONS,
+    MissedPromiseError,
+)
 from .notifications import NotificationControlError
 from .personal import build_local_brief
 from .personalization import PersonalizationError
@@ -1062,13 +1067,30 @@ def create_app(
         }
 
     @router.get("/api/missed-promises")
-    def missed_promises(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
-        items = store.list_missed_promises(context.user_id, clock())
+    def missed_promises(
+        limit: int = Query(
+            default=DEFAULT_MISSED_PROMISE_LIST_LIMIT,
+            ge=1, le=MAX_MISSED_PROMISE_LIST_ITEMS,
+        ),
+        offset: int = Query(default=0, ge=0),
+        context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        now = clock()
+        page = store.missed_promise_page(
+            context.user_id, now, limit=limit, offset=offset
+        )
+        pending = store.missed_promise_page(
+            context.user_id, now, limit=1, visible_only=True
+        )
         return {
-            "items": items,
+            "items": page["items"],
+            "total": page["total"],
+            "limit": page["limit"],
+            "offset": page["offset"],
+            "has_more": page["has_more"],
             "counts": {
-                "total": len(items),
-                "pending": sum(item["prompt_visible"] for item in items),
+                "total": page["total"], "pending": pending["total"],
+                "returned": len(page["items"]),
             },
             "options": list(MISSED_PROMISE_SNOOZE_OPTIONS),
             "mode": "local_mock", "live": False,

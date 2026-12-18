@@ -79,17 +79,16 @@ def build_local_brief(store: Store, user_id: str, now: float | None = None) -> d
         _section("ملفاتي الأخيرة", file_items, "بيانات الملفات فقط؛ لم يُستخرج نص جديد لهذا الملخص."),
     ]
 
-    proactive: list[dict[str, Any]] = []
     # Occurrence-backed prompts replace the old independent task/reminder
-    # prompts, preventing one commitment from appearing twice.  Reading or
-    # snoozing a notification does not itself acknowledge the missed promise.
-    missed_items = [
-        item for item in store.list_missed_promises(user_id, now)
-        if item["prompt_visible"]
-    ]
-    for item in missed_items:
+    # prompts, preventing one commitment from appearing twice.  Fetch only
+    # visible prompts so acknowledged/snoozed rows do not consume page slots.
+    missed_page = store.missed_promise_page(
+        user_id, now, visible_only=True, limit=20
+    )
+    missed_proactive: list[dict[str, Any]] = []
+    for item in missed_page["items"]:
         legacy_kind = "reminder" if item["notification_id"] is not None else "overdue_task"
-        proactive.append({
+        missed_proactive.append({
             "kind": legacy_kind,
             "prompt_kind": "missed_promise",
             "missed_promise": True,
@@ -112,19 +111,38 @@ def build_local_brief(store: Store, user_id: str, now: float | None = None) -> d
             "data_only": True,
             "live": False,
         })
-    for row in goals:
-        if row["status"] == "active" and row["target_at"] is not None and row["target_at"] <= now + week:
-            proactive.append({
-                "kind": "goal_due", "reference_id": row["id"],
-                "text": f"هدف قريب: {row['title']} — حدّث تقدمه.",
-            })
-    for row in long_tasks:
-        if row["status"] == "paused":
-            proactive.append({
-                "kind": "paused_long_task", "reference_id": row["id"],
-                "text": f"مهمة طويلة متوقفة: {row['title']} — تقدر تستأنفها.",
-            })
-    proactive = proactive[:20]
+    goal_proactive = [
+        {
+            "kind": "goal_due", "reference_id": row["id"],
+            "text": f"هدف قريب: {row['title']} — حدّث تقدمه.",
+        }
+        for row in goals
+        if row["status"] == "active" and row["target_at"] is not None
+        and row["target_at"] <= now + week
+    ]
+    paused_proactive = [
+        {
+            "kind": "paused_long_task", "reference_id": row["id"],
+            "text": f"مهمة طويلة متوقفة: {row['title']} — تقدر تستأنفها.",
+        }
+        for row in long_tasks if row["status"] == "paused"
+    ]
+    # Round-robin the bounded groups so a large missed-promise backlog cannot
+    # starve goal or paused-task prompts from the established 20-item cap.
+    groups = (missed_proactive, goal_proactive, paused_proactive)
+    positions = [0, 0, 0]
+    proactive: list[dict[str, Any]] = []
+    while len(proactive) < 20:
+        added = False
+        for index, group in enumerate(groups):
+            if positions[index] < len(group):
+                proactive.append(group[positions[index]])
+                positions[index] += 1
+                added = True
+                if len(proactive) == 20:
+                    break
+        if not added:
+            break
     return {
         "mode": "local_mock",
         "live": False,

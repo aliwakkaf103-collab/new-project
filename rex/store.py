@@ -28,7 +28,11 @@ from .documents import (
     MAX_RETAINED_EXTRACTED_CHARS,
 )
 from .importer import ImportMixin
-from .missed_promises import MissedPromiseError, MissedPromiseMixin
+from .missed_promises import (
+    MAX_MISSED_PROMISE_STATES,
+    MissedPromiseError,
+    MissedPromiseMixin,
+)
 from .notifications import NotificationControlError, NotificationMixin
 from .personalization import PersonalizationError, PersonalizationMixin
 from .provenance import ProvenanceError, ProvenanceMixin
@@ -505,6 +509,8 @@ class Store(
                 );
                 CREATE INDEX IF NOT EXISTS task_occurrences_due
                     ON task_occurrences(task_id, status, due_at);
+                CREATE INDEX IF NOT EXISTS task_occurrences_occurrence
+                    ON task_occurrences(occurrence_key);
                 CREATE TABLE IF NOT EXISTS task_history(
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -640,6 +646,7 @@ class Store(
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                     task_id TEXT NOT NULL,
                     occurrence_key TEXT NOT NULL,
+                    due_at REAL,
                     acknowledged_at REAL,
                     snoozed_until REAL,
                     created_at REAL NOT NULL,
@@ -652,6 +659,12 @@ class Store(
                     ON missed_promise_states(user_id,occurrence_key);
                 """
             )
+            missed_promise_columns = {
+                row["name"]
+                for row in self.db.execute("PRAGMA table_info(missed_promise_states)").fetchall()
+            }
+            if "due_at" not in missed_promise_columns:
+                self.db.execute("ALTER TABLE missed_promise_states ADD COLUMN due_at REAL")
             file_metadata_columns = {
                 row["name"] for row in self.db.execute("PRAGMA table_info(file_metadata)").fetchall()
             }
@@ -726,6 +739,20 @@ class Store(
                         row["created_at"] if occurrence_status != "pending" else None,
                     ),
                 )
+            # Bind any pre-due-binding prompt rows to their existing occurrence.
+            # Rows whose occurrence disappeared remain NULL and are ignored or
+            # pruned by the tracking layer rather than becoming active state.
+            self.db.execute(
+                """
+                UPDATE missed_promise_states
+                SET due_at=(
+                    SELECT o.due_at FROM task_occurrences o
+                    WHERE o.task_id=missed_promise_states.task_id
+                      AND o.occurrence_key=missed_promise_states.occurrence_key
+                )
+                WHERE due_at IS NULL
+                """
+            )
             for row in self.db.execute(
                 "SELECT user_id,memory_key,created_at FROM memories"
             ).fetchall():
@@ -2944,10 +2971,9 @@ class Store(
             ).fetchall()
         tasks = [dict(row) for row in task_rows]
         reminders = [dict(row) for row in reminder_rows]
-        promises = [
-            item for item in self.list_missed_promises(user_id, now, days=days)
-            if item["prompt_visible"]
-        ]
+        promises = self.list_missed_promises(
+            user_id, now, days=days, visible_only=True
+        )
         return {
             "window": {"start": start, "end": now, "days": days},
             "tasks": tasks,
@@ -4552,6 +4578,10 @@ class Store(
         provenance = self.export_provenance(user_id)
         calendar = self.export_calendar(user_id)
         notification_controls = self.export_notification_controls(user_id)
+        try:
+            missed_promise_states = self.export_missed_promise_states(user_id)
+        except MissedPromiseError as exc:
+            raise StoreError(str(exc)) from exc
         return {
             "format": "rex-v1-backup",
             "version": 1,
@@ -4564,7 +4594,7 @@ class Store(
             "approvals": approvals,
             "long_tasks": long_tasks,
             "notifications": notifications,
-            "missed_promise_states": self.export_missed_promise_states(user_id),
+            "missed_promise_states": missed_promise_states,
             "files": files,
             "goals": goals,
             "notification_preferences": {
@@ -4618,7 +4648,15 @@ class Store(
                 "personalization_correction_patterns"
             )
         }
-        if any(not isinstance(items, list) or len(items) > 1000 for items in sections.values()):
+        if any(not isinstance(items, list) for items in sections.values()):
+            raise StoreError("invalid backup sections")
+        if (
+            any(
+                len(items) > 1000
+                for name, items in sections.items() if name != "missed_promise_states"
+            )
+            or len(sections["missed_promise_states"]) > MAX_MISSED_PROMISE_STATES
+        ):
             raise StoreError("invalid backup sections")
         memories = [self._validate_backup_memory(item) for item in sections["memories"]]
         memory_histories = [
