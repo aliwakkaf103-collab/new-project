@@ -13,8 +13,8 @@ This directory is a new, reversible V1-A prototype. It does **not** replace or m
 - Deterministic Arabic/Arabizi relative-time reminders. Due reminders are claimed atomically and create durable, per-occurrence in-app notifications; retries and database reopen do not duplicate them. `none`, elapsed-minute `interval`, and local-calendar `daily`/`weekly` recurrence rules are supported; daily/weekly tasks retain a naive local anchor across DST, while fixed intervals retain elapsed-time semantics. Additional overdue occurrences remain queued for subsequent claims rather than being silently skipped. Bounded snooze options retain original due time and history. Per-user quiet hours defer due tasks and snoozed notifications until the next local window end, with deterministic DST gap/fold handling for the quiet window. Delivery is **local only**.
 - Inert TXT, Markdown, CSV, JSON, PDF, DOCX, and XLSX records with deterministic local analysis. Uploads use UTF-8 text or compact/whitespace-wrapped base64, are sniffed by content rather than extension alone, and are limited to 5 MiB raw bytes. ZIP/OLE/gzip/Rar/7z containers, macros, external OOXML relationships, XML entities, active PDF features, and archive-expansion limits are rejected before registration.
 - Structural PDF page, DOCX paragraph/table/section, and XLSX sheet/row/column overviews are persisted as bounded metadata without extracted page-text previews. Extraction returns verbatim passages with page, paragraph/table, line, or sheet/cell locators. Formulas remain inert text and are counted, never executed.
-- C1 bounded editable creation supports inert UTF-8 text, Markdown, CSV, and JSON up to 1 MiB, with JSON/CSV validation and Arabic content preservation. Optional extracted-text retention requires confirmation, has a bounded seven-day-default TTL (1 second to 365 days), and expiry clears only derived text while preserving the raw source file. Backup/restore recomputes retained text from the validated source.
-- C2 deterministic conversion supports the same bounded text formats, with line/row-aware CSV/JSON handling, 1 MiB output limits, Arabic preservation, and explicit rejection of binary or ambiguous conversions. It creates a separate inert file and never calls an external converter or executes document content; semantic preservation is not assessed.
+- C1 bounded editable creation supports inert UTF-8 text, Markdown, CSV, and JSON up to 1 MiB, with JSON/CSV validation and Arabic content preservation. Optional extracted-text retention requires `confirm: true` when enabled (including creation/conversion), has a bounded seven-day-default TTL (1 second to 365 days), and expiry clears only derived text while preserving the raw source file. Backup/restore recomputes retained text from the validated source.
+- C2 deterministic conversion supports the same bounded text formats, with line/row-aware CSV/JSON handling, 1 MiB output limits, Arabic preservation, and explicit rejection of binary or ambiguous conversions. It creates a separate inert file and never calls an external converter or executes document content; semantic preservation is not assessed. Enabling retention on the new output requires the same explicit `confirm: true` control.
 - C3 exact document comparison returns bounded cited segment diffs (500-character quotes, at most 200 changes), source hashes, and truncation metadata through an owner-scoped CSRF-protected API. It is not semantic entailment, translation, OCR, or a persistent comparison archive.
 - Local-only search across the current user's memories, tasks, file names, and file contents, with optional `file_id` scope, owner-only permission labels, verbatim (or bounded verbatim-window) quotes, citations, and Arabic normalization/root variants. There is no separate searchable text index and web search is disabled.
 - Deterministic extractive summaries with requested item bounds, source citations, key figures, recommendations, and heuristic numeric-contradiction flags. No model or external service is used.
@@ -103,7 +103,7 @@ The UI labels local answers `local_mock` / `live: false`; a live free-model answ
 - `GET|POST /api/approvals`, `POST /api/approvals/{id}/approve`, `POST /api/approvals/{id}/execute`
 - `GET /api/audit`, `GET /api/export`, `GET /api/export/encrypted`, `POST /api/restore` (exports are encrypted when `REX_STORAGE_KEY` is configured; restore accepts encrypted and legacy open JSON envelopes)
 - `GET|POST /api/files`, `GET|DELETE /api/files/{id}`; JSON upload fields are `name`, `mime`, `content`, and `content_encoding=utf8|base64` (5 MiB decoded limit)
-- `POST /api/documents/create`, `POST /api/documents/convert`, `POST /api/documents/compare` (bounded editable text/Markdown/CSV/JSON workflows, optional retention, and exact cited comparison), `POST /api/files/{id}/retention`, `GET /api/files/{id}/retained-text`, `POST /api/files/retention/cleanup`
+- `POST /api/documents/create`, `POST /api/documents/convert`, `POST /api/documents/compare` (bounded editable text/Markdown/CSV/JSON workflows, optional retention with `confirm: true` when enabled, and exact cited comparison), `POST /api/files/{id}/retention` (confirmed enable/clear), `GET /api/files/{id}/retained-text`, `POST /api/files/retention/cleanup`
 - `POST /api/files/{id}/analyse`, `POST /api/files/{id}/extract`, `POST /api/files/{id}/summarise` (alias `/summarize`; optional `max_items=1..20`)
 - `GET /api/search?q=...&file_id=...` (`file_id` is optional and restricts results to that owned file)
 
@@ -174,3 +174,35 @@ State-changing API calls require the `X-Rex-CSRF` header returned by login/signu
   general ambiguous task-title resolution. Unknown wording remains unresolved and may
   use the existing honest local/model fallback; no external delivery or autonomous
   execution is added.
+
+### F6 — bounded local authentication rate limits and security headers
+
+- Authentication failures retain the existing five-attempt/15-minute fixed window, keyed
+  by a hash of client host and normalized username. Signup duplicate attempts and login
+  failures share that window; successful authentication resets only its own key.
+- Expired limiter rows are pruned on writes and by the explicit local prune helper. The
+  table is capped at 1,000 rows; overflow evicts oldest entries while protecting the
+  attempt just recorded. Indexes support window and LRU cleanup without dynamic SQL.
+- Security responses now include `X-Frame-Options: DENY` alongside the existing
+  `nosniff`, `no-referrer`, API `no-store`, CSRF, and no-cross-origin-CORS controls.
+- Evidence: **9 focused security tests**, **231 Rex tests**, and **1618 repository tests**
+  passed (**10 skipped, 16 deselected**). Ruff, Bandit, compilation, JavaScript syntax,
+  and diff checks passed.
+- Limits: this is a per-process SQLite limiter, not distributed rate limiting or a
+  production identity/abuse policy. LRU eviction can forget an active local window under
+  extreme unique-key pressure; no proxy trust, secret handling, or external service was
+  added.
+
+### F7 — PWA accessibility and offline acceptance contracts
+
+- The shell audit now checks every input/select/textarea label, duplicate IDs, button
+  types, ARIA references, local-only assets, keyboard focus, reduced-motion CSS, and
+  accessible contrast. Input/textarea and skip-link target focus outlines are visible.
+- The service-worker contract covers bare `/api` and `/api/*`, non-GET and cross-origin
+  bypasses, offline navigation fallback, and offline static assets. Cache version is
+  `rex-v1-static-v13`; no push subscription or external delivery was added.
+- Evidence on 2026-12-18 UTC (Python 3.11.2, Node v22.22.3): **3/3 focused PWA tests**,
+  **231/231 Rex tests**, and **1618/1618 repository tests** passed (**10 skipped, 16
+  deselected**). Ruff, Bandit, compilation, JavaScript syntax, and diff checks passed.
+- Limits: these are static HTML/CSS assertions and a Node VM service-worker contract,
+  not a real browser, screen-reader, declared-device install, or push-limit certification.

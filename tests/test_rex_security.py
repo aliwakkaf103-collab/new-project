@@ -4,7 +4,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from rex.app import create_app
-from rex.security import AUTH_RATE_LIMIT, AccountError, auth_rate_key
+from rex.security import (
+    AUTH_RATE_LIMIT,
+    MAX_AUTH_RATE_ENTRIES,
+    AccountError,
+    auth_rate_key,
+)
 from rex.store import Store
 
 NOW = 1_800_000_000.0
@@ -16,6 +21,9 @@ def test_auth_rate_limit_is_hashed_persistent_and_expires(tmp_path):
     key = auth_rate_key("testclient", " synthetic-user ")
     assert len(key) == 64
     assert "synthetic-user" not in key
+    assert key == auth_rate_key("testclient", "synthetic-user")
+    assert key != auth_rate_key("other-host", "synthetic-user")
+    assert key != auth_rate_key("testclient", "another-user")
     for _ in range(AUTH_RATE_LIMIT):
         store.record_auth_failure(key, NOW)
     assert store.auth_rate_retry_after(key, NOW) == 900
@@ -29,6 +37,56 @@ def test_auth_rate_limit_is_hashed_persistent_and_expires(tmp_path):
     row = reopened.db.execute("SELECT key_hash FROM auth_rate_limits").fetchone()
     assert row is None or "synthetic-user" not in row["key_hash"]
     reopened.close()
+
+
+def test_auth_rate_limit_prunes_expired_and_overflow_rows(tmp_path):
+    store = Store(tmp_path / "auth-rate-bound.db")
+    keys = [auth_rate_key("testclient", f"bound-user-{index}") for index in range(3)]
+    store.record_auth_failure(keys[0], NOW, max_entries=2)
+    store.record_auth_failure(keys[1], NOW + 1, max_entries=2)
+    store.record_auth_failure(keys[2], NOW + 2, max_entries=2)
+    rows = store.db.execute(
+        "SELECT key_hash FROM auth_rate_limits ORDER BY key_hash"
+    ).fetchall()
+    assert len(rows) == 2
+    assert keys[0] not in {row["key_hash"] for row in rows}
+    assert store.prune_auth_rate_limits(NOW + 902, max_entries=2) == 2
+    assert store.db.execute("SELECT COUNT(*) FROM auth_rate_limits").fetchone()[0] == 0
+    with pytest.raises(ValueError):
+        store.prune_auth_rate_limits(NOW, max_entries=0)
+    assert MAX_AUTH_RATE_ENTRIES >= 2
+    store.close()
+
+
+def test_auth_rate_limit_cap_protects_current_attempt(tmp_path):
+    store = Store(tmp_path / "auth-rate-current.db")
+    keys = [auth_rate_key("testclient", f"current-user-{index}") for index in range(3)]
+    for key in keys:
+        store.record_auth_failure(key, NOW, max_entries=2)
+    rows = store.db.execute("SELECT key_hash FROM auth_rate_limits").fetchall()
+    assert len(rows) == 2
+    assert keys[-1] in {row["key_hash"] for row in rows}
+    store.close()
+
+
+def test_signup_and_login_share_rate_limit_without_storing_credentials(tmp_path):
+    app = create_app(tmp_path, clock=lambda: NOW)
+    with TestClient(app) as client:
+        payload = {"name": "shared-window", "password": "synthetic-password"}
+        assert client.post("/api/auth/signup", json=payload).status_code == 200
+        for _ in range(AUTH_RATE_LIMIT):
+            duplicate = client.post("/api/auth/signup", json=payload)
+            assert duplicate.status_code == 409
+        blocked = client.post(
+            "/api/auth/login", json={"name": payload["name"], "password": payload["password"]}
+        )
+        assert blocked.status_code == 429
+        assert int(blocked.headers["retry-after"]) > 0
+        store = app.state.store
+        rows = store.db.execute("SELECT * FROM auth_rate_limits").fetchall()
+        assert len(rows) == 1
+        assert payload["name"] not in rows[0]["key_hash"]
+        assert payload["password"] not in rows[0]["key_hash"]
 
 
 def test_login_rate_limit_returns_retry_after_and_expires(tmp_path):
@@ -91,6 +149,7 @@ def test_security_headers_csrf_and_no_cross_origin_cors(tmp_path):
         assert response.status_code == 200
         assert response.headers["x-content-type-options"] == "nosniff"
         assert response.headers["referrer-policy"] == "no-referrer"
+        assert response.headers["x-frame-options"] == "DENY"
         assert response.headers["cache-control"] == "no-store"
         assert "access-control-allow-origin" not in response.headers
         mutation = client.post(

@@ -618,6 +618,10 @@ class Store(
                     failures INTEGER NOT NULL,
                     updated_at REAL NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS auth_rate_limits_updated
+                    ON auth_rate_limits(updated_at,key_hash);
+                CREATE INDEX IF NOT EXISTS auth_rate_limits_window
+                    ON auth_rate_limits(window_start);
                 """
             )
             file_metadata_columns = {
@@ -4105,7 +4109,7 @@ class Store(
         *, content_encoding: str = "utf8", format_name: str = "text",
         size_bytes: int | None = None, sha256: str | None = None,
         safety_status: str = "safe", overview: dict[str, Any] | None = None,
-        retention: dict[str, Any] | None = None,
+        retention: dict[str, Any] | None = None, confirm_retention: bool = False,
     ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
         if retention is None:
@@ -4117,6 +4121,8 @@ class Store(
         retain_extracted = retention.get("retain_extracted_text", False)
         if not isinstance(retain_extracted, bool):
             raise StoreError("invalid file retention choice")
+        if retain_extracted and confirm_retention is not True:
+            raise StoreError("confirmed file retention required")
         retained_text = retention.get("retained_text")
         retention_expires_at = retention.get("retention_expires_at")
         retention_seconds = retention.get("retention_seconds")

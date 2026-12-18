@@ -104,9 +104,14 @@ def test_document_creation_api_retention_expiry_and_backup(tmp_path):
         headers = {"X-Rex-CSRF": auth["csrf"]}
         payload = {
             "name": "note.md", "content": "# ملاحظة\nسطر ثاني", "format": "markdown",
-            "retain_extracted_text": True, "retention_seconds": 60,
+            "retain_extracted_text": True, "retention_seconds": 60, "confirm": True,
         }
         assert client.post("/api/documents/create", json=payload).status_code == 403
+        unconfirmed = client.post(
+            "/api/documents/create", headers=headers, json={**payload, "confirm": False}
+        )
+        assert unconfirmed.status_code == 409
+        assert client.get("/api/files").json()["items"] == []
         created = client.post("/api/documents/create", json=payload, headers=headers)
         assert created.status_code == 201, created.text
         item = created.json()["item"]
@@ -117,6 +122,12 @@ def test_document_creation_api_retention_expiry_and_backup(tmp_path):
         retained = client.get(f"/api/files/{file_id}/retained-text")
         assert retained.status_code == 200
         assert retained.json()["segments"][0]["text"] == "# ملاحظة"
+        unconfirmed_clear = client.post(
+            f"/api/files/{file_id}/retention", headers=headers,
+            json={"retain_extracted_text": False, "confirm": False},
+        )
+        assert unconfirmed_clear.status_code == 409
+        assert client.get(f"/api/files/{file_id}/retained-text").status_code == 200
         exported = client.get("/api/export").json()
         assert exported["files"][0]["retain_extracted_text"] is True
         assert "retained_text_json" not in exported["files"][0]
@@ -164,9 +175,14 @@ def test_document_conversion_api_creates_new_inert_file(tmp_path):
         source_id = source.json()["item"]["id"]
         payload = {
             "file_id": source_id, "target_format": "json",
-            "retain_extracted_text": True, "retention_seconds": 60,
+            "retain_extracted_text": True, "retention_seconds": 60, "confirm": True,
         }
         assert client.post("/api/documents/convert", json=payload).status_code == 403
+        unconfirmed = client.post(
+            "/api/documents/convert", headers=headers, json={**payload, "confirm": False}
+        )
+        assert unconfirmed.status_code == 409
+        assert len(client.get("/api/files").json()["items"]) == 1
         converted = client.post("/api/documents/convert", json=payload, headers=headers)
         assert converted.status_code == 201, converted.text
         result = converted.json()
@@ -235,6 +251,9 @@ def test_file_retention_requires_confirmation_and_is_owner_scoped(tmp_path):
         first["id"], row["id"], True, 60, NOW + 1, confirm=True
     )["retain_extracted_text"] is True
     assert store.get_retained_file_text(second["id"], row["id"], NOW + 2) is None
+    with pytest.raises(StoreError):
+        store.set_file_retention(first["id"], row["id"], False, now=NOW + 2)
+    assert store.get_file(first["id"], row["id"])["retain_extracted_text"] is True
     assert store.set_file_retention(
         first["id"], row["id"], False, now=NOW + 2, confirm=True
     )["retained_text_available"] is False
@@ -247,5 +266,12 @@ def test_retained_text_limit_does_not_register_file(tmp_path):
         store.add_file(
             auth["id"], "large.txt", "text/plain", "x" * 200_001, NOW,
             retention={"retain_extracted_text": True, "retention_seconds": 60},
+        )
+    assert store.list_files(auth["id"]) == []
+    with pytest.raises(StoreError):
+        store.add_file(
+            auth["id"], "large.txt", "text/plain", "x" * 200_001, NOW,
+            retention={"retain_extracted_text": True, "retention_seconds": 60},
+            confirm_retention=True,
         )
     assert store.list_files(auth["id"]) == []
