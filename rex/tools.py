@@ -20,7 +20,10 @@ from .store import (
     sha256,
 )
 
-READ_ONLY_TOOLS = {"memory.search", "file.search", "reminder.parse"}
+READ_ONLY_TOOLS = {
+    "memory.search", "file.search", "reminder.parse",
+    "task.list", "goal.list", "brief.local",
+}
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
     "reminder.create", "reminder.cancel",
@@ -38,6 +41,18 @@ TOOL_DEFINITIONS = {
     "reminder.parse": {
         "title": "قراءة وقت تذكير", "kind": "read",
         "description": "تحليل محلي محدد لوقت التذكير دون إنشاء مهمة.",
+    },
+    "task.list": {
+        "title": "عرض المهام المحلية", "kind": "read",
+        "description": "عرض مهام المستخدم المملوكة فقط، بحد أقصى محدود ودون مفاتيح داخلية.",
+    },
+    "goal.list": {
+        "title": "عرض الأهداف المحلية", "kind": "read",
+        "description": "عرض أهداف المستخدم المملوكة فقط، بحد أقصى محدود.",
+    },
+    "brief.local": {
+        "title": "الموجز المحلي", "kind": "read",
+        "description": "موجز محلي من بيانات المستخدم فقط؛ لا مصدر خارجي ولا إرسال.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -149,6 +164,29 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         if set(arguments) != {"text"}:
             raise ToolError("reminder.parse needs only text")
         return {"text": _string(arguments.get("text"), "text", 4000)}
+    if tool in {"task.list", "goal.list"}:
+        # Read-only listing: the model may only narrow by a status word
+        # it was told, an optional title query, and a bounded limit.
+        # It can never name another user or widen the projection.
+        allowed_statuses = (
+            {"open", "done", "cancelled", "all"} if tool == "task.list"
+            else {"active", "completed", "archived", "all"}
+        )
+        if not set(arguments) <= {"status", "query", "limit"}:
+            raise ToolError(f"invalid {tool} arguments")
+        status = arguments.get(
+            "status", "open" if tool == "task.list" else "active")
+        if status not in allowed_statuses:
+            raise ToolError(f"invalid {tool} status")
+        query = arguments.get("query")
+        if query is not None:
+            query = _string(query, "query", 200)
+        limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
+        return {"status": status, "query": query, "limit": limit}
+    if tool == "brief.local":
+        if arguments:
+            raise ToolError("brief.local takes no arguments")
+        return {}
     if tool == "task.create":
         allowed = {
             "title", "due_at", "repeat_minutes", "recurrence", "timezone",
@@ -410,6 +448,69 @@ def execute_local_tool(
         result = {"items": rows, "citation_scope": "owner_only"}
     elif tool == "reminder.parse":
         result = {"reminder": parse_reminder(args["text"], now)}
+    elif tool == "task.list":
+        rows = store.list_tasks(user_id, now=now)
+        if args["status"] == "open":
+            rows = [r for r in rows if r.get("status") in OPEN_TASK_STATUSES]
+        elif args["status"] != "all":
+            rows = [r for r in rows if r.get("status") == args["status"]]
+        if args["query"]:
+            wanted = normalise_text(args["query"])
+            rows = [r for r in rows
+                    if wanted in normalise_text(r.get("title", ""))]
+        result = {
+            "items": [
+                {
+                    "id": r["id"], "title": r["title"],
+                    "status": r["status"], "due_at": r["due_at"],
+                    "list_name": r.get("list_name", "personal"),
+                    "priority": r.get("priority", 0),
+                }
+                for r in rows[:args["limit"]]
+            ],
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
+            "citation_scope": "owner_only",
+        }
+    elif tool == "goal.list":
+        rows = store.list_goals(
+            user_id,
+            status=None if args["status"] == "all" else args["status"],
+        )
+        if args["query"]:
+            wanted = normalise_text(args["query"])
+            rows = [r for r in rows
+                    if wanted in normalise_text(r.get("title", ""))]
+        result = {
+            "items": [
+                {
+                    "id": r["id"], "title": r["title"],
+                    "status": r["status"],
+                    "progress": r.get("progress", 0),
+                    "target_at": r.get("target_at"),
+                }
+                for r in rows[:args["limit"]]
+            ],
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
+            "citation_scope": "owner_only",
+        }
+    elif tool == "brief.local":
+        # Local brief only; fail closed when the brief module is absent
+        # instead of inventing a summary.
+        try:
+            from .personal import build_local_brief
+        except Exception as exc:
+            raise ToolError(
+                "brief.local is unavailable in this build",
+                "unavailable",
+            ) from exc
+        result = {
+            "brief": build_local_brief(store, user_id, now),
+            "citation_scope": "owner_only",
+            "live": False,
+            "external_delivery": False,
+        }
     elif tool == "task.create":
         idempotency_key = args["idempotency_key"] or "tool-" + sha256(
             canonical_json({"user_id": user_id, "tool": tool, "arguments": args})
