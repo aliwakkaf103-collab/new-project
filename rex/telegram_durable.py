@@ -242,7 +242,13 @@ def telegram_duplicate_guard(
         if not isinstance(raw, dict):
             raise TelegramPreparationError("each event must be an object")
         event_id = raw.get("event_id")
-        kind = raw.get("kind")
+        raw_kind = raw.get("kind")
+        # Reflect only recognized kinds, even when the ID is rejected first.
+        kind = (
+            raw_kind
+            if isinstance(raw_kind, str) and raw_kind in TELEGRAM_DUPLICATE_EVENT_KINDS
+            else None
+        )
         if not _is_valid_id(event_id):
             ledger.append({
                 "event_id": None, "kind": kind, "action": "rejected_invalid",
@@ -254,7 +260,7 @@ def telegram_duplicate_guard(
             })
             rejected_invalid += 1
             continue
-        if kind not in TELEGRAM_DUPLICATE_EVENT_KINDS:
+        if kind is None:
             ledger.append({
                 "event_id": event_id, "kind": kind, "action": "rejected_invalid",
                 "consent_write": 0, "reason": "event kind is not allowlisted",
