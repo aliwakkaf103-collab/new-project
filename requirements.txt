@@ -20,6 +20,7 @@ defusedxml>=0.7
 python-pptx>=1.0
 pillow>=10
 cryptography>=43
+sqlcipher3-binary>=0.6
 fastmcp>=3.0
 e2b-code-interpreter>=1.0
 bandit>=1.9

@@ -34,6 +34,7 @@ from .integrations import (
 from .personal import build_local_brief
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, parse_clock
 from .service import RexService, local_label, parse_datetime, parse_reminder
+from .storage_crypto import ENCRYPTED_BACKUP_FORMAT
 from .store import (
     APPROVAL_TTL,
     MAX_REPEAT_MINUTES,
@@ -227,13 +228,16 @@ def create_app(
     *,
     store: Store | None = None,
     clock=time.time,
+    storage_key: str | bytes | None = None,
 ):
     """Build an isolated app; tests can inject a store and a deterministic clock."""
     if store is None:
         selected = str(data_dir or os.environ.get("REX_DATA_DIR", "data/rex"))
         if selected != ":memory:" and Path(selected).suffix.lower() not in {".db", ".sqlite", ".sqlite3"}:
             selected = str(Path(selected) / "rex.db")
-        store = Store(selected)
+        if storage_key is None:
+            storage_key = os.environ.get("REX_STORAGE_KEY")
+        store = Store(selected, storage_key=storage_key)
     service = RexService(store, clock)
 
     @asynccontextmanager
@@ -244,6 +248,19 @@ def create_app(
         yield
 
     app = FastAPI(title="Rex V1", version="0.1.0", lifespan=lifespan)
+    if store.storage_encrypted:
+        try:
+            import sqlcipher3
+        except ImportError:
+            pass
+        else:
+            @app.exception_handler(sqlcipher3.IntegrityError)
+            async def sqlcipher_integrity_error(_request: Request, _exc: Exception) -> JSONResponse:
+                return _json_error(409, "record already exists")
+
+            @app.exception_handler(sqlcipher3.Error)
+            async def sqlcipher_error(_request: Request, _exc: Exception) -> JSONResponse:
+                return _json_error(400, "database operation failed")
     app.state.store = store
     app.state.service = service
     app.state.clock = clock
@@ -283,6 +300,7 @@ def create_app(
             "csrf": auth["csrf"],
             "mode": "local_mock",
             "live": False,
+            "backup_encrypted": store.storage_key is not None,
         }
 
     @app.exception_handler(ApprovalError)
@@ -348,7 +366,9 @@ def create_app(
             "mode": "local_mock",
             "live": False,
             "egress": "disabled",
-            "storage": "sqlite",
+            "storage": "sqlcipher" if store.storage_encrypted else "sqlite",
+            "storage_encrypted": store.storage_encrypted,
+            "backup_encrypted": store.storage_key is not None,
         }
 
     @router.post("/api/auth/signup")
@@ -381,6 +401,7 @@ def create_app(
             "csrf": context.csrf,
             "mode": "local_mock",
             "live": False,
+            "backup_encrypted": store.storage_key is not None,
         }
 
     @router.get("/api/memories")
@@ -1010,16 +1031,35 @@ def create_app(
 
     @router.get("/api/export")
     def export(context: AuthContext = Depends(current_user)) -> JSONResponse:
+        if store.storage_key is not None:
+            return JSONResponse(
+                store.export_encrypted_data(context.user_id, clock()),
+                headers={
+                    "Content-Disposition": 'attachment; filename="rex-v1-backup-encrypted.json"'
+                },
+            )
         return JSONResponse(
             store.export_data(context.user_id, clock()),
             headers={"Content-Disposition": 'attachment; filename="rex-v1-backup.json"'},
+        )
+
+    @router.get("/api/export/encrypted")
+    def export_encrypted(context: AuthContext = Depends(current_user)) -> JSONResponse:
+        return JSONResponse(
+            store.export_encrypted_data(context.user_id, clock()),
+            headers={
+                "Content-Disposition": 'attachment; filename="rex-v1-backup-encrypted.json"'
+            },
         )
 
     @router.post("/api/restore")
     def restore(payload: RestoreIn, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
         if not payload.confirm:
             raise HTTPException(status_code=400, detail="explicit confirmation is required")
-        counts = store.restore_data(context.user_id, payload.data, clock())
+        if payload.data.get("format") == ENCRYPTED_BACKUP_FORMAT:
+            counts = store.restore_encrypted_data(context.user_id, payload.data, clock())
+        else:
+            counts = store.restore_data(context.user_id, payload.data, clock())
         return {"ok": True, "restored": counts, "live": False}
 
     @router.get("/api/files")

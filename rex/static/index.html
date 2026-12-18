@@ -263,8 +263,8 @@
         </section>
 
         <section class="card" aria-labelledby="backup-title">
-          <div class="card-heading"><h3 id="backup-title">النسخ الاحتياطي والاستعادة</h3><span class="tag">open JSON</span></div>
-          <p class="hint">التصدير يشمل الذاكرة والأهداف والمهام والأدوات المحلية والملفات والإشعارات والموافقات، ولا يشمل كلمة المرور أو جلسات الدخول. النسخة JSON غير مشفرة.</p>
+          <div class="card-heading"><h3 id="backup-title">النسخ الاحتياطي والاستعادة</h3><span id="backup-mode-tag" class="tag">open JSON</span></div>
+          <p id="backup-mode-hint" class="hint">التصدير يشمل الذاكرة والأهداف والمهام والأدوات المحلية والملفات والإشعارات والموافقات، ولا يشمل كلمة المرور أو جلسات الدخول. عند ضبط REX_STORAGE_KEY تكون النسخة مشفرة AES-256-GCM؛ وإلا تبقى JSON مفتوحة للتوافق.</p>
           <div class="button-row">
             <a class="button secondary" href="./api/export" download>تصدير JSON</a>
             <button id="refresh-button" class="text-button" type="button">تحديث البيانات</button>

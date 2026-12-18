@@ -78,6 +78,18 @@ Implemented and tested together:
 
 Evidence: the complete Rex suite passed **100 tests in 16.54s**; Ruff, Bandit, Python/JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1482 passed, 10 skipped, 16 deselected, 3 failed in 168.60s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-conversation-final.log`. This is a partial V1-A milestone; persistent history does not imply a live model, cross-user sharing, or general conversation branching.
 
+## Completed batch: optional encryption at rest
+
+Implemented and tested together:
+
+1. A strict 32-byte hex/base64url `REX_STORAGE_KEY` parser; keys come from the process environment, are not accepted from browser requests, and are never logged or committed.
+2. Optional SQLCipher whole-file database encryption for new databases, with immediate wrong-key verification and fail-closed behavior when the key is missing.
+3. Offline plaintext-to-SQLCipher migration that checkpoints and closes the source, exports to an encrypted sibling, preserves the schema version, verifies the result, and atomically replaces the original only after success.
+4. AES-256-GCM authenticated backup envelopes with tamper/wrong-key rejection. When a key is configured, normal and explicit encrypted exports use the envelope; restore accepts encrypted and legacy open JSON backups with CSRF and explicit confirmation.
+5. RTL backup-status labeling and documentation of the remaining limits. Legacy plaintext backup files are not retroactively encrypted, and production key rotation/recovery remains outside this prototype batch.
+
+Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1492 passed, 10 skipped, 16 deselected, 3 failed in 169.77s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-storage-encryption-final.log`. This is a partial V1-A security milestone, not a production key-management or clean-environment recovery claim.
+
 ## Remaining V1-A batches
 
 ### B — Memory, provenance, and deletion (partial)
@@ -89,7 +101,7 @@ Evidence: the complete Rex suite passed **100 tests in 16.54s**; Ruff, Bandit, P
 
 ### C — Safe files and document workflows (partial)
 
-- OCR for image-only/scanned PDFs, semantic/vector ranking, folder sharing, and a persistent encrypted search index are not implemented. Search extracts from the owned source on demand; raw SQLite/JSON storage is not encrypted.
+- OCR for image-only/scanned PDFs, semantic/vector ranking, folder sharing, and a persistent encrypted search index are not implemented. Search extracts from the owned source on demand. SQLite/JSON storage is plaintext by default; optional SQLCipher/AES-256-GCM requires an explicit high-entropy environment key and offline migration for an existing database, and legacy plaintext backups are not retroactively encrypted.
 - Multipart upload endpoints, user-selectable extracted-text retention, production malware scanning, and quarantine review workflows remain outside the bounded JSON/base64 intake path.
 - Summary focus/output-language controls and translation are not implemented; contradiction detection is a conservative numeric-label heuristic, not a general semantic entailment check.
 - Editable document creation (CAP-A-038), safe conversion (CAP-A-039), and document comparison (CAP-A-040) remain later boundaries.
@@ -113,7 +125,7 @@ Evidence: the complete Rex suite passed **100 tests in 16.54s**; Ruff, Bandit, P
 
 - Auth/session rate limits, CSRF/CORS tests, account deletion across derived stores, and clean-environment restore drills.
 - Keyboard/screen-reader/contrast checks, install/offline/push-limit tests on declared devices.
-- Encrypted backup format and deletion/expiry verification where required by the specification.
+- Production key rotation/recovery, deletion/expiry verification, and clean-environment encrypted-restore drills remain outside the optional encryption batch; authenticated backup envelopes and offline SQLCipher migration are implemented locally.
 - End-to-end synthetic acceptance evidence with numerator, denominator, environment, data type, and date.
 
 ## Later tiers and external boundaries

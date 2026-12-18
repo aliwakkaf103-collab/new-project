@@ -1,6 +1,7 @@
 """SQLite persistence for the isolated Rex V1 local prototype.
 
-The store deliberately contains no provider credentials and no network clients.  All
+The store deliberately contains no provider credentials and no network clients.  An
+optional storage key is held only in memory for SQLCipher/backup encryption.  All
 queries are scoped by user id; session tokens are stored only as hashes.
 """
 from __future__ import annotations
@@ -16,7 +17,7 @@ import sqlite3
 import threading
 import time
 import unicodedata
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from typing import Any, Callable
 
@@ -29,6 +30,14 @@ from .scheduling import (
     next_occurrence,
     parse_recurrence_anchor,
     quiet_info,
+)
+from .storage_crypto import (
+    StorageError,
+    database_kind,
+    decrypt_backup,
+    encrypt_backup,
+    open_sqlcipher,
+    parse_storage_key,
 )
 
 SESSION_TTL = 8 * 60 * 60
@@ -151,19 +160,49 @@ class Store:
     WAL and a busy timeout; ``:memory:`` is supported for isolated unit tests.
     """
 
-    def __init__(self, path: str | Path = ":memory:"):
+    def __init__(
+        self, path: str | Path = ":memory:", *, storage_key: str | bytes | None = None
+    ):
         self.path = str(path)
+        try:
+            self.storage_key = parse_storage_key(storage_key)
+            kind = database_kind(self.path)
+        except (StorageError, OSError) as exc:
+            raise StoreError(str(exc)) from exc
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.path, check_same_thread=False, timeout=10)
-        self.db.row_factory = sqlite3.Row
+        if self.storage_key is not None and kind == "plaintext":
+            raise StoreError(
+                "plaintext database requires offline migration; run "
+                "python -m rex.storage_crypto with REX_STORAGE_KEY while Rex is stopped"
+            )
+        if self.storage_key is None and kind == "encrypted":
+            raise StoreError("database is encrypted; REX_STORAGE_KEY is required")
+        try:
+            if self.storage_key is not None:
+                self.db = open_sqlcipher(self.path, self.storage_key)
+            else:
+                self.db = sqlite3.connect(self.path, check_same_thread=False, timeout=10)
+                self.db.row_factory = sqlite3.Row
+        except StorageError as exc:
+            raise StoreError(str(exc)) from exc
+        self.storage_encrypted = self.storage_key is not None
         self.lock = threading.RLock()
-        self.db.execute("PRAGMA foreign_keys=ON")
-        self.db.execute("PRAGMA busy_timeout=5000")
-        if self.path != ":memory:":
-            self.db.execute("PRAGMA journal_mode=WAL")
-            self.db.execute("PRAGMA synchronous=NORMAL")
-        self._migrate()
+        try:
+            self.db.execute("PRAGMA foreign_keys=ON")
+            self.db.execute("PRAGMA busy_timeout=5000")
+            if self.path != ":memory:":
+                self.db.execute("PRAGMA journal_mode=WAL")
+                self.db.execute("PRAGMA synchronous=NORMAL")
+            self._migrate()
+        except StoreError:
+            with suppress(Exception):
+                self.db.close()
+            raise
+        except Exception:
+            with suppress(Exception):
+                self.db.close()
+            raise StoreError("unable to initialize SQLite database") from None
 
     def _migrate(self) -> None:
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
@@ -3797,6 +3836,26 @@ class Store:
             if cur.rowcount:
                 self._audit_locked(user_id, "file.deleted", {"file_id": file_id}, now)
             return bool(cur.rowcount)
+
+    # ---- encrypted backup envelopes ---------------------------------------
+    def export_encrypted_data(self, user_id: str, now: float | None = None) -> dict[str, Any]:
+        if self.storage_key is None:
+            raise StoreError("storage key is not configured")
+        try:
+            return encrypt_backup(self.export_data(user_id, now), self.storage_key)
+        except StorageError as exc:
+            raise StoreError(str(exc)) from exc
+
+    def restore_encrypted_data(
+        self, user_id: str, data: dict[str, Any], now: float | None = None
+    ) -> dict[str, int]:
+        if self.storage_key is None:
+            raise StoreError("storage key is not configured")
+        try:
+            plaintext = decrypt_backup(data, self.storage_key)
+        except StorageError as exc:
+            raise StoreError(str(exc)) from exc
+        return self.restore_data(user_id, plaintext, now)
 
     # ---- open-format backup and restore ------------------------------------
     def export_data(self, user_id: str, now: float | None = None) -> dict[str, Any]:

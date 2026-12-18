@@ -40,6 +40,11 @@ function showDashboard(data) {
   $("#auth-panel").hidden = true;
   $("#dashboard").hidden = false;
   $("#user-name").textContent = data.user?.name || "";
+  const encrypted = data.backup_encrypted === true;
+  $("#backup-mode-tag").textContent = encrypted ? "AES-256-GCM" : "open JSON";
+  $("#backup-mode-hint").textContent = encrypted
+    ? "التصدير مشفر AES-256-GCM بمفتاح البيئة فقط؛ لا يدخل المفتاح إلى المتصفح. يمكن استعادة النسخ المشفرة أو القديمة بعد التأكيد."
+    : "التصدير الحالي JSON مفتوح للتوافق. لتفعيل التشفير عند الراحة اضبط REX_STORAGE_KEY بمفتاح عالي العشوائية؛ لا تضع المفتاح في المستودع.";
 }
 
 function element(tag, className = "", text = "") {
