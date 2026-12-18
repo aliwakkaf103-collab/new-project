@@ -37,7 +37,7 @@ from .integrations import (
 from .personal import build_local_brief
 from .provenance import ProvenanceError
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, parse_clock
-from .security import auth_rate_key
+from .security import AccountError, auth_rate_key
 from .service import RexService, local_label, parse_datetime, parse_reminder
 from .specialists import review_local_proposal, specialist_catalog
 from .storage_crypto import ENCRYPTED_BACKUP_FORMAT
@@ -429,6 +429,13 @@ def create_app(
         )
         return _json_error(status, str(exc), exc.code)
 
+    @app.exception_handler(AccountError)
+    async def account_error(_request: Request, exc: AccountError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else (
+            409 if exc.code in {"confirmation_required", "incomplete_deletion"} else 400
+        )
+        return _json_error(status, str(exc), exc.code)
+
     @app.exception_handler(IntegrationError)
     async def integration_error(_request: Request, exc: IntegrationError) -> JSONResponse:
         return _json_error(422, str(exc), "invalid_integration_request")
@@ -510,6 +517,24 @@ def create_app(
             "live": False,
             "backup_encrypted": store.storage_key is not None,
         }
+
+    @router.get("/api/account/deletion-preview")
+    def account_deletion_preview(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return store.preview_account_deletion(context.user_id)
+
+    @router.delete("/api/account")
+    def delete_account(
+        request: Request, confirm: bool = False,
+        context: AuthContext = Depends(write_user),
+    ) -> JSONResponse:
+        user = store.user(context.user_id)
+        result = store.delete_user(context.user_id, clock(), confirm=confirm)
+        store.reset_auth_rate_limit(authentication_key(request, user["name"]))
+        response = JSONResponse({
+            **result, "mode": "local_mock", "live": False, "external_action": False,
+        })
+        response.delete_cookie(COOKIE, path="/")
+        return response
 
     @router.get("/api/memories")
     def memories(

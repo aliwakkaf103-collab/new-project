@@ -38,7 +38,19 @@ Implemented and tested together:
 
 Evidence: the focused security suite passed **4 tests**; the complete Rex suite passed **185 tests**; the full repository run passed **1572 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
 
-Limits: this is a local prototype control, not production-grade distributed rate limiting or account-deletion coverage. Device accessibility/offline tests, production key rotation/recovery, and clean-environment encrypted-restore drills remain later F work. Cross-origin CORS remains disabled by design.
+Limits: this is a local prototype control, not production-grade distributed rate limiting. Device accessibility/offline tests, production key rotation/recovery, and clean-environment encrypted-restore drills remain later F work. Cross-origin CORS remains disabled by design.
+
+## Completed batch F2: confirmed account deletion across derived local stores
+
+Implemented and tested together:
+
+1. A deletion preview enumerates every owner-scoped table through parameterized schema inspection and constant SQL count queries; indirect rows use the existing foreign-key cascade boundary.
+2. Explicit confirmation is required. Deletion runs in one transaction, deletes the user, verifies no owner rows or foreign-key violations remain, and rolls back on an incomplete result.
+3. The API requires CSRF, clears the current session cookie, and returns `external_action: false`. Tests populate memories, tasks/notifications, goals, approvals, long tasks, files/metadata, conversation state, provenance, preferences, promises, and import previews, while preserving another user's data.
+
+Evidence: the focused security suite passed **6 tests**; the complete Rex suite passed **187 tests**; the full repository run passed **1574 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: deletion is local and does not erase external derivatives or prove secure deletion of backups/caches. Authentication rate-limit hashes are not a substitute for a production identity-deletion/recovery policy. Device accessibility/offline tests and clean-environment restore drills remain later F work.
 
 ## Completed batch: task and reminder lifecycle (schema v6)
 
@@ -171,7 +183,7 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 
 ### F — Security, PWA, portability, and acceptance evidence
 
-- Account deletion across derived stores and clean-environment restore drills (F1 authentication rate limits and CSRF/CORS/header evidence are complete above).
+- External/cache/backup erasure assurance and clean-environment restore drills (F1 authentication rate limits, CSRF/CORS/header evidence, and F2 local derived-store deletion are complete above).
 - Keyboard/screen-reader/contrast checks, install/offline/push-limit tests on declared devices.
 - Production key rotation/recovery, deletion/expiry verification, and clean-environment encrypted-restore drills remain outside the optional encryption batch; authenticated backup envelopes and offline SQLCipher migration are implemented locally.
 - End-to-end synthetic acceptance evidence with numerator, denominator, environment, data type, and date.
