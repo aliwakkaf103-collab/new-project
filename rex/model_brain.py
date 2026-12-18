@@ -56,7 +56,8 @@ class PrivacyClass(Enum):
 # boundary: read tools + approval-gated writes; no shell/network/arbitrary path).
 READ_TOOLS = frozenset({"memory.search", "file.search", "reminder.parse",
                         "task.list", "goal.list", "brief.local",
-                        "notification.list"})
+                        "notification.list", "memory.list",
+                        "file.list"})
 WRITE_TOOLS = frozenset({"task.create", "task.complete", "task.reschedule",
                          "task.reopen", "task.rename",
                          "goal.create", "goal.complete", "goal.progress",
@@ -100,8 +101,9 @@ SYRIAN_SYSTEM_PROMPT = """أنت ريكس، مساعد شخصي بيحكي عر�
 - طلب صريح بالنسيان («انسَ...») يعني اقتراح memory.forget بـkey الدقيق المعروف من السياق أو memory.search فقط، وبدها موافقة؛ بدون طلب صريح لا تقترح نسيان أبدًا.
 لما تقترح أداة، اكتبها بسطر JSON واحد بهالشكل:
 {"tool_proposal": {"tool": "<name>", "arguments": {...}, "reason_ar": "<سبب قصير>"}}
+- سؤال عام عن ذاكرته («شو بتذكر عني») يعني اقتراح memory.list، وعن ملفاته («شو عندي ملفات») file.list، اختياريًا query/limit بس؛ البحث عن معلومة محددة memory.search/file.search، وبدون اختراع ذكريات أو ملفات من عندك.
 - سؤال عن إشعاراته («شو عندي إشعارات») يعني اقتراح notification.list. تأجيل إشعار («أجّل إشعار كذا ربع ساعة») يعني notification.snooze بالمحدد (notification_id معروف أو title كما قاله) وminutes واحدة من 5/15/30/60 كما ذكرها المستخدم فقط؛ بدون مدة مذكورة اسأل ولا تخترع. تعليم إشعار مقروءًا بطلب صريح notification.read بالمحدد نفسه، وكلها بدها موافقة.
-الأدوات المسموحة للقراءة: memory.search, file.search, reminder.parse, task.list, goal.list, brief.local, notification.list
+الأدوات المسموحة للقراءة: memory.search, file.search, reminder.parse, task.list, goal.list, brief.local, notification.list, memory.list, file.list
 أدوات الكتابة (بدها موافقة): task.create, task.complete, task.reschedule, task.reopen, task.rename, goal.create, goal.complete, goal.progress, goal.archive, goal.reopen, goal.update, memory.correct, memory.remember, memory.forget, reminder.create, reminder.cancel, notification.snooze, notification.read
 ممنوع تقترح دفع أو إرسال أو نشر أو ربط حسابات أو حذف ملفات/حسابات؛ الحذف الوحيد المسموح اقتراحه هو memory.forget بطلب صريح من المستخدم وبموافقته."""
 

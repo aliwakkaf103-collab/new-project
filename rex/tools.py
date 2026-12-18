@@ -24,6 +24,7 @@ from .store import (
 READ_ONLY_TOOLS = {
     "memory.search", "file.search", "reminder.parse",
     "task.list", "goal.list", "brief.local", "notification.list",
+    "memory.list", "file.list",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -62,6 +63,14 @@ TOOL_DEFINITIONS = {
     "notification.list": {
         "title": "عرض الإشعارات المحلية", "kind": "read",
         "description": "عرض إشعارات المستخدم المملوكة فقط، بحد أقصى محدود ودون مفاتيح داخلية.",
+    },
+    "memory.list": {
+        "title": "عرض الذاكرة المحلية", "kind": "read",
+        "description": "عرض ذكريات المستخدم المملوكة فقط، بحد أقصى محدود ودون بيانات وصفية داخلية.",
+    },
+    "file.list": {
+        "title": "عرض الملفات المحلية", "kind": "read",
+        "description": "عرض ملفات المستخدم المملوكة فقط (اسم ونوع وحجم)، دون محتوى أو بصمات داخلية.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -261,6 +270,17 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             query = _string(query, "query", 200)
         limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
         return {"status": status, "query": query, "limit": limit}
+    if tool in {"memory.list", "file.list"}:
+        # Read-only listing: optional query + bounded limit only. The
+        # model can never name another user, widen the projection, or
+        # pull file contents / memory provenance through a list call.
+        if not set(arguments) <= {"query", "limit"}:
+            raise ToolError(f"invalid {tool} arguments")
+        query = arguments.get("query")
+        if query is not None:
+            query = _string(query, "query", 200)
+        limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
+        return {"query": query, "limit": limit}
     if tool == "brief.local":
         if arguments:
             raise ToolError("brief.local takes no arguments")
@@ -774,6 +794,42 @@ def execute_local_tool(
                     "id": r["id"], "title": r["title"],
                     "status": r["status"], "due_at": r["due_at"],
                     "snoozed_until": r.get("snoozed_until"),
+                }
+                for r in rows[:args["limit"]]
+            ],
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
+            "citation_scope": "owner_only",
+        }
+    elif tool == "memory.list":
+        rows = store.list_memories(user_id, query=args["query"])
+        result = {
+            "items": [
+                {
+                    "memory_key": r["memory_key"], "value": r["value"],
+                    "category": r.get("category"),
+                    "updated_at": r.get("updated_at"),
+                }
+                for r in rows[:args["limit"]]
+            ],
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
+            "citation_scope": "owner_only",
+        }
+    elif tool == "file.list":
+        rows = store.list_files(user_id)
+        if args["query"]:
+            wanted = normalise_text(args["query"])
+            rows = [r for r in rows
+                    if wanted in normalise_text(r.get("name", ""))]
+        result = {
+            "items": [
+                {
+                    "id": r["id"], "name": r["name"],
+                    "mime": r.get("mime"),
+                    "size_bytes": r.get("size_bytes"),
+                    "created_at": r.get("created_at"),
+                    "safety_status": r.get("safety_status"),
                 }
                 for r in rows[:args["limit"]]
             ],
