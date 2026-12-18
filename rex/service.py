@@ -26,7 +26,7 @@ from .scheduling import (
     next_occurrence,
     resolve_local,
 )
-from .store import MAX_REPEAT_MINUTES, Store, StoreError
+from .store import MAX_REPEAT_MINUTES, Store, StoreError, TaskError
 
 try:
     DAMASCUS = ZoneInfo("Asia/Damascus")
@@ -523,21 +523,44 @@ class RexService:
             return turn.get("content"), previous_context
         return None, {}
 
-    @staticmethod
-    def _has_negation_prefix(text: str) -> bool:
-        cleaned = normalise_text(text).lstrip()
-        return re.match(
-            r"^(?:لا|ليس|غير|غلط|مش|مو|wrong|no|not|don't|dont|do\s+not)\b",
-            cleaned,
-        ) is not None
+    # Courtesy and small-talk tokens (in normalise_text form) that must never
+    # be consumed as a correction value: «لا تمام» or "no problem" are replies,
+    # not corrections of a just-saved fact.
+    _COURTESY_VALUES = {
+        "شكرا", "تمام", "مشكله", "باس", "عادي", "فارقه", "معقول", "ماشي",
+        "مقبول", "داعي", "problem", "problems", "thanks", "thank", "fine",
+        "okay", "ok", "good", "alright", "worries", "trouble", "nevermind",
+    }
+    # Bare correction signals: an isolated word that can only mean "correct
+    # something".  Ordinary negation phrases («مو مشكلة», «لا بأس») are
+    # multi-word and deliberately excluded.
+    _CORRECTION_BARE = {
+        "لا", "لأ", "ليس", "غير", "غلط", "مو", "مش", "صحح", "عدل",
+        "wrong", "correct", "edit", "no", "not",
+    }
 
-    @staticmethod
-    def _negation_value(text: str) -> str | None:
+    @classmethod
+    def _correction_attempt(cls, text: str) -> bool:
+        """True only for wording that is genuinely a correction attempt.
+
+        Courtesy phrases («مو مشكلة», «لا بأس», «لا تمام», «لا شكرا»,
+        "no problem") are ordinary chat: they neither ask a clarification
+        question nor mutate anything.
+        """
+        if cls._negation_value(text) is not None:
+            return True
+        normalized = normalise_text(text).strip(" .!?؟")
+        return normalized in cls._CORRECTION_BARE
+
+    @classmethod
+    def _negation_value(cls, text: str) -> str | None:
         """Extract an explicit correction value, never an inferred value.
 
         Multiword corrections use a comma/colon so that a negated command such
         as «لا تحذف المهمة» cannot be mistaken for a replacement value.  The
-        legacy single-token forms «لا English» and «no French» remain supported.
+        legacy single-token forms «لا English» and «no French» remain
+        supported, but courtesy tokens («لا تمام», «no problem») are never
+        treated as correction values.
         """
         prefix = r"(?:لا|la|laa|ليس|غير\s+صحيح|غلط|مش\s+هيك|wrong|no|not)"
         match = re.match(
@@ -559,6 +582,8 @@ class RexService:
             "modify", "remember", "save", "remind",
         }:
             return None
+        if normalise_text(value) in cls._COURTESY_VALUES:
+            return None
         return value
 
     @staticmethod
@@ -569,7 +594,8 @@ class RexService:
         verbs = {
             "complete": r"(?:انجز|انهي|اكمل|تنجز|complete|finish)",
             "delete": r"(?:احذف|حذف|تحذف|delete|remove)",
-            "forget": r"(?:انسي|انس|تنسي|تنس|forget)",
+            # «لا تنسى» is an ordinary instruction ("don't forget"), not a
+            # negation of a prior action, so forget is deliberately absent.
             "correct": r"(?:عدل|صحح|تعدل|تصحح|edit|correct|update|modify)",
             "save": r"(?:تذكر|احفظ|تحفظ|remember|save)",
             "reminder.create": r"(?:ذكرني|تذكرني|zak+erni|fak+erni|remind\s+me)",
@@ -750,6 +776,70 @@ class RexService:
                     seen.add(identity)
         return result
 
+    def _complete_task_followup(
+        self, user_id: str, task_id: str, row: dict[str, Any],
+        now: float, context: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Occurrence-scoped completion: chat never closes a recurring series.
+
+        A recurring task is completed through its current open occurrence
+        (an already-due one first, else the earliest upcoming), which
+        preserves the series exactly like the canonical occurrence endpoint.
+        A one-shot task resolves through the same path and ends as before.
+        """
+        task = self.store.get_task(user_id, task_id)
+        if task is None:
+            return self._clarification(
+                "سؤال واحد: المهمة لم تعد متاحة. اكتب الاسم من جديد.",
+                context, reason="stale_reference", candidates=[row],
+            )
+        if task["status"] == "done":
+            return self._response(
+                f"المهمة «{task['title']}» من مكتمل من قبل.",
+                task=task, followup=True, already_completed=True,
+                resolved_from="conversation_context",
+            )
+        try:
+            occurrences = self.store.list_task_occurrences(user_id, task_id)
+        except TaskError:
+            return self._clarification(
+                "سؤال واحد: المهمة لم تعد متاحة. اكتب الاسم من جديد.",
+                context, reason="stale_reference", candidates=[row],
+            )
+        open_occurrences = [
+            item for item in occurrences if item["status"] in {"pending", "fired"}
+        ]
+        if not open_occurrences:
+            return self._response(
+                "ما في حدث مفتوح لهذه المهمة؛ لم أغلق السلسلة.",
+                task=task, followup=True, changed=False,
+                reason="no_open_occurrence",
+            )
+        current = min(
+            open_occurrences,
+            key=lambda item: (float(item["due_at"]) > now, float(item["due_at"])),
+        )
+        try:
+            result = self.store.complete_occurrence(
+                user_id, task_id, current["occurrence_key"], now
+            )
+        except TaskError:
+            fresh = self.store.get_task(user_id, task_id) or task
+            return self._response(
+                "حدث هذه المهمة انحل قبل التنفيذ؛ السلسلة بقيت كما هي.",
+                task=fresh, followup=True, changed=False,
+                reason="occurrence_already_resolved",
+            )
+        after = result["task"]
+        text = f"أنجزت مهمة: {after['title']}"
+        if result.get("series_preserved"):
+            text += " — السلسلة مستمرة"
+        return self._response(
+            text, task=after, occurrence=result["occurrence"],
+            series_preserved=bool(result.get("series_preserved")),
+            followup=True, resolved_from="conversation_context",
+        )
+
     def _apply_context_action(
         self, user_id: str, action: str, kind: str, row: dict[str, Any],
         value: str | None, now: float, context: dict[str, Any],
@@ -764,18 +854,21 @@ class RexService:
         try:
             if action == "complete":
                 if kind == "goal":
+                    if row.get("status") == "completed":
+                        return self._response(
+                            f"الهدف «{row['title']}» من مكتمل من قبل.",
+                            goal=row, followup=True, already_completed=True,
+                            resolved_from="conversation_context",
+                        )
                     updated = self.store.complete_goal(user_id, identifier, now=now)
                     return self._response(
                         f"أنجزت هدف: {updated['title']}", goal=updated,
                         followup=True, resolved_from="conversation_context",
                     )
                 if kind == "task":
-                    updated = self.store.update_task(user_id, identifier, status="done", now=now)
-                    if updated is not None:
-                        return self._response(
-                            f"أنجزت مهمة: {updated['title']}", task=updated,
-                            followup=True, resolved_from="conversation_context",
-                        )
+                    return self._complete_task_followup(
+                        user_id, identifier, row, now, context
+                    )
                 else:
                     return self._clarification(
                         "سؤال واحد: الإكمال متاح للأهداف والمهام فقط.",
@@ -881,7 +974,6 @@ class RexService:
         previous_user, context = self._followup_turns(turns)
         if previous_user is None:
             return None
-        normalized = normalise_text(text).strip(" .!?؟")
 
         # A negated command is a local no-op, never a correction value and never
         # a request that should fall through to a model.
@@ -1027,9 +1119,7 @@ class RexService:
                 user_id, action, kind, row, ellipsis["value"], now, context
             )
 
-        if self._has_negation_prefix(text) or normalized in {
-            "لا", "صحح", "عدّل", "wrong", "correct", "edit",
-        }:
+        if self._correction_attempt(text):
             return self._clarification(
                 "سؤال واحد: اكتب التصحيح أو الإجراء والهدف بوضوح.",
                 context, reason="explicit_target_required",
@@ -1064,7 +1154,7 @@ class RexService:
                 "لم أنفذ أي تغيير؛ فهمت طلب النفي.", changed=False,
                 negated_action=negated_action,
             )
-        if self._has_negation_prefix(text):
+        if self._correction_attempt(text):
             return self._response(
                 "سؤال واحد: اكتب التصحيح أو الإجراء والهدف بوضوح.",
                 clarification=True, ambiguity={"reason": "explicit_target_required"},
@@ -1104,6 +1194,11 @@ class RexService:
                 return self._clarification(
                     "في عدة أهداف مطابقة. اكتب ترتيبه أو الاسم بالضبط.",
                     {"goals": matches}, reason="multiple_candidates", candidates=matches,
+                )
+            if matches[0]["status"] == "completed":
+                return self._response(
+                    f"الهدف «{matches[0]['title']}» من مكتمل من قبل.",
+                    goal=matches[0], already_completed=True,
                 )
             try:
                 row = self.store.complete_goal(user_id, matches[0]["id"], now=now)

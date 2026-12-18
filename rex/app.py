@@ -76,6 +76,12 @@ from .voice import (
     prepare_syrian_speech,
     syrian_voice_readiness,
 )
+from .whatsapp import (
+    WhatsAppPreparationError,
+    simulate_outbound,
+    validate_template,
+    whatsapp_readiness,
+)
 
 COOKIE = "rex_session"
 STATIC_DIR = Path(__file__).parent / "static"
@@ -117,6 +123,24 @@ class MemoryDerivativeIn(BaseModel):
     kind: str = Field(min_length=1, max_length=30)
     reference_id: str = Field(min_length=1, max_length=180)
     title: str = Field(min_length=1, max_length=500)
+
+
+class WhatsAppValidateIn(BaseModel):
+    template_id: str = Field(min_length=1, max_length=80)
+    variables: dict[str, str] = Field(default_factory=dict)
+    model_config = {"extra": "forbid"}
+
+
+class WhatsAppSimulateIn(BaseModel):
+    template_id: str = Field(min_length=1, max_length=80)
+    variables: dict[str, str] = Field(default_factory=dict)
+    contact_label: str = Field(default="tester-a", min_length=1, max_length=40)
+    purpose: str = Field(default="reminder", min_length=1, max_length=40)
+    surface: str = Field(default="in_app", min_length=1, max_length=40)
+    opted_in: bool = False
+    window_opened_at: float | None = None
+    outcome: str = Field(default="accepted", min_length=1, max_length=40)
+    model_config = {"extra": "forbid"}
 
 
 class PersonIn(BaseModel):
@@ -1483,6 +1507,71 @@ def create_app(
         _context: AuthContext = Depends(current_user),
     ) -> dict[str, Any]:
         return telegram_readiness()
+
+    @router.get("/api/channels/whatsapp/readiness")
+    def whatsapp_channel_readiness(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return whatsapp_readiness()
+
+    @router.get("/api/channels/whatsapp/templates")
+    def whatsapp_templates(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        from .whatsapp import TEMPLATES
+
+        return {
+            "items": [
+                {
+                    "id": template["id"],
+                    "category": template["category"],
+                    "variables": sorted(template["variables"]),
+                    "expiry_hours": template["expiry_hours"],
+                    "opt_out_wording": template["opt_out_wording"],
+                }
+                for template in TEMPLATES.values()
+            ],
+            "mode": "preparation_only",
+            "live": False,
+            "external_delivery": False,
+        }
+
+    @router.post("/api/channels/whatsapp/validate-template")
+    def whatsapp_validate_template(
+        payload: WhatsAppValidateIn, _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        try:
+            return validate_template(payload.template_id, payload.variables)
+        except WhatsAppPreparationError as exc:
+            raise HTTPException(status_code=422, detail={"message": str(exc), "code": exc.code}) from exc
+
+    @router.post("/api/channels/whatsapp/simulate")
+    def whatsapp_simulate(
+        payload: WhatsAppSimulateIn, context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Local simulation only; there is no send route on this provider.
+
+        ``opted_in`` and ``window_opened_at`` are request fields for this
+        simulation, so the gates are self-satisfied by construction here.
+        Activation must source consent and the conversation window from
+        durable owner-scoped records, never from request fields.
+        """
+        from .whatsapp import consent_record, conversation_window
+
+        now = clock()
+        opened = payload.window_opened_at if payload.window_opened_at is not None else now
+        try:
+            consent = consent_record(
+                context.user_id, payload.contact_label, payload.purpose,
+                payload.surface, payload.opted_in, now,
+            )
+            window = conversation_window(opened, now)
+            return simulate_outbound(
+                payload.template_id, payload.variables, consent=consent,
+                window=window, outcome=payload.outcome, owner=context.user_id,
+            )
+        except WhatsAppPreparationError as exc:
+            raise HTTPException(status_code=422, detail={"message": str(exc), "code": exc.code}) from exc
 
     @router.get("/api/integrations")
     def integrations(_context: AuthContext = Depends(current_user)) -> dict[str, Any]:

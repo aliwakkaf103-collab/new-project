@@ -33,6 +33,16 @@ def syrian_voice_readiness() -> dict[str, Any]:
         "language": SYRIAN_VOICE_LANGUAGE,
         "max_text_characters": MAX_SPEECH_TEXT_CHARACTERS,
         "planned_capabilities": ["local_text_preview"],
+        "future_capabilities": [
+            "speech_to_text", "transcript_correction", "text_fallback",
+            "tts_preview_after_approval",
+        ],
+        "activation_blockers": [
+            "owner explicit approval; no activation without it",
+            "free-only speech route with zero spend and no paid fallback",
+            "measured Syrian dialect evidence on ar-SY tests before any dialect claim (VOI-B02)",
+            "retention, deletion, and approval-confirmation policy before hands-free claims (LONG-B08)",
+        ],
         "blocked_capabilities": [
             "external_tts",
             "voice_cloning",

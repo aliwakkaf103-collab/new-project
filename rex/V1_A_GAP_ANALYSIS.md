@@ -373,3 +373,74 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 - Limits: static assertions and Node VM evidence only. Real browser, screen-reader,
   declared-device install/offline/push-limit testing remains outside this batch. No push
   subscription, external delivery, or external asset was added.
+
+## Completed batch: disabled channel and voice preparation boundaries (WhatsApp, Telegram, voice)
+
+Implemented and tested together:
+
+1. WhatsApp preparation (`rex/whatsapp.py`): a disabled readiness manifest with explicit activation blockers (owner approval, official verification, zero-spend cost review, durable consent store, privacy/support readiness, synthetic-number end-to-end tests), the official-route label, forbidden unofficial-automation list, and plain-Arabic alternative channels; a five-template Arabic registry covering reminder, approval request, task completion, delivery update, and support reply, each with variables, 24-hour expiry, and opt-out wording; deterministic template validation that rejects missing/extra/overlong variables, control and bidi-override characters, and credential-shaped content instead of rendering it; process-local opt-in/opt-out records with synthetic letter-led contact labels (a phone number cannot be recorded), purpose/surface allowlists, and withdrawal propagation that suppresses that contact's queued messages; an explicit 24-hour conversation-window model; and a deterministic delivery simulator whose five states (accepted, read, failed, blocked, template-rejected) stay separate, with consent and window as hard gates.
+2. Telegram preparation: the existing disabled manifest gained explicit activation blockers (owner approval, official bot registration with test-bot evidence, identity/group isolation before production live).
+3. Voice preparation: the existing `ar-SY` readiness manifest gained future capabilities (speech-to-text, transcript correction, text fallback, TTS only after approval) and activation blockers (owner approval, free-only zero-spend route, measured Syrian dialect evidence before any dialect claim, retention/deletion policy), without adding any audio, credential, or network path.
+
+Acceptance focus: no real sending, no token or credential lookup, no external delivery, no real phone number or message body in code, and honest `prepared` / `simulated` / `live: false` labelling (CAP-B-122, CHAN-A01..A15, CHAN-X07, CHAN-Z03, VOI-B02, LONG-B08).
+
+Evidence: the complete Rex suite passed **245 tests in 38.24s** (237 before this batch plus 8 new); Ruff reported all checks passed; the full repository run reached **1623 passed, 10 skipped, 16 deselected, 0 failed in 121.60s**. This is disabled-preparation and simulation evidence only: no WhatsApp or Telegram message, no audio, no credential, and no external delivery was exercised, and the batch makes no activation, dialect-quality, or delivery claim.
+
+## Completed batch: D2 defect fixes (occurrence-scoped completion, courtesy-phrase guard, honest idempotent wording)
+
+Implemented and tested together as fixes to the reviewed D2 defects, without changing the documented D1 boundary (the correction-pattern detector remains not implemented):
+
+1. Chat task completion is now occurrence-scoped: `_complete_task_followup` resolves the current open occurrence (already-due first, else earliest upcoming) through `store.complete_occurrence`, so a recurring series stays `pending`, advances, and reports `series_preserved: true`; a one-shot task still resolves to `done`. The whole-series `update_task(status="done")` path is no longer reachable from chat follow-ups.
+2. Courtesy phrases never ask a question and never mutate: `_correction_attempt` replaces the broad negation-prefix check, and `_negation_value` refuses courtesy tokens («مو مشكلة», «لا بأس», «لا تمام», «لا شكرا», `no problem` and siblings) as correction values, with conversation history on and off. Genuine corrections («لا، English», legacy «لا French», comma/colon forms) still apply; bare correction keywords («لا», «صحح», `wrong`, …) still earn their one clarification question.
+3. «لا تنسى» falls through to ordinary chat instead of a negated-forget no-op (`forget` removed from the negation verb set; genuine prohibitions such as «لا تحذف الهدف» remain safe no-ops). Re-completing an already-completed goal or task reports «من مكتمل من قبل» with `already_completed: true` instead of claiming a new action, in both the ellipsis/ordinal path and the direct «انجز هدف …» command.
+
+Acceptance focus: every probe from the defect review is locked by a regression test in `tests/test_rex_d2_fixes.py` (6 tests): recurring/one-shot completion, five courtesy phrases in both history modes, genuine-correction preservation, «لا تنسى» plus prohibition safety, and idempotent goal wording.
+
+Evidence: the complete Rex suite passed **251 tests in 36.02s** (245 before this batch plus 6 new); Ruff reported all checks passed; the full repository run reached **1629 passed, 10 skipped, 16 deselected, 0 failed in 122.58s**. This is deterministic local behaviour evidence only: no live model, channel, or external delivery was exercised.
+
+## Completed batch: WhatsApp consent binding and validation fixes (review defect follow-up)
+
+The independent PR #11 review raised five consent/validation defects plus one minor
+note in the disabled WhatsApp preparation surface; all five are fixed with
+regression tests, and the minor note is documented.
+
+- **Consent bound to owner and purpose**: `simulate_outbound` now accepts an
+  `owner` identity and blocks with `blocked_owner_mismatch` when the consent
+  record belongs to a different owner, and with `blocked_purpose_mismatch` when
+  the consent purpose does not equal the template's own category. `CONSENT_PURPOSES`
+  was realigned from `task_update` (which no template ever produced) to the five
+  real template categories. A purpose-less consent dict fails closed.
+- **Withdrawal scoped to owner + purpose + contact**: `propagate_withdrawal`
+  suppresses only queued messages matching the exact
+  (owner, purpose, contact label) triple. A missing contact label on the record
+  raises `invalid_contact_label`; queued entries missing owner or purpose raise
+  `invalid_queue` instead of guessing whose queue to touch.
+- **Conversation window validation**: `conversation_window` rejects boolean,
+  non-finite, and negative timestamps, and an `opened_at` further in the future
+  than a 300-second clock-skew tolerance, so a future or infinite opening can
+  never manufacture an open window. `consent_record` likewise rejects boolean
+  and non-finite `now`.
+- **Arabic template typo**: all five templates and the opt-out wording used the
+  broken verb «ررد»/«ردد»; corrected to «ردّ» (shadda), asserted by test.
+- **`bidi_safe` claim matches behavior**: the unsafe-character set now also
+  rejects LRM (U+200E), RLM (U+200F), ZWSP (U+200B), BOM (U+FEFF), and the C1
+  range (U+0080–U+00A0) — written as explicit `chr()` codepoints, not invisible
+  literals — while Arabic shaping joiners (U+200C/U+200D) remain allowed, and
+  the `bidi_safe: True` claim now holds for everything accepted.
+- **Minor note (documented, not code)**: the API `/simulate` endpoint's
+  `opted_in`/`window_opened_at` request fields are simulation inputs that
+  self-satisfy the gates by construction; the route docstring now states that
+  activation must source consent and the conversation window from durable
+  owner-scoped records, never from request fields. Per-surface label
+  digit-caps are left for the activation batch that introduces durable records.
+
+Evidence (local Python 3.11 venv, `tests/test_rex_*.py` glob):
+- targeted `tests/test_rex_whatsapp.py`: **11 passed / 0.74s** (7 existing + 4 new regression tests for owner/purpose binding, window timestamp rejection, consent-time rejection, and the bidi claim);
+- Rex suite `tests/test_rex_*.py`: **246 passed / 29.54s**;
+- full repository `pytest -q`: **1633 passed, 10 skipped, 16 deselected, 0 failed / 118.41s** (1629 at the previous batch + 4 new tests);
+- ruff check clean, bandit on `rex/whatsapp.py` clean, `py_compile` clean.
+
+Not done here (honest limits): the D1 correction-pattern detector stays
+documented as not implemented; no durable consent store, no label format
+enforcement, and no activation of any channel — activation and merge remain
+explicitly gated on approval and on the coordinating merge owner.

@@ -23,7 +23,11 @@ def test_telegram_preparation_is_disabled_and_has_no_delivery_capability():
     assert plan["bot_token_env"] == TELEGRAM_BOT_TOKEN_ENV
     assert "send_message" in plan["blocked_capabilities"]
     assert "publish" in plan["blocked_capabilities"]
-    assert len(channels_catalog()) == 1
+    assert plan["activation_blockers"]
+    catalog = channels_catalog()
+    assert len(catalog) == 2
+    assert {item["provider"] for item in catalog} == {"telegram", "whatsapp"}
+    assert all(item["enabled"] is False and item["live"] is False for item in catalog)
 
 
 def test_channels_api_is_authenticated_and_never_activates_telegram(monkeypatch):
