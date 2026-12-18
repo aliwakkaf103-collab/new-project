@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from .calendar import CalendarError
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, get_zone
 from .service import RexService, normalise_text, parse_datetime, parse_reminder
 from .store import (
@@ -54,7 +55,7 @@ WRITE_TOOLS = {
     "conversation.preferences.set", "brief.outbox.clear",
     "conversation.clear", "task.delete", "goal.delete",
     "longtask.delete", "notification.read_all", "notification.unsnooze",
-    "notification.unread",
+    "notification.unread", "calendar.cancel",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -359,6 +360,10 @@ TOOL_DEFINITIONS = {
         "kind": "write",
         "description": "مسح رسائل المحادثة المحفوظة محليًا باختيار المستخدم فقط بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت عدد الرسائل قبل البطاقة، فإذا انحفظت رسالة جديدة بعدها يفشل مغلقًا، وتفضيلات الحفظ نفسها لا تتغير ولا يُرسل شي خارجيًا.",
     },
+    "calendar.cancel": {
+        "title": "إلغاء حدث تقويم محلي", "kind": "write",
+        "description": "إلغاء حدث تقويم محلي مؤكد ومملوك واحد لم ينتهِ بعد (إلغاء لا حذف) بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت العنوان ووقت البدء قبل البطاقة، فإذا تغيّر الحدث بعدها يفشل مغلقًا، ولا مزامنة أو إشعار خارجي.",
+    },
     "task.delete": {
         "title": "حذف مهمة محلية نهائيًا", "kind": "write",
         "description": "حذف مهمة مملوكة واحدة نهائيًا بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت العنوان والحالة قبل البطاقة، فإذا تغيّرت المهمة بعدها يفشل مغلقًا، والحذف لا يُسترجع بالتراجع.",
@@ -529,6 +534,24 @@ def _approval_selector(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if keys == {"query"}:
         return {"query": _string(arguments.get("query"), "query", 200)}
     raise ToolError(f"{tool} needs exactly one of approval_id, query")
+
+
+def _calendar_selector(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one selector: known event_id, or title/query as said.
+
+    Same discipline as the other selectors: never an invented id; the
+    title as the user said it resolves locally to one owned confirmed
+    event that has not ended yet before any approval card exists.
+    """
+    keys = set(arguments)
+    if keys == {"event_id"}:
+        return {"event_id": _string(
+            arguments.get("event_id"), "event_id", 180)}
+    if keys == {"title"}:
+        return {"title": _string(arguments.get("title"), "title", 500)}
+    if keys == {"query"}:
+        return {"query": _string(arguments.get("query"), "query", 500)}
+    raise ToolError(f"{tool} needs exactly one of event_id, title, query")
 
 
 def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
@@ -1039,6 +1062,27 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "recurrence": recurrence,
             "timezone": timezone_name,
         }
+    if tool == "calendar.cancel":
+        # Proposal form is one selector only: the model never pins
+        # what it saw. Local review resolves the confirmed event and
+        # pins its exact title/start into the approval payload; that
+        # normalized form is re-validated here at execution, so an
+        # event renamed or moved after the card is not cancelled in a
+        # state the user never approved.
+        if set(arguments) == {"event_id", "expected_title",
+                              "expected_start_at"}:
+            start = arguments.get("expected_start_at")
+            if isinstance(start, bool) or not isinstance(
+                    start, (int, float)) or not math.isfinite(start):
+                raise ToolError("invalid calendar.cancel expected_start_at")
+            return {
+                "event_id": _string(
+                    arguments.get("event_id"), "event_id", 180),
+                "expected_title": _string(
+                    arguments.get("expected_title"), "expected_title", 500),
+                "expected_start_at": float(start),
+            }
+        return _calendar_selector(tool, arguments)
     if tool in {"task.complete", "reminder.cancel"}:
         return _task_selector(tool, arguments)
     if tool == "task.delete":
@@ -1562,6 +1606,46 @@ def resolve_reopenable_task(store: Store, user_id: str,
 
 
 ALL_TASK_STATUSES = OPEN_TASK_STATUSES | FINISHED_TASK_STATUSES
+
+
+def resolve_cancellable_calendar_event(
+        store: Store, user_id: str, selector: dict[str, Any],
+        now: float) -> dict[str, Any]:
+    """Exactly one owned confirmed event that has not ended yet.
+
+    Missing, foreign, already-cancelled, already-ended, or ambiguous
+    (zero or several title matches) selectors raise instead of
+    guessing, so an approval card can never point at the wrong event.
+    """
+    event_id = selector.get("event_id")
+    if event_id:
+        row = store.get_calendar_event(user_id, event_id)
+        if row is None:
+            raise ToolError("calendar event not found for this user",
+                            "not_found")
+        if row.get("status") != "confirmed" or row.get("end_at", 0) <= now:
+            raise ToolError("calendar event is not cancellable",
+                            "not_cancellable")
+        return row
+    wanted = normalise_text(selector.get("title")
+                            or selector.get("query") or "")
+    if not wanted:
+        raise ToolError("calendar selector is empty")
+    rows = [
+        row for row in store.list_calendar_events(
+            user_id, start_at=0, end_at=4102444800, now=now)["items"]
+        if row.get("end_at", 0) > now
+    ]
+    exact = [r for r in rows if normalise_text(r.get("title", "")) == wanted]
+    matches = exact or [
+        r for r in rows if wanted in normalise_text(r.get("title", ""))
+    ]
+    if len(matches) != 1:
+        raise ToolError(
+            f"calendar selector matched {len(matches)} cancellable events",
+            "ambiguous_event" if matches else "not_found",
+        )
+    return matches[0]
 
 
 def resolve_deletable_task(store: Store, user_id: str,
@@ -3103,6 +3187,42 @@ def execute_local_tool(
             "deleted": True, "title": row["title"],
             "status": row["status"], "undoable": False,
             "live": False, "external_delivery": False,
+        }
+    elif tool == "calendar.cancel":
+        # Execution requires the review-pinned form: a bare selector
+        # never cancels. The event is re-resolved and its title/start
+        # must still match what the card showed, so a rename or move
+        # after the card fails closed. Cancellation is a status
+        # change, not a deletion, and nothing is sent externally.
+        if "expected_title" not in args or "expected_start_at" not in args:
+            raise ToolError(
+                "calendar.cancel needs review-pinned arguments",
+                "not_reviewed")
+        row = resolve_cancellable_calendar_event(store, user_id, args, now)
+        if (row.get("title") != args["expected_title"]
+                or row.get("start_at") != args["expected_start_at"]):
+            raise ToolError(
+                "calendar.cancel target changed since approval",
+                "stale_cancel")
+        try:
+            updated = store.update_calendar_event(
+                user_id, row["id"], {"status": "cancelled"}, now)
+        except CalendarError as exc:
+            raise ToolError(str(exc), exc.code) from exc
+        item = updated["item"]
+        result = {
+            "item": {
+                "title": item["title"][:200],
+                "start_at": item["start_at"], "end_at": item["end_at"],
+                "start_local": item["start_local"],
+                "end_local": item["end_local"],
+                "timezone": item["timezone"],
+                "location": item["location"][:200],
+                "status": item["status"],
+            },
+            "deleted": False,
+            "live": False,
+            "external_action": False,
         }
     elif tool == "notification.read_all":
         # Execution requires the review-pinned unread count: a bare
