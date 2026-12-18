@@ -49,6 +49,7 @@ from .integrations import (
     build_briefing,
     fetch_provider,
 )
+from .missed_promises import MISSED_PROMISE_SNOOZE_OPTIONS, MissedPromiseError
 from .notifications import NotificationControlError
 from .personal import build_local_brief
 from .personalization import PersonalizationError
@@ -635,6 +636,13 @@ def create_app(
         status = 404 if exc.code == "not_found" else 409
         return _json_error(status, str(exc), exc.code)
 
+    @app.exception_handler(MissedPromiseError)
+    async def missed_promise_error(_request: Request, exc: MissedPromiseError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else (
+            409 if exc.code == "invalid_state" else 400
+        )
+        return _json_error(status, str(exc), exc.code)
+
     @app.exception_handler(TaskError)
     async def task_error(_request: Request, exc: TaskError) -> JSONResponse:
         status = 404 if exc.code == "not_found" else 409
@@ -1051,6 +1059,48 @@ def create_app(
                 context.user_id, promise_id, payload.status, clock(), confirm=payload.confirm
             ),
             "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.get("/api/missed-promises")
+    def missed_promises(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        items = store.list_missed_promises(context.user_id, clock())
+        return {
+            "items": items,
+            "counts": {
+                "total": len(items),
+                "pending": sum(item["prompt_visible"] for item in items),
+            },
+            "options": list(MISSED_PROMISE_SNOOZE_OPTIONS),
+            "mode": "local_mock", "live": False,
+            "external_action": False, "external_delivery": False,
+        }
+
+    @router.post("/api/missed-promises/{promise_id}/acknowledge")
+    @router.post("/api/promises/{promise_id}/acknowledge")
+    def acknowledge_missed_promise(
+        promise_id: str, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            "item": store.acknowledge_missed_promise(
+                context.user_id, promise_id, clock()
+            ),
+            "mode": "local_mock", "live": False,
+            "external_action": False, "external_delivery": False,
+        }
+
+    @router.post("/api/missed-promises/{promise_id}/snooze")
+    @router.post("/api/promises/{promise_id}/snooze")
+    def snooze_missed_promise(
+        promise_id: str, payload: SnoozeIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        return {
+            "item": store.snooze_missed_promise(
+                context.user_id, promise_id, payload.minutes, clock()
+            ),
+            "options": list(MISSED_PROMISE_SNOOZE_OPTIONS),
+            "mode": "local_mock", "live": False,
+            "external_action": False, "external_delivery": False,
         }
 
     @router.post("/api/import/preview")

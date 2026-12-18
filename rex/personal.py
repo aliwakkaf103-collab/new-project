@@ -4,6 +4,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from .missed_promises import MISSED_PROMISE_SNOOZE_OPTIONS
 from .service import local_iso
 from .store import Store
 
@@ -79,23 +80,43 @@ def build_local_brief(store: Store, user_id: str, now: float | None = None) -> d
     ]
 
     proactive: list[dict[str, Any]] = []
-    for row in tasks:
-        if row["status"] == "pending" and row["due_at"] < now:
-            proactive.append({
-                "kind": "overdue_task", "reference_id": row["id"],
-                "text": f"مهمة متأخرة: {row['title']} — راجعها الآن.",
-            })
+    # Occurrence-backed prompts replace the old independent task/reminder
+    # prompts, preventing one commitment from appearing twice.  Reading or
+    # snoozing a notification does not itself acknowledge the missed promise.
+    missed_items = [
+        item for item in store.list_missed_promises(user_id, now)
+        if item["prompt_visible"]
+    ]
+    for item in missed_items:
+        legacy_kind = "reminder" if item["notification_id"] is not None else "overdue_task"
+        proactive.append({
+            "kind": legacy_kind,
+            "prompt_kind": "missed_promise",
+            "missed_promise": True,
+            "overdue": True,
+            "promise_id": item["id"],
+            "reference_id": item["source_id"],
+            "task_id": item["task_id"],
+            "occurrence_key": item["occurrence_key"],
+            "due_at": item["due_at"],
+            "status": item["status"],
+            "text": (
+                f"تذكير مستحق: {item['title']}."
+                if legacy_kind == "reminder"
+                else f"مهمة متأخرة: {item['title']} — راجعها الآن."
+            ),
+            "actions": ["acknowledge", "snooze"],
+            "snooze_options": list(MISSED_PROMISE_SNOOZE_OPTIONS),
+            "external_action": False,
+            "external_delivery": False,
+            "data_only": True,
+            "live": False,
+        })
     for row in goals:
         if row["status"] == "active" and row["target_at"] is not None and row["target_at"] <= now + week:
             proactive.append({
                 "kind": "goal_due", "reference_id": row["id"],
                 "text": f"هدف قريب: {row['title']} — حدّث تقدمه.",
-            })
-    for row in reminder_items:
-        if row["due_at"] <= now:
-            proactive.append({
-                "kind": "reminder", "reference_id": row["id"],
-                "text": f"تذكير مستحق: {row['title']}.",
             })
     for row in long_tasks:
         if row["status"] == "paused":

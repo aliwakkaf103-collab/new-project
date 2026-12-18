@@ -28,6 +28,7 @@ from .documents import (
     MAX_RETAINED_EXTRACTED_CHARS,
 )
 from .importer import ImportMixin
+from .missed_promises import MissedPromiseError, MissedPromiseMixin
 from .notifications import NotificationControlError, NotificationMixin
 from .personalization import PersonalizationError, PersonalizationMixin
 from .provenance import ProvenanceError, ProvenanceMixin
@@ -170,7 +171,7 @@ LEFT JOIN task_metadata ON task_metadata.task_id=tasks.id
 
 class Store(
     ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, NotificationMixin,
-    PersonalizationMixin,
+    PersonalizationMixin, MissedPromiseMixin,
 ):
     """A small, thread-safe store for the local V1-A journeys.
 
@@ -635,6 +636,20 @@ class Store(
                     ON auth_rate_limits(updated_at,key_hash);
                 CREATE INDEX IF NOT EXISTS auth_rate_limits_window
                     ON auth_rate_limits(window_start);
+                CREATE TABLE IF NOT EXISTS missed_promise_states(
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    task_id TEXT NOT NULL,
+                    occurrence_key TEXT NOT NULL,
+                    acknowledged_at REAL,
+                    snoozed_until REAL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY(user_id,occurrence_key),
+                    FOREIGN KEY(task_id,occurrence_key)
+                        REFERENCES task_occurrences(task_id,occurrence_key) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS missed_promise_states_user
+                    ON missed_promise_states(user_id,occurrence_key);
                 """
             )
             file_metadata_columns = {
@@ -724,7 +739,7 @@ class Store(
                     (row["user_id"], row["memory_key"], row["created_at"]),
                 )
             # Files predate the document batch.  Backfill metadata without
-            # changing the established v7 schema version or rewriting content.
+            # rewriting content; the v7 additive schema also includes prompt state.
             for row in self.db.execute("SELECT id,name,mime,content FROM files").fetchall():
                 try:
                     from .documents import document_format
@@ -2929,12 +2944,18 @@ class Store(
             ).fetchall()
         tasks = [dict(row) for row in task_rows]
         reminders = [dict(row) for row in reminder_rows]
+        promises = [
+            item for item in self.list_missed_promises(user_id, now, days=days)
+            if item["prompt_visible"]
+        ]
         return {
             "window": {"start": start, "end": now, "days": days},
             "tasks": tasks,
             "reminders": reminders,
-            "promises": [],
-            "counts": {"tasks": len(tasks), "reminders": len(reminders), "promises": 0},
+            "promises": promises,
+            "counts": {
+                "tasks": len(tasks), "reminders": len(reminders), "promises": len(promises)
+            },
             "live": False,
         }
 
@@ -4543,6 +4564,7 @@ class Store(
             "approvals": approvals,
             "long_tasks": long_tasks,
             "notifications": notifications,
+            "missed_promise_states": self.export_missed_promise_states(user_id),
             "files": files,
             "goals": goals,
             "notification_preferences": {
@@ -4589,8 +4611,8 @@ class Store(
             name: data.get(name, [])
             for name in (
                 "memories", "memory_history", "memory_derivatives", "tasks", "task_history",
-                "approvals", "long_tasks", "notifications", "files", "goals",
-                "conversation_turns", "brief_outbox", "people",
+                "approvals", "long_tasks", "notifications", "missed_promise_states",
+                "files", "goals", "conversation_turns", "brief_outbox", "people",
                 "personal_preferences", "personal_promises", "calendar_events",
                 "notification_type_preferences", "personalization_proposals",
                 "personalization_correction_patterns"
@@ -4615,6 +4637,12 @@ class Store(
         notifications = [
             self._validate_backup_notification(item) for item in sections["notifications"]
         ]
+        try:
+            missed_promise_states = self.validate_missed_promise_states_backup(
+                sections["missed_promise_states"]
+            )
+        except MissedPromiseError as exc:
+            raise StoreError(str(exc)) from exc
         files = [self._validate_backup_file(item) for item in sections["files"]]
         goals = [self._validate_backup_goal(item) for item in sections["goals"]]
         conversation_turns = [
@@ -4682,6 +4710,7 @@ class Store(
             self.db.execute("DELETE FROM personalization_correction_patterns WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM personalization_proposals WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM personal_promises WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM missed_promise_states WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM notifications WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM task_history WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM memory_history WHERE user_id=?", (user_id,))
@@ -4918,6 +4947,7 @@ class Store(
                         desired_key,
                     )
                     occurrence_key = restored_occurrence["occurrence_key"]
+                occurrence_key_map[(old_task_id, old_occurrence_key)] = occurrence_key
                 self.db.execute(
                     """
                     INSERT INTO notifications(
@@ -4955,6 +4985,12 @@ class Store(
                             event["created_at"],
                         ),
                     )
+            try:
+                restored_missed_promises = self.restore_missed_promise_states_locked(
+                    user_id, missed_promise_states, task_id_map, occurrence_key_map
+                )
+            except MissedPromiseError as exc:
+                raise StoreError(str(exc)) from exc
             for item in task_histories:
                 task_id = task_id_map.get(item["task_id"], item["task_id"])
                 before = self._remap_snapshot(
@@ -5146,6 +5182,8 @@ class Store(
                 counts["calendar_events"] = len(calendar_events)
             if notification_controls:
                 counts["notification_type_preferences"] = len(notification_controls)
+            if restored_missed_promises:
+                counts["missed_promise_states"] = restored_missed_promises
             if personalization_proposals:
                 counts["personalization_proposals"] = len(personalization_proposals)
             if personalization_correction_patterns:
