@@ -853,6 +853,7 @@ class Store:
         category: Any = _UNSET, person: Any = _UNSET, source_turn: Any = _UNSET,
         origin: Any = _UNSET, consent: Any = _UNSET, confirmed_at: Any = _UNSET,
         reason: Any = _UNSET, _audit_event: str = "memory.saved",
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         """Save a value and retain an immutable snapshot of every prior state."""
         now = float(time.time() if now is None else now)
@@ -863,7 +864,8 @@ class Store:
             raise StoreError("invalid memory fields")
         if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
             raise StoreError("invalid memory confidence")
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             before = self._memory_row_locked(user_id, key)
             prior = self._memory_snapshot(before) if before is not None else None
             category = (prior["category"] if prior else "fact") if category is _UNSET else category
@@ -963,6 +965,7 @@ class Store:
 
     def patch_memory(
         self, user_id: str, key: str, changes: dict[str, Any], now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         allowed = {
             "value", "source", "confidence", "category", "person", "source_turn",
@@ -982,6 +985,7 @@ class Store:
             source_turn=changes.get("source_turn", _UNSET), origin=changes.get("origin", _UNSET),
             consent=changes.get("consent", _UNSET), confirmed_at=changes.get("confirmed_at", _UNSET),
             reason=changes.get("reason", _UNSET), _audit_event="memory.corrected",
+            _manage_transaction=_manage_transaction,
         )
 
     def list_memories(

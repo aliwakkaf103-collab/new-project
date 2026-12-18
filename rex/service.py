@@ -394,6 +394,20 @@ class RexService:
                 item["review"]["findings"] = [str(exc)[:200]]
                 return item, None
             findings = ["local tool argument validation passed"]
+        if tool == "memory.correct":
+            # A correction for a key the user does not have can never
+            # execute; reject visibly instead of a dead approval card.
+            list_memories = getattr(self.store, "list_memories", None)
+            try:
+                rows = list_memories(user_id, query=normalized["key"]) \
+                    if list_memories is not None else []
+            except Exception:
+                rows = []
+            if not any(row.get("memory_key") == normalized["key"]
+                       for row in rows if isinstance(row, dict)):
+                item["review"]["findings"] = findings + [
+                    "memory.correct key not found for this user"]
+                return item, None
         requires_approval = tool in WRITE_TOOLS
         item.update({
             "arguments": normalized,

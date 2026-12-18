@@ -21,7 +21,7 @@ from .store import (
 )
 
 READ_ONLY_TOOLS = {"memory.search", "file.search", "reminder.parse"}
-WRITE_TOOLS = {"task.create", "goal.create", "goal.complete"}
+WRITE_TOOLS = {"task.create", "goal.create", "goal.complete", "memory.correct"}
 TOOL_DEFINITIONS = {
     "memory.search": {
         "title": "البحث في الذاكرة", "kind": "read",
@@ -46,6 +46,10 @@ TOOL_DEFINITIONS = {
     "goal.complete": {
         "title": "إكمال هدف محلي", "kind": "write",
         "description": "إكمال هدف مملوك بعد موافقة تطابق الحمولة تماماً.",
+    },
+    "memory.correct": {
+        "title": "تصحيح ذاكرة محلية", "kind": "write",
+        "description": "تصحيح قيمة ذاكرة موجودة ومملوكة بعد موافقة تطابق الحمولة تماماً؛ لا ينشئ ذاكرة جديدة.",
     },
 }
 
@@ -152,6 +156,15 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         if set(arguments) != {"goal_id"}:
             raise ToolError("goal.complete needs only goal_id")
         return {"goal_id": _string(arguments.get("goal_id"), "goal_id", 180)}
+    if tool == "memory.correct":
+        # Only the key and the new value: the model must never set
+        # provenance/consent/confidence metadata for a correction.
+        if set(arguments) != {"key", "value"}:
+            raise ToolError("memory.correct needs only key and value")
+        return {
+            "key": _string(arguments.get("key"), "key", 120),
+            "value": _string(arguments.get("value"), "value", 5000),
+        }
     raise ToolError("unknown local tool", "unknown_tool")
 
 
@@ -228,6 +241,14 @@ def execute_local_tool(
     elif tool == "goal.complete":
         result = store.complete_goal(
             user_id, args["goal_id"], now, _manage_transaction=manage_transaction
+        )
+    elif tool == "memory.correct":
+        # patch_memory fails closed when the key does not exist, so a
+        # correction can never silently create a new memory; prior value
+        # stays in memory_history and derivatives are flagged for review.
+        result = store.patch_memory(
+            user_id, args["key"], {"value": args["value"]}, now,
+            _manage_transaction=manage_transaction,
         )
     else:  # pragma: no cover - normalized catalog prevents this branch
         raise ToolError("unknown local tool", "unknown_tool")

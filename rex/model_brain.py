@@ -84,6 +84,7 @@ SYRIAN_SYSTEM_PROMPT = """أنت ريكس، مساعد شخصي بيحكي عر�
 - تذكير بوقت تقريبي («بكرا الصبح») يعني اقتراح reminder.create بالوقت النصي كما قاله المستخدم، بدون سؤال عن الساعة وبدون اختراع ساعة محددة.
 - اقتراح task.create يحتاج دائمًا title وdue_at بصيغة ISO كما ذكره المستخدم؛ بدون وقت مذكور لا تخترع due_at واسأل أو اقترح reminder.create بالوقت النصي.
 - اقتراح goal.create يحتاج title فقط، وdescription وtarget_at بصيغة ISO اختيارية كما ذكرها المستخدم؛ لا تخترع تاريخ هدف.
+- اقتراح memory.correct يحتاج key (مفتاح الذاكرة كما هو معروف من السياق أو من memory.search) وvalue (القيمة الجديدة فقط)؛ لا تخترع مفتاحًا، وإذا المفتاح مو معروف اقترح memory.search أولًا أو اسأل.
 لما تقترح أداة، اكتبها بسطر JSON واحد بهالشكل:
 {"tool_proposal": {"tool": "<name>", "arguments": {...}, "reason_ar": "<سبب قصير>"}}
 الأدوات المسموحة للقراءة: memory.search, file.search, reminder.parse, task.list, goal.list, brief.local
