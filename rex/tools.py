@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from .scheduling import DEFAULT_TIMEZONE
+from .scheduling import DEFAULT_TIMEZONE, ScheduleError, get_zone
 from .service import RexService, normalise_text, parse_datetime, parse_reminder
 from .store import (
     MAX_REPEAT_MINUTES,
@@ -22,7 +22,8 @@ from .store import (
 
 READ_ONLY_TOOLS = {"memory.search", "file.search", "reminder.parse"}
 WRITE_TOOLS = {
-    "task.create", "task.complete", "task.reschedule", "reminder.cancel",
+    "task.create", "task.complete", "task.reschedule",
+    "reminder.create", "reminder.cancel",
     "goal.create", "goal.complete", "memory.correct",
 }
 TOOL_DEFINITIONS = {
@@ -49,6 +50,10 @@ TOOL_DEFINITIONS = {
     "task.reschedule": {
         "title": "تأجيل مهمة محلية", "kind": "write",
         "description": "نقل موعد مهمة مفتوحة ومملوكة بعد موافقة تطابق الحمولة تماماً.",
+    },
+    "reminder.create": {
+        "title": "إنشاء تذكير محلي", "kind": "write",
+        "description": "إنشاء تذكير SQLite من نص المستخدم بعد موافقة تطابق الحمولة تماماً؛ الوقت يحسمه المحلل المحلي لا النموذج.",
     },
     "reminder.cancel": {
         "title": "إلغاء تذكير محلي", "kind": "write",
@@ -162,6 +167,64 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "priority": priority,
             "position": position,
             "idempotency_key": idempotency_key,
+        }
+    if tool == "reminder.create":
+        # Proposal form is exactly {"text"}: the user's reminder sentence
+        # as they said it.  The deterministic local parser -- never the
+        # model -- decides the title, due time and recurrence, so an
+        # approximate time («بكرا الصبح») cannot become an invented clock
+        # time.  The normalized form below is what an approval payload
+        # carries and what execution re-validates.
+        if set(arguments) == {"text"}:
+            text = _string(arguments.get("text"), "text", 4000)
+            try:
+                parsed = parse_reminder(text, now)
+            except Exception as exc:  # parser/scheduling failure: fail closed
+                raise ToolError("reminder.create text is not parseable") from exc
+            if parsed is None or parsed.get("needs_title") or not parsed.get("title"):
+                raise ToolError(
+                    "reminder.create text has no parseable time and title")
+            return {
+                "title": parsed["title"],
+                "due_at": float(parsed["due_at"]),
+                "repeat_minutes": int(parsed["repeat_minutes"]),
+                "recurrence": parsed["recurrence"],
+                "timezone": parsed["timezone"],
+            }
+        if set(arguments) != {
+            "title", "due_at", "repeat_minutes", "recurrence", "timezone",
+        }:
+            raise ToolError("reminder.create needs only text")
+        due_at = arguments.get("due_at")
+        if isinstance(due_at, bool) or not isinstance(due_at, (str, int, float)):
+            raise ToolError("invalid reminder due_at")
+        parsed_due = parse_datetime(due_at, now)
+        if not math.isfinite(parsed_due) or parsed_due <= now:
+            raise ToolError("reminder.create due_at must be in the future")
+        repeat = _integer(
+            arguments.get("repeat_minutes"), "repeat_minutes",
+            0, MAX_REPEAT_MINUTES)
+        recurrence = arguments.get("recurrence")
+        if recurrence not in {"none", "interval", "daily", "weekly"}:
+            raise ToolError("invalid recurrence")
+        if (
+            (recurrence == "none" and repeat != 0)
+            or (recurrence == "interval" and repeat <= 0)
+            or (recurrence == "daily" and repeat != 1_440)
+            or (recurrence == "weekly" and repeat != 10_080)
+        ):
+            raise ToolError("recurrence and repeat_minutes disagree")
+        timezone_name = _string(arguments.get("timezone"), "timezone", 100)
+        try:
+            get_zone(timezone_name)
+        except ScheduleError as exc:
+            raise ToolError("invalid timezone") from exc
+        return {
+            "title": _string(arguments.get("title"), "title", 500),
+            "due_at": parsed_due,
+            "repeat_minutes": repeat,
+            "recurrence": recurrence,
+            "timezone": timezone_name,
         }
     if tool in {"task.complete", "reminder.cancel"}:
         return _task_selector(tool, arguments)
@@ -311,6 +374,23 @@ def execute_local_tool(
             list_name=args["list_name"],
             priority=args["priority"],
             position=args["position"],
+            idempotency_key=idempotency_key,
+            _manage_transaction=manage_transaction,
+        )
+    elif tool == "reminder.create":
+        # Same idempotency discipline as task.create: replaying an
+        # approved payload returns the existing reminder, never a copy.
+        idempotency_key = "tool-" + sha256(
+            canonical_json({"user_id": user_id, "tool": tool, "arguments": args})
+        )[:40]
+        result = store.create_task(
+            user_id,
+            args["title"],
+            args["due_at"],
+            args["repeat_minutes"],
+            now=now,
+            recurrence=args["recurrence"],
+            timezone_name=args["timezone"],
             idempotency_key=idempotency_key,
             _manage_transaction=manage_transaction,
         )
