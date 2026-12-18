@@ -791,3 +791,61 @@ this code produced, not an audit trail or deletion against a future durable
 store. The D1 correction-pattern detector stays documented as not
 implemented. Activation remains gated on Ali's explicit approval; Instinct
 coordinates merges.
+
+## Completed batch: disabled Google write preparation contracts (approval-gated proposals, scope escalation blockers, synthetic evidence)
+
+Layers write *contracts* onto the read-only Google surface without enabling a
+single write. No OAuth, no credentials, no network — and execution is
+refused unconditionally.
+
+- **Approval-gated write proposals**
+  (`GET /api/integrations/google/write-proposals`,
+  `POST .../write-proposals/propose`, `POST .../write-proposals/execute`):
+  three proposed write operations (`calendar.insert` POST, `gmail.send`
+  POST, `drive.delete` DELETE), each naming the write scope it *would*
+  require. A proposal is an owner-bound contract: `status:
+  pending_approval`, `approval_required: true`, `execution:
+  blocked_in_preparation`, `writes_executed: 0`, and a tamper-evident
+  16-hex `proposal_id` derived from (operation, owner, requested_at) —
+  `_validate_write_proposal` recomputes it, so any field tamper fails as an
+  invalid proposal before the refusal. **Execution always refuses**:
+  `execute_write_proposal` validates then raises with "no approval flag
+  executes a Google write" for `approved` both false and true (and rejects
+  non-boolean flags). Unknown operations, missing owners, and non-finite
+  timestamps fail closed at proposal time.
+- **Scope escalation blockers**
+  (`GET /api/integrations/google/write-scopes`): `requested_write_scopes`
+  is permanently `[]`; six write scopes (`calendar`, `calendar.events`,
+  `gmail.send`, `gmail.modify`, `drive`, `drive.file`) are listed as
+  forbidden alongside the three allowed `.readonly` scopes;
+  `escalation_policy` states that expanding the readonly allowlist requires
+  a new explicitly approved batch and is blocked in preparation.
+  `resolve_write_scope` rejects **every** input — write scopes, readonly
+  scopes, empty, `None`, non-strings — with an escalation-blocked error,
+  and any supplied `?scope=` query parameter turns the whole route into a
+  422.
+- **Synthetic evidence** (`GET /api/integrations/google/write-evidence`):
+  one proposal per operation, each executed against (attempted) and
+  **refused**, with the refusal reason recorded:
+  `proposals_created: 3`, `executions_attempted: 3`, `executions_refused: 3`,
+  `writes_executed: 0`, `all_refused: true` — plus the synthetic fixture
+  targets per service (`synthetic://` source, two `synthetic-*` ids each,
+  `real_account_data: false`) a future write would have touched. Runs are
+  byte-identical at a fixed clock. `oauth_enabled`, `credential_lookup`,
+  `network_enabled`, `external_delivery` all false throughout.
+
+Evidence (local Python 3.11 venv, `tests/test_rex_*.py` glob):
+- targeted `tests/test_rex_google_write.py`: **6 passed / 0.69s** (catalog gates, owner-bound tamper-evident proposals, unconditional execution refusal incl. tampered/forged/wrong-status inputs, fail-closed scope resolution for every input shape, refusal evidence with synthetic targets and determinism, authenticated API with 401/403/422 and existing readiness unchanged);
+- Rex suite `tests/test_rex_*.py`: **321 passed / 40.46s** (315 at baseline after PR #23 + 6 new);
+- full repository `pytest -q`: **1708 passed, 10 skipped, 16 deselected, 0 failed / 131.85s**;
+- ruff check clean, bandit on `rex/google_write.py` clean, `py_compile` clean, `git diff --check` clean.
+
+Not done here (honest limits): no write is executed, no proposal leaves the
+process, no OAuth flow or credential is read, and no network request happens
+— the refusal paths are the product. Proposals are contracts, not approval
+records: nothing here interacts with the real approval store, and
+`pending_approval` never advances. Scope blockers are policy enforcement in
+code, not a Google-side configuration claim. Synthetic evidence shows local
+fixture targets only, not account state. Live Google writes remain a future
+explicitly approved batch (CHAN-A12/CHAN-A13). Instinct coordinates merges;
+activation remains gated on Ali's explicit approval.
