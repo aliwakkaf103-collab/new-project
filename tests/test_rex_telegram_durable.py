@@ -257,6 +257,57 @@ def test_duplicate_guard_skips_replays_and_never_double_writes():
     assert len(guard["ledger"]) == guard["events_total"]
 
 
+@pytest.mark.parametrize(
+    "kind_fields",
+    [
+        {},
+        {"kind": None},
+        {"kind": "synthetic-unknown"},
+        {"kind": " stop "},
+        {"kind": 7},
+        {"kind": False},
+        {"kind": ["opt_in"]},
+        {"kind": {"label": "synthetic-kind"}},
+    ],
+)
+def test_duplicate_guard_rejects_invalid_kinds_without_echoing_them(kind_fields):
+    guard = telegram_duplicate_guard(
+        owner_user_id="synthetic-owner",
+        events=[
+            {"event_id": "synthetic-event", **kind_fields},
+            {"event_id": "synthetic-event", "kind": "stop"},
+        ],
+    )
+
+    assert guard["ledger"][0] == {
+        "event_id": "synthetic-event",
+        "kind": None,
+        "action": "rejected_invalid",
+        "consent_write": 0,
+        "reason": "event kind is not allowlisted",
+    }
+    assert guard["ledger"][1]["kind"] == "stop"
+    assert guard["ledger"][1]["action"] == "processed"
+    assert guard["rejected_invalid"] == 1
+    assert guard["skipped_duplicates"] == 0
+    assert guard["consent_writes_designed"] == 1
+
+
+def test_duplicate_guard_does_not_echo_invalid_kind_when_id_is_rejected_first():
+    guard = telegram_duplicate_guard(
+        owner_user_id="synthetic-owner",
+        events=[{"event_id": " ", "kind": "synthetic-unknown"}],
+    )
+
+    assert guard["ledger"] == [{
+        "event_id": None,
+        "kind": None,
+        "action": "rejected_invalid",
+        "consent_write": 0,
+        "reason": "event_id must be a bounded, whitespace-free, control-character-free string",
+    }]
+
+
 def test_duplicate_guard_rejects_invalid_event_identifiers():
     """Regression: whitespace/control-character ids must never be processed.
 
@@ -458,6 +509,13 @@ def test_telegram_consent_api_is_authenticated_and_sends_nothing(monkeypatch):
         assert guard_body["processed"] == 1
         assert guard_body["skipped_duplicates"] == 1
         assert guard_body["rejected_invalid"] == 3
+        assert guard_body["ledger"][2] == {
+            "event_id": "synthetic-u2",
+            "kind": None,
+            "action": "rejected_invalid",
+            "consent_write": 0,
+            "reason": "event kind is not allowlisted",
+        }
         assert guard_body["consent_writes_designed"] == 1
         assert (
             guard_body["processed"]
