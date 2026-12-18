@@ -651,6 +651,48 @@ class RexService:
                 + f" interval_minutes={current.get('interval_minutes')}"]
             normalized = {"enabled": normalized["enabled"],
                           "interval_minutes": interval}
+        if tool == "notification.preferences.set":
+            # Pin the full resolved preference state into the approval
+            # payload (current values for fields the user did not
+            # state) and reject a no-op, or enabling quiet hours with
+            # no times anywhere, visibly instead of a dead card.
+            try:
+                current = self.store.get_notification_preferences(user_id)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            pinned = {
+                "quiet_enabled": normalized.get(
+                    "quiet_enabled", bool(current.get("quiet_enabled"))),
+                "quiet_start": normalized.get(
+                    "quiet_start", current.get("quiet_start")),
+                "quiet_end": normalized.get(
+                    "quiet_end", current.get("quiet_end")),
+                "timezone": normalized.get(
+                    "timezone", current.get("timezone")),
+            }
+            if pinned["quiet_enabled"] and (
+                    pinned["quiet_start"] is None
+                    or pinned["quiet_end"] is None):
+                item["review"]["findings"] = findings + [
+                    "notification.preferences.set enabling quiet hours "
+                    "needs quiet_start and quiet_end"]
+                return item, None
+            if pinned["quiet_enabled"] == bool(
+                    current.get("quiet_enabled")) \
+                    and pinned["quiet_start"] == current.get("quiet_start") \
+                    and pinned["quiet_end"] == current.get("quiet_end") \
+                    and pinned["timezone"] == current.get("timezone"):
+                item["review"]["findings"] = findings + [
+                    "notification.preferences.set changes nothing"]
+                return item, None
+            findings = findings + [
+                "notification.preferences.set current quiet_enabled="
+                + str(bool(current.get("quiet_enabled")))
+                + f" quiet_start={current.get('quiet_start')}"
+                + f" quiet_end={current.get('quiet_end')}"
+                + f" timezone={current.get('timezone')}"]
+            normalized = pinned
         requires_approval = tool in WRITE_TOOLS
         item.update({
             "arguments": normalized,

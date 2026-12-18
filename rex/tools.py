@@ -26,7 +26,7 @@ READ_ONLY_TOOLS = {
     "memory.search", "file.search", "reminder.parse",
     "task.list", "goal.list", "brief.local", "notification.list",
     "memory.list", "file.list", "approval.list", "longtask.list",
-    "brief.schedule", "occurrence.list",
+    "brief.schedule", "occurrence.list", "notification.preferences",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -39,7 +39,7 @@ WRITE_TOOLS = {
     "longtask.create", "longtask.pause", "longtask.resume",
     "longtask.cancel", "brief.schedule.set",
     "occurrence.complete", "occurrence.cancel",
-    "occurrence.reschedule",
+    "occurrence.reschedule", "notification.preferences.set",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -93,6 +93,10 @@ TOOL_DEFINITIONS = {
     "occurrence.list": {
         "title": "عرض أحداث مهمة متكررة", "kind": "read",
         "description": "عرض أحداث مهمة مملوكة واحدة (موعد وحالة) بحد أقصى محدود، دون مفاتيح داخلية.",
+    },
+    "notification.preferences": {
+        "title": "عرض تفضيلات الإشعارات المحلية", "kind": "read",
+        "description": "عرض المنطقة الزمنية وساعات الهدوء المحلية للمستخدم فقط؛ لا إرسال خارجي.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -205,6 +209,10 @@ TOOL_DEFINITIONS = {
     "occurrence.reschedule": {
         "title": "تأجيل حدث واحد من سلسلة متكررة", "kind": "write",
         "description": "نقل حدث واحد معلّق أو مُطلَق من مهمة متكررة مملوكة إلى موعد مستقبلي بعد موافقة تطابق الحمولة تماماً؛ بقية السلسلة لا تتغير.",
+    },
+    "notification.preferences.set": {
+        "title": "ضبط تفضيلات الإشعارات المحلية", "kind": "write",
+        "description": "ضبط المنطقة الزمنية وساعات الهدوء المحلية كما ذكرها المستخدم بعد موافقة تطابق الحمولة تماماً؛ الإشعارات محلية ولا تُرسل خارجيًا.",
     },
 }
 
@@ -399,10 +407,64 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             query = _string(query, "query", 200)
         limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
         return {"status": status, "query": query, "limit": limit}
-    if tool in {"brief.local", "brief.schedule"}:
+    if tool in {"brief.local", "brief.schedule", "notification.preferences"}:
         if arguments:
             raise ToolError(f"{tool} takes no arguments")
         return {}
+    if tool == "notification.preferences.set":
+        # Proposal form: any subset of quiet_enabled / quiet_start /
+        # quiet_end / timezone the user stated (times as "HH:MM");
+        # local review pins the full resolved state (current values
+        # for unstated fields, times as minutes) into the approval
+        # payload, and that pinned form is re-validated here at
+        # execution. The model can never name a user or a deferral.
+        allowed = {"quiet_enabled", "quiet_start", "quiet_end", "timezone"}
+        if not arguments or not set(arguments) <= allowed:
+            raise ToolError(
+                "notification.preferences.set needs quiet_enabled, "
+                "quiet_start, quiet_end and/or timezone only")
+        result: dict[str, Any] = {}
+        if "quiet_enabled" in arguments:
+            if not isinstance(arguments["quiet_enabled"], bool):
+                raise ToolError(
+                    "notification.preferences.set quiet_enabled must be "
+                    "a boolean")
+            result["quiet_enabled"] = arguments["quiet_enabled"]
+        for key in ("quiet_start", "quiet_end"):
+            if key not in arguments:
+                continue
+            value = arguments[key]
+            if value is None:
+                result[key] = None
+            elif isinstance(value, int) and not isinstance(value, bool):
+                if not 0 <= value <= 1439:
+                    raise ToolError(f"invalid {key}")
+                result[key] = value
+            elif isinstance(value, str):
+                parts = value.strip().split(":")
+                if len(parts) != 2 or not all(
+                        p.isdigit() and len(p) == 2 for p in parts):
+                    raise ToolError(f"{key} must be HH:MM")
+                hour, minute = int(parts[0]), int(parts[1])
+                if hour > 23 or minute > 59:
+                    raise ToolError(f"{key} must be HH:MM")
+                result[key] = hour * 60 + minute
+            else:
+                raise ToolError(f"{key} must be HH:MM")
+        if ("quiet_start" in result) != ("quiet_end" in result):
+            raise ToolError(
+                "quiet_start and quiet_end must be provided together")
+        if result.get("quiet_start") is not None and \
+                result.get("quiet_start") == result.get("quiet_end"):
+            raise ToolError("quiet start and end must differ")
+        if "timezone" in arguments:
+            timezone = _string(arguments["timezone"], "timezone", 64)
+            try:
+                get_zone(timezone)
+            except ScheduleError as exc:
+                raise ToolError(str(exc)) from exc
+            result["timezone"] = timezone.strip()
+        return result
     if tool == "brief.schedule.set":
         # Proposal form is {enabled} plus an optional interval the user
         # stated; local review pins the exact interval (the current one
@@ -1167,6 +1229,21 @@ def execute_local_tool(
             "live": False,
             "external_delivery": False,
         }
+    elif tool == "notification.preferences":
+        prefs = store.get_notification_preferences(user_id)
+        quiet = store.notification_quiet_status(user_id, now)
+        result = {
+            "timezone": prefs.get("timezone"),
+            "quiet_enabled": bool(prefs.get("quiet_enabled")),
+            "quiet_start": prefs.get("quiet_start"),
+            "quiet_end": prefs.get("quiet_end"),
+            "quiet_now": bool(quiet.get("quiet")),
+            "deliver_at": quiet.get("deliver_at"),
+            "updated_at": prefs.get("updated_at"),
+            "citation_scope": "owner_only",
+            "live": False,
+            "external_delivery": False,
+        }
     elif tool == "occurrence.list":
         row = _resolve_task(store, user_id, args, ALL_TASK_STATUSES, "owned")
         rows = store.list_task_occurrences(user_id, row["id"])
@@ -1588,6 +1665,36 @@ def execute_local_tool(
             "enabled": bool(updated.get("enabled")),
             "interval_minutes": updated.get("interval_minutes"),
             "next_at": updated.get("next_at"),
+            "updated_at": updated.get("updated_at"),
+            "live": False,
+            "external_delivery": False,
+        }
+    elif tool == "notification.preferences.set":
+        # Execution requires the review-pinned full state; a partial
+        # proposal can never guess the unstated fields.
+        pinned = {"quiet_enabled", "quiet_start", "quiet_end", "timezone"}
+        if set(args) != pinned:
+            raise ToolError(
+                "notification.preferences.set needs review-pinned "
+                "quiet_enabled, quiet_start, quiet_end and timezone",
+                "no_change")
+        current = store.get_notification_preferences(user_id)
+        if bool(current.get("quiet_enabled")) == args["quiet_enabled"] \
+                and current.get("quiet_start") == args["quiet_start"] \
+                and current.get("quiet_end") == args["quiet_end"] \
+                and current.get("timezone") == args["timezone"]:
+            raise ToolError(
+                "notification.preferences.set changes nothing", "no_change")
+        updated = store.update_notification_preferences(
+            user_id, args["timezone"], args["quiet_enabled"],
+            args["quiet_start"], args["quiet_end"], now=now,
+            _manage_transaction=manage_transaction,
+        )
+        result = {
+            "timezone": updated.get("timezone"),
+            "quiet_enabled": bool(updated.get("quiet_enabled")),
+            "quiet_start": updated.get("quiet_start"),
+            "quiet_end": updated.get("quiet_end"),
             "updated_at": updated.get("updated_at"),
             "live": False,
             "external_delivery": False,

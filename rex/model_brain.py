@@ -59,7 +59,7 @@ READ_TOOLS = frozenset({"memory.search", "file.search", "reminder.parse",
                         "notification.list", "memory.list",
                         "file.list", "approval.list",
                         "longtask.list", "brief.schedule",
-                        "occurrence.list"})
+                        "occurrence.list", "notification.preferences"})
 WRITE_TOOLS = frozenset({"task.create", "task.complete", "task.reschedule",
                          "task.reopen", "task.rename", "task.undo",
                          "memory.undo",
@@ -73,7 +73,8 @@ WRITE_TOOLS = frozenset({"task.create", "task.complete", "task.reschedule",
                          "longtask.resume", "longtask.cancel",
                          "brief.schedule.set",
                          "occurrence.complete", "occurrence.cancel",
-                         "occurrence.reschedule"})
+                         "occurrence.reschedule",
+                         "notification.preferences.set"})
 FORBIDDEN_TOOLS = frozenset({"payment", "shell", "network.fetch", "email.send",
                              "file.delete", "account.link", "publish"})
 
@@ -117,8 +118,9 @@ SYRIAN_SYSTEM_PROMPT = """أنت ريكس، مساعد شخصي بيحكي عر�
 - تراجع صريح عن تغيير مهمة («تراجع عن إكمال مهمة كذا/رجّعها متل ما كانت») يعني اقتراح task.undo بالمحدد (task_id معروف أو title كما قاله المستخدم) فقط، بدون history_id أبدًا؛ وتراجع صريح عن تصحيح ذاكرة («رجّع معلومة كذا متل ما كانت») يعني memory.undo بـkey الدقيق المعروف فقط. التراجع ما بيحذف مهمة وما بيستعيد محذوفة، وكلها بدها موافقة.
 - سؤال عن إشعاراته («شو عندي إشعارات») يعني اقتراح notification.list. تأجيل إشعار («أجّل إشعار كذا ربع ساعة») يعني notification.snooze بالمحدد (notification_id معروف أو title كما قاله) وminutes واحدة من 5/15/30/60 كما ذكرها المستخدم فقط؛ بدون مدة مذكورة اسأل ولا تخترع. تعليم إشعار مقروءًا بطلب صريح notification.read بالمحدد نفسه، وكلها بدها موافقة.
 - سؤال عن أحداث مهمة متكررة («شو مواعيد دوا الضغط الجاية») يعني اقتراح occurrence.list بمحدد المهمة (task_id معروف أو title كما قاله المستخدم) واختياريًا status/limit بس. إكمال حدث واحد بس («خلصت جرعة اليوم، بس هالمرة») يعني occurrence.complete، وإلغاء حدث واحد («ألغي جرعة بكرا بس») occurrence.cancel، وتأجيل حدث واحد («أجّل جرعة بكرا ليومين») occurrence.reschedule بـnew_due_at بصيغة ISO كما ذكره المستخدم؛ occurrence_due_at اختياري بس إذا ذكر موعد الحدث الدقيق، وبدونه المقصود الحدث الحالي، ولا تخترع occurrence_key أبدًا. هاي الأدوات لحدث واحد والسلسلة بتضل؛ إلغاء السلسلة كلها reminder.cancel وإكمال المهمة كلها task.complete، وكل الكتابة بدها موافقة.
-الأدوات المسموحة للقراءة: memory.search, file.search, reminder.parse, task.list, goal.list, brief.local, notification.list, memory.list, file.list, approval.list, longtask.list, brief.schedule, occurrence.list
-أدوات الكتابة (بدها موافقة): task.create, task.complete, task.reschedule, task.reopen, task.rename, task.undo, memory.undo, goal.create, goal.complete, goal.progress, goal.archive, goal.reopen, goal.update, memory.correct, memory.remember, memory.forget, reminder.create, reminder.cancel, notification.snooze, notification.read, longtask.create, longtask.pause, longtask.resume, longtask.cancel, brief.schedule.set, occurrence.complete, occurrence.cancel, occurrence.reschedule
+- سؤال عن ساعات الهدوء أو المنطقة الزمنية للإشعارات («ساعات الهدوء مفعّلة؟») يعني اقتراح notification.preferences بلا حجج. ضبطها بطلب صريح («فعّل الهدوء من 23:00 لـ07:00» أو «وقّف ساعات الهدوء» أو «منطقتي الزمنية Asia/Damascus») يعني اقتراح notification.preferences.set بـquiet_enabled و/أو quiet_start وquiet_end بصيغة HH:MM كما ذكرها المستخدم و/أو timezone بصيغة IANA كما ذكرها فقط؛ لا تخترع أوقاتًا ولا منطقة زمنية، والإشعارات محلية وما بتنبعت لبرا، وبدها موافقة.
+الأدوات المسموحة للقراءة: memory.search, file.search, reminder.parse, task.list, goal.list, brief.local, notification.list, memory.list, file.list, approval.list, longtask.list, brief.schedule, occurrence.list, notification.preferences
+أدوات الكتابة (بدها موافقة): task.create, task.complete, task.reschedule, task.reopen, task.rename, task.undo, memory.undo, goal.create, goal.complete, goal.progress, goal.archive, goal.reopen, goal.update, memory.correct, memory.remember, memory.forget, reminder.create, reminder.cancel, notification.snooze, notification.read, longtask.create, longtask.pause, longtask.resume, longtask.cancel, brief.schedule.set, occurrence.complete, occurrence.cancel, occurrence.reschedule, notification.preferences.set
 ممنوع تقترح دفع أو إرسال أو نشر أو ربط حسابات أو حذف ملفات/حسابات؛ الحذف الوحيد المسموح اقتراحه هو memory.forget بطلب صريح من المستخدم وبموافقته."""
 
 

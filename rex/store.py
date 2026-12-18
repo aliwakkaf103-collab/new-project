@@ -1938,7 +1938,11 @@ class Store:
         quiet_start: int | None,
         quiet_end: int | None,
         now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
+        # _manage_transaction=False lets an approval executor update the
+        # preferences inside the approval-consumption transaction, so
+        # the card and the change commit or roll back together.
         now = time.time() if now is None else float(now)
         try:
             get_zone(timezone_name)
@@ -1956,7 +1960,8 @@ class Store:
             raise StoreError("quiet start and end must be provided together")
         if enabled and (start is None or end is None or start == end):
             raise StoreError("enabled quiet hours need two different times")
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             self.db.execute(
                 """
                 INSERT INTO notification_preferences(
