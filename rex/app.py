@@ -26,6 +26,7 @@ from .documents import (
     summarise_document,
 )
 from .google_readonly import google_readonly_plan
+from .integration_factory import create_integration, integration_factory_catalog
 from .integrations import (
     PROVIDER_LABELS,
     SCENARIOS,
@@ -970,6 +971,7 @@ def create_app(
         return {
             "providers": [{"id": key, "title": value, "mode": "simulation"} for key, value in PROVIDER_LABELS.items()],
             "scenarios": sorted(SCENARIOS),
+            "factory": integration_factory_catalog(),
             "live": False,
             "real_account_connections": False,
         }
@@ -980,6 +982,14 @@ def create_app(
         _context: AuthContext = Depends(current_user),
     ) -> dict[str, Any]:
         return google_readonly_plan(operation)
+
+    @router.get("/api/integrations/factory/{provider}")
+    def factory_simulated_provider(
+        provider: str,
+        scenario: str = "complete",
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return create_integration(provider, scenario).fetch(clock())
 
     @router.get("/api/integrations/{provider}")
     def simulated_provider(
