@@ -29,6 +29,7 @@ READ_ONLY_TOOLS = {
     "brief.schedule", "occurrence.list", "notification.preferences",
     "conversation.preferences", "memory.history", "task.history",
     "goal.history", "longtask.detail", "audit.list",
+    "task.detail", "goal.detail",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -124,6 +125,14 @@ TOOL_DEFINITIONS = {
     "audit.list": {
         "title": "عرض سجل التدقيق المحلي", "kind": "read",
         "description": "عرض أحدث أحداث تدقيق مملوكة (اسم الحدث ووقته) مع حالة سلامة السلسلة، بحد أقصى محدود ودون بصمات أو بيانات خام؛ قراءة فقط.",
+    },
+    "task.detail": {
+        "title": "عرض تفاصيل مهمة محلية", "kind": "read",
+        "description": "عرض مهمة مملوكة واحدة (عنوان وحالة وموعد وتكرار وقائمة وأولوية) دون مفاتيح داخلية؛ قراءة فقط لا تعدّل ولا تحذف.",
+    },
+    "goal.detail": {
+        "title": "عرض تفاصيل هدف محلي", "kind": "read",
+        "description": "عرض هدف مملوك واحد (عنوان ووصف مقصوص وحالة وتقدّم وموعد)؛ قراءة فقط لا تعدّل ولا تحذف.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -479,6 +488,14 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         # model can never name another user or turn a detail read
         # into starting/advancing steps.
         return _longtask_selector(tool, arguments)
+    if tool == "task.detail":
+        # Read-only detail: one owned task selector only, any status.
+        # The model can never name another user or turn a detail read
+        # into a mutation.
+        return _task_selector(tool, arguments)
+    if tool == "goal.detail":
+        # Read-only detail: one owned goal selector only, any status.
+        return _goal_selector(tool, arguments)
     if tool == "audit.list":
         # Read-only audit slice: optional event query + bounded limit
         # only. Hashes and raw event data never leave the store.
@@ -1672,6 +1689,42 @@ def execute_local_tool(
             ],
             "created_at": row.get("created_at"),
             "updated_at": row.get("updated_at"),
+            "citation_scope": "owner_only",
+        }
+    elif tool == "task.detail":
+        # Owner-scoped projection: no user_id, idempotency key,
+        # recurrence anchor, or review reason leaves the store.
+        row = _resolve_task(store, user_id, args, ALL_TASK_STATUSES, "owned")
+        result = {
+            "id": row["id"], "title": row["title"],
+            "status": row["status"], "due_at": row["due_at"],
+            "recurrence": row.get("recurrence"),
+            "repeat_minutes": row.get("repeat_minutes", 0),
+            "timezone": row.get("timezone"),
+            "list_name": row.get("list_name", "personal"),
+            "priority": row.get("priority", 0),
+            "created_at": row.get("created_at"),
+            "updated_at": row.get("updated_at"),
+            "completed_at": row.get("completed_at"),
+            "last_fired_at": row.get("last_fired_at"),
+            "citation_scope": "owner_only",
+        }
+    elif tool == "goal.detail":
+        # Owner-scoped projection; description truncated, no user_id.
+        row = _resolve_goal(
+            store, user_id, args,
+            {"active", "completed", "archived"}, "owned")
+        description = row.get("description")
+        result = {
+            "id": row["id"], "title": row["title"],
+            "description": (description[:2000]
+                            if isinstance(description, str) else None),
+            "status": row["status"],
+            "progress": row.get("progress", 0),
+            "target_at": row.get("target_at"),
+            "created_at": row.get("created_at"),
+            "updated_at": row.get("updated_at"),
+            "completed_at": row.get("completed_at"),
             "citation_scope": "owner_only",
         }
     elif tool == "audit.list":
