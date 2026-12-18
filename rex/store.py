@@ -1,6 +1,7 @@
 """SQLite persistence for the isolated Rex V1 local prototype.
 
-The store deliberately contains no provider credentials and no network clients.  All
+The store deliberately contains no provider credentials and no network clients.  An
+optional storage key is held only in memory for SQLCipher/backup encryption.  All
 queries are scoped by user id; session tokens are stored only as hashes.
 """
 from __future__ import annotations
@@ -16,8 +17,9 @@ import sqlite3
 import threading
 import time
 import unicodedata
+from contextlib import nullcontext, suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .scheduling import (
     DEFAULT_TIMEZONE,
@@ -29,15 +31,30 @@ from .scheduling import (
     parse_recurrence_anchor,
     quiet_info,
 )
+from .storage_crypto import (
+    StorageError,
+    database_kind,
+    decrypt_backup,
+    encrypt_backup,
+    open_sqlcipher,
+    parse_storage_key,
+)
 
 SESSION_TTL = 8 * 60 * 60
 APPROVAL_TTL = 15 * 60
 MAX_REPEAT_MINUTES = 7 * 24 * 60
 LONG_TASK_STATUSES = {"pending", "running", "paused", "interrupted", "completed", "cancelled"}
 NOTIFICATION_STATUSES = {"unread", "snoozed", "read", "cancelled"}
+GOAL_STATUSES = {"active", "completed", "archived"}
 SNOOZE_OPTIONS = (5, 15, 30, 60)
 MAX_FILES_PER_USER = 1000
 MAX_USER_FILE_BYTES = 50 * 1024 * 1024
+MAX_GOALS_PER_USER = 1000
+MAX_TOOL_RESULT_BYTES = 100_000
+MAX_CONVERSATION_TURNS = 100
+MAX_CONVERSATION_HISTORY = 1000
+MAX_BRIEF_OUTBOX = 200
+DEFAULT_BRIEF_INTERVAL = 1440
 
 
 class StoreError(ValueError):
@@ -64,6 +81,12 @@ class NotificationError(StoreError):
 
 class TaskError(StoreError):
     def __init__(self, message: str, code: str = "invalid_task"):
+        super().__init__(message)
+        self.code = code
+
+
+class GoalError(StoreError):
+    def __init__(self, message: str, code: str = "invalid_goal"):
         super().__init__(message)
         self.code = code
 
@@ -137,19 +160,49 @@ class Store:
     WAL and a busy timeout; ``:memory:`` is supported for isolated unit tests.
     """
 
-    def __init__(self, path: str | Path = ":memory:"):
+    def __init__(
+        self, path: str | Path = ":memory:", *, storage_key: str | bytes | None = None
+    ):
         self.path = str(path)
+        try:
+            self.storage_key = parse_storage_key(storage_key)
+            kind = database_kind(self.path)
+        except (StorageError, OSError) as exc:
+            raise StoreError(str(exc)) from exc
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.path, check_same_thread=False, timeout=10)
-        self.db.row_factory = sqlite3.Row
+        if self.storage_key is not None and kind == "plaintext":
+            raise StoreError(
+                "plaintext database requires offline migration; run "
+                "python -m rex.storage_crypto with REX_STORAGE_KEY while Rex is stopped"
+            )
+        if self.storage_key is None and kind == "encrypted":
+            raise StoreError("database is encrypted; REX_STORAGE_KEY is required")
+        try:
+            if self.storage_key is not None:
+                self.db = open_sqlcipher(self.path, self.storage_key)
+            else:
+                self.db = sqlite3.connect(self.path, check_same_thread=False, timeout=10)
+                self.db.row_factory = sqlite3.Row
+        except StorageError as exc:
+            raise StoreError(str(exc)) from exc
+        self.storage_encrypted = self.storage_key is not None
         self.lock = threading.RLock()
-        self.db.execute("PRAGMA foreign_keys=ON")
-        self.db.execute("PRAGMA busy_timeout=5000")
-        if self.path != ":memory:":
-            self.db.execute("PRAGMA journal_mode=WAL")
-            self.db.execute("PRAGMA synchronous=NORMAL")
-        self._migrate()
+        try:
+            self.db.execute("PRAGMA foreign_keys=ON")
+            self.db.execute("PRAGMA busy_timeout=5000")
+            if self.path != ":memory:":
+                self.db.execute("PRAGMA journal_mode=WAL")
+                self.db.execute("PRAGMA synchronous=NORMAL")
+            self._migrate()
+        except StoreError:
+            with suppress(Exception):
+                self.db.close()
+            raise
+        except Exception:
+            with suppress(Exception):
+                self.db.close()
+            raise StoreError("unable to initialize SQLite database") from None
 
     def _migrate(self) -> None:
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
@@ -237,6 +290,19 @@ class Store:
                     last_fired_at REAL
                 );
                 CREATE INDEX IF NOT EXISTS tasks_user_due ON tasks(user_id, status, due_at);
+                CREATE TABLE IF NOT EXISTS goals(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    target_at REAL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    progress INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    completed_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS goals_user ON goals(user_id, status, updated_at);
                 CREATE TABLE IF NOT EXISTS approvals(
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -297,6 +363,20 @@ class Store:
                     created_at REAL NOT NULL,
                     PRIMARY KEY(task_id, step_index)
                 );
+                CREATE TABLE IF NOT EXISTS long_task_tools(
+                    task_id TEXT NOT NULL REFERENCES long_tasks(id) ON DELETE CASCADE,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    step_index INTEGER NOT NULL,
+                    tool TEXT NOT NULL,
+                    arguments TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    result TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY(task_id, step_index)
+                );
+                CREATE INDEX IF NOT EXISTS long_task_tools_user
+                    ON long_task_tools(user_id, task_id, step_index);
                 CREATE TABLE IF NOT EXISTS notifications(
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -332,6 +412,40 @@ class Store:
                     quiet_end INTEGER,
                     updated_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS conversation_preferences(
+                    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    max_turns INTEGER NOT NULL DEFAULT 20,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS conversation_turns(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    context_json TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS conversation_turns_user
+                    ON conversation_turns(user_id, id);
+                CREATE TABLE IF NOT EXISTS brief_schedules(
+                    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    interval_minutes INTEGER NOT NULL DEFAULT 1440,
+                    next_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS brief_outbox(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    due_at REAL NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at REAL NOT NULL,
+                    claimed_at REAL,
+                    UNIQUE(user_id, due_at)
+                );
+                CREATE INDEX IF NOT EXISTS brief_outbox_user
+                    ON brief_outbox(user_id, status, due_at);
                 CREATE TABLE IF NOT EXISTS task_metadata(
                     task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -536,6 +650,128 @@ class Store:
             return
         with self.lock, self.db:
             self.db.execute("DELETE FROM sessions WHERE token_hash=?", (sha256(token),))
+
+    # ---- opt-in conversation context ---------------------------------------
+    @staticmethod
+    def _conversation_turn_dict(row: sqlite3.Row) -> dict[str, Any]:
+        result = dict(row)
+        try:
+            context = json.loads(result.pop("context_json") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            context = {}
+        result["context"] = context if isinstance(context, dict) else {}
+        return result
+
+    def get_conversation_preferences(self, user_id: str) -> dict[str, Any]:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM conversation_preferences WHERE user_id=?", (user_id,)
+            ).fetchone()
+        if row is None:
+            return {"enabled": False, "max_turns": 20, "updated_at": None}
+        return {
+            "enabled": bool(row["enabled"]), "max_turns": row["max_turns"],
+            "updated_at": row["updated_at"],
+        }
+
+    def set_conversation_preferences(
+        self, user_id: str, enabled: bool, max_turns: int = 20,
+        now: float | None = None, *, clear: bool = False,
+    ) -> dict[str, Any]:
+        now = time.time() if now is None else now
+        if not isinstance(enabled, bool) or isinstance(max_turns, bool) or not isinstance(max_turns, int) or not 1 <= max_turns <= MAX_CONVERSATION_TURNS:
+            raise StoreError("invalid conversation preferences")
+        with self.lock, self.db:
+            cleared = 0
+            if clear:
+                cleared = self.db.execute(
+                    "DELETE FROM conversation_turns WHERE user_id=?", (user_id,)
+                ).rowcount
+            self.db.execute(
+                """
+                INSERT INTO conversation_preferences(user_id,enabled,max_turns,updated_at)
+                VALUES(?,?,?,?)
+                ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled,
+                    max_turns=excluded.max_turns,updated_at=excluded.updated_at
+                """,
+                (user_id, int(enabled), max_turns, now),
+            )
+            self._audit_locked(
+                user_id, "conversation.preferences",
+                {"enabled": enabled, "max_turns": max_turns, "cleared": cleared}, now,
+            )
+            row = self.db.execute(
+                "SELECT * FROM conversation_preferences WHERE user_id=?", (user_id,)
+            ).fetchone()
+        return {"enabled": bool(row["enabled"]), "max_turns": row["max_turns"], "updated_at": row["updated_at"]}
+
+    def append_conversation_turn(
+        self, user_id: str, role: str, content: str, now: float | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Append a turn only while the user has explicitly enabled local history."""
+        now = time.time() if now is None else now
+        if role not in {"user", "assistant"} or not isinstance(content, str):
+            raise StoreError("invalid conversation turn")
+        maximum = 4000 if role == "user" else 10000
+        if not content.strip() or len(content) > maximum:
+            raise StoreError("invalid conversation content")
+        context = context or {}
+        if not isinstance(context, dict) or len(canonical_json(context)) > 10000:
+            raise StoreError("invalid conversation context")
+        with self.lock, self.db:
+            preferences = self.db.execute(
+                "SELECT enabled,max_turns FROM conversation_preferences WHERE user_id=?", (user_id,)
+            ).fetchone()
+            if preferences is None or not preferences["enabled"]:
+                return None
+            max_turns = int(preferences["max_turns"])
+            self.db.execute(
+                """
+                DELETE FROM conversation_turns WHERE user_id=? AND id NOT IN (
+                    SELECT id FROM conversation_turns WHERE user_id=? ORDER BY id DESC LIMIT ?
+                )
+                """,
+                (user_id, user_id, max(0, max_turns - 1)),
+            )
+            cursor = self.db.execute(
+                """
+                INSERT INTO conversation_turns(user_id,role,content,context_json,created_at)
+                VALUES(?,?,?,?,?)
+                """,
+                (user_id, role, content, canonical_json(context), now),
+            )
+            row = self.db.execute(
+                "SELECT * FROM conversation_turns WHERE id=? AND user_id=?",
+                (cursor.lastrowid, user_id),
+            ).fetchone()
+            self._audit_locked(
+                user_id, "conversation.turn_saved",
+                {"turn_id": cursor.lastrowid, "role": role}, now,
+            )
+        return self._conversation_turn_dict(row)
+
+    def list_conversation(self, user_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_CONVERSATION_HISTORY:
+            raise StoreError("invalid conversation limit")
+        with self.lock:
+            rows = self.db.execute(
+                """
+                SELECT * FROM conversation_turns WHERE user_id=?
+                ORDER BY id DESC LIMIT ?
+                """,
+                (user_id, limit),
+            ).fetchall()
+        return [self._conversation_turn_dict(row) for row in reversed(rows)]
+
+    def clear_conversation(self, user_id: str, now: float | None = None) -> int:
+        now = time.time() if now is None else now
+        with self.lock, self.db:
+            count = self.db.execute(
+                "DELETE FROM conversation_turns WHERE user_id=?", (user_id,)
+            ).rowcount
+            self._audit_locked(user_id, "conversation.cleared", {"cleared": count}, now)
+            return count
 
     # ---- memories -----------------------------------------------------------
     @staticmethod
@@ -1124,6 +1360,7 @@ class Store:
         priority: int = 0,
         position: int | None = None,
         idempotency_key: str | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
         title = title.strip()
@@ -1145,7 +1382,8 @@ class Store:
         repeat, recurrence, timezone_name, anchor = self._recurrence_values(
             due_at, repeat_minutes, recurrence, timezone_name
         )
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             if idempotency_key:
                 existing_meta = self.db.execute(
                     """
@@ -1488,6 +1726,24 @@ class Store:
         if not separator:
             return key
         return f"{task_id_map.get(prefix, prefix)}:{suffix}"
+
+    @classmethod
+    def _remap_file_tool_value(cls, value: Any, file_id_map: dict[str, str]) -> Any:
+        """Remap file references embedded in read-only tool arguments/results."""
+        if isinstance(value, list):
+            return [cls._remap_file_tool_value(item, file_id_map) for item in value]
+        if not isinstance(value, dict):
+            return value
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            if key == "file_id" and isinstance(item, str):
+                item = file_id_map.get(item, item)
+            elif key == "id" and value.get("source") == "file" and isinstance(item, str):
+                item = file_id_map.get(item, item)
+            else:
+                item = cls._remap_file_tool_value(item, file_id_map)
+            result[key] = item
+        return result
 
     @classmethod
     def _remap_snapshot(
@@ -2653,6 +2909,78 @@ class Store:
                 )
             return len(rows)
 
+    @staticmethod
+    def _long_task_tool_dict(row: sqlite3.Row) -> dict[str, Any]:
+        result = dict(row)
+        result["arguments"] = json.loads(result["arguments"])
+        result["result"] = json.loads(result["result"]) if result["result"] else None
+        return result
+
+    def list_long_task_tools(self, user_id: str, task_id: str) -> list[dict[str, Any]]:
+        with self.lock:
+            if self.get_long_task(user_id, task_id) is None:
+                raise LongTaskError("long task not found", "not_found")
+            rows = self.db.execute(
+                "SELECT * FROM long_task_tools WHERE user_id=? AND task_id=? ORDER BY step_index",
+                (user_id, task_id),
+            ).fetchall()
+        return [self._long_task_tool_dict(row) for row in rows]
+
+    def attach_long_task_tool(
+        self, user_id: str, task_id: str, step_index: int, tool: str,
+        arguments: dict[str, Any], now: float | None = None,
+    ) -> dict[str, Any]:
+        """Attach a read-only tool to one not-yet-run long-task step."""
+        from .tools import READ_ONLY_TOOLS, normalize_tool_call
+
+        now = time.time() if now is None else now
+        if isinstance(step_index, bool) or not isinstance(step_index, int):
+            raise LongTaskError("invalid long-task step")
+        if tool not in READ_ONLY_TOOLS:
+            raise LongTaskError("long tasks allow read-only tools only", "approval_required")
+        tool, arguments = normalize_tool_call(tool, arguments, now)
+        with self.lock, self.db:
+            row = self.db.execute(
+                "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
+            ).fetchone()
+            if row is None:
+                raise LongTaskError("long task not found", "not_found")
+            steps = json.loads(row["steps"])
+            if not 0 <= step_index < len(steps) or row["status"] in {"completed", "cancelled"}:
+                raise LongTaskError("invalid long-task step", "invalid_state")
+            if step_index < int(row["current_step"]):
+                raise LongTaskError("step already ran", "invalid_state")
+            if step_index >= int(row["current_step"]):
+                effect = self.db.execute(
+                    "SELECT 1 FROM long_task_effects WHERE task_id=? AND step_index=?",
+                    (task_id, step_index),
+                ).fetchone()
+                if effect is not None:
+                    raise LongTaskError("step already has an effect", "invalid_state")
+            existing = self.db.execute(
+                "SELECT 1 FROM long_task_tools WHERE task_id=? AND step_index=?",
+                (task_id, step_index),
+            ).fetchone()
+            if existing is not None:
+                raise LongTaskError("step already has a tool", "invalid_state")
+            self.db.execute(
+                """
+                INSERT INTO long_task_tools(
+                    task_id,user_id,step_index,tool,arguments,status,result,created_at,updated_at
+                ) VALUES(?,?,?,?,?,'pending',NULL,?,?)
+                """,
+                (task_id, user_id, step_index, tool, canonical_json(arguments), now, now),
+            )
+            self._audit_locked(
+                user_id, "long_task.tool_attached",
+                {"long_task_id": task_id, "step_index": step_index, "tool": tool}, now,
+            )
+            attached = self.db.execute(
+                "SELECT * FROM long_task_tools WHERE task_id=? AND step_index=?",
+                (task_id, step_index),
+            ).fetchone()
+        return self._long_task_tool_dict(attached)
+
     def advance_long_task(
         self, user_id: str, task_id: str, now: float | None = None
     ) -> dict[str, Any]:
@@ -2696,6 +3024,30 @@ class Store:
                         "live": False,
                         "executed": False,
                     }
+                tool_row = self.db.execute(
+                    "SELECT * FROM long_task_tools WHERE task_id=? AND step_index=?",
+                    (task_id, index),
+                ).fetchone()
+                tool_result: dict[str, Any] | None = None
+                if tool_row is not None:
+                    from .tools import READ_ONLY_TOOLS, execute_local_tool
+
+                    if tool_row["tool"] not in READ_ONLY_TOOLS:
+                        raise LongTaskError(
+                            "write tools require the explicit approval endpoint", "approval_required"
+                        )
+                    tool_result = execute_local_tool(
+                        self, user_id, tool_row["tool"], json.loads(tool_row["arguments"]), now
+                    )
+                    self.db.execute(
+                        """
+                        UPDATE long_task_tools SET status='completed',result=?,updated_at=?
+                        WHERE task_id=? AND step_index=? AND user_id=?
+                        """,
+                        (
+                            canonical_json(tool_result), now, task_id, index, user_id,
+                        ),
+                    )
                 effect_id = f"{task_id}:{index}"
                 cursor = self.db.execute(
                     """
@@ -2737,9 +3089,12 @@ class Store:
                     "applied": applied,
                     "step_index": index,
                     "step_title": steps[index],
-                    "simulation": True,
+                    "tool": tool_row["tool"] if tool_row is not None else None,
+                    "tool_result": tool_result,
+                    "simulation": tool_row is None,
                     "live": False,
-                    "executed": False,
+                    "external_action": False,
+                    "executed": tool_row is not None,
                 }
             except Exception:
                 self.db.rollback()
@@ -2810,12 +3165,14 @@ class Store:
         return self._approval_dict(updated)
 
     def execute_approval(
-        self, user_id: str, approval_id: str, payload: dict[str, Any], now: float | None = None
+        self, user_id: str, approval_id: str, payload: dict[str, Any], now: float | None = None,
+        executor: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Consume an approval only for the exact approved payload.
+        """Consume an exact approval, optionally running an allowlisted local executor.
 
-        A changed payload invalidates the card.  A successful result is explicitly a
-        local simulation; this method never performs an external action.
+        Existing non-tool cards remain explicit simulations. Tool cards require the
+        caller to supply the local tool runner; the callback executes inside this
+        transaction so a failed write does not consume the approval.
         """
         now = time.time() if now is None else now
         payload_hash = sha256(canonical_json(payload))
@@ -2854,14 +3211,43 @@ class Store:
                     )
                     self.db.commit()
                     raise ApprovalError("payload changed; request a fresh approval", "payload_changed")
+
+                is_tool = row["action"].startswith("local_tool:")
+                result: dict[str, Any] | None = None
+                if is_tool:
+                    tool = row["action"][len("local_tool:"):]
+                    if (
+                        executor is None
+                        or not isinstance(payload, dict)
+                        or set(payload) != {"tool", "arguments"}
+                        or payload.get("tool") != tool
+                    ):
+                        self.db.execute(
+                            "UPDATE approvals SET status='invalidated' WHERE id=? AND user_id=?",
+                            (approval_id, user_id),
+                        )
+                        self._audit_locked(
+                            user_id, "approval.blocked",
+                            {"approval_id": approval_id, "reason": "invalid_tool_payload"}, now,
+                        )
+                        self.db.commit()
+                        raise ApprovalError(
+                            "tool approval requires the exact local tool payload", "invalid_tool_payload"
+                        )
+                    # The executor uses _manage_transaction=False for local writes.
+                    # Any exception rolls back both the mutation and approval use.
+                    result = executor(row["action"], payload)
                 self.db.execute(
                     "UPDATE approvals SET status='used',used_at=? WHERE id=? AND user_id=?",
                     (now, approval_id, user_id),
                 )
                 self._audit_locked(
                     user_id,
-                    "approval.executed_simulation",
-                    {"approval_id": approval_id, "payload_hash": payload_hash},
+                    "approval.executed_local" if is_tool else "approval.executed_simulation",
+                    {
+                        "approval_id": approval_id, "payload_hash": payload_hash,
+                        **({"tool": row["action"][len("local_tool:"):]} if is_tool else {}),
+                    },
                     now,
                 )
                 self.db.commit()
@@ -2869,8 +3255,10 @@ class Store:
                     "id": approval_id,
                     "action": row["action"],
                     "status": "used",
-                    "simulation": True,
-                    "executed": False,
+                    "simulation": not is_tool,
+                    "executed": is_tool,
+                    "external_action": False,
+                    "result": result,
                 }
             except ApprovalError:
                 if self.db.in_transaction:
@@ -2947,6 +3335,392 @@ class Store:
                 return False
             previous = row["hash"]
         return True
+
+    # ---- personal goals -----------------------------------------------------
+    @staticmethod
+    def _goal_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        return {
+            "id": row["id"],
+            "user_id": row["user_id"],
+            "title": row["title"],
+            "description": row["description"],
+            "target_at": row["target_at"],
+            "status": row["status"],
+            "progress": row["progress"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "completed_at": row["completed_at"],
+        }
+
+    @classmethod
+    def _goal_values(
+        cls, title: Any, description: Any, target_at: Any, status: Any,
+        progress: Any, completed_at: Any,
+    ) -> dict[str, Any]:
+        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 500:
+            raise GoalError("invalid goal title")
+        if not isinstance(description, str) or len(description) > 5000:
+            raise GoalError("invalid goal description")
+        if target_at is not None and (
+            isinstance(target_at, bool) or not isinstance(target_at, (int, float))
+            or not math.isfinite(target_at)
+        ):
+            raise GoalError("invalid goal target")
+        if status not in GOAL_STATUSES:
+            raise GoalError("invalid goal status")
+        if isinstance(progress, bool) or not isinstance(progress, int) or not 0 <= progress <= 100:
+            raise GoalError("invalid goal progress")
+        if completed_at is not None and (
+            isinstance(completed_at, bool) or not isinstance(completed_at, (int, float))
+            or not math.isfinite(completed_at)
+        ):
+            raise GoalError("invalid goal completion time")
+        if status == "completed" and (progress != 100 or completed_at is None):
+            raise GoalError("completed goals need 100 percent and a completion time")
+        if status == "active" and completed_at is not None:
+            raise GoalError("active goals cannot have a completion time")
+        return {
+            "title": title.strip(), "description": description,
+            "target_at": float(target_at) if target_at is not None else None,
+            "status": status, "progress": progress,
+            "completed_at": float(completed_at) if completed_at is not None else None,
+        }
+
+    def create_goal(
+        self, user_id: str, title: str, description: str = "",
+        target_at: float | None = None, now: float | None = None,
+        _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        now = time.time() if now is None else now
+        values = self._goal_values(title, description, target_at, "active", 0, None)
+        goal_id = _new_id()
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            goal_count = self.db.execute(
+                "SELECT COUNT(*) FROM goals WHERE user_id=?", (user_id,)
+            ).fetchone()[0]
+            if goal_count >= MAX_GOALS_PER_USER:
+                raise GoalError("goal storage limit reached", "storage_limit")
+            self.db.execute(
+                """
+                INSERT INTO goals(
+                    id,user_id,title,description,target_at,status,progress,created_at,updated_at,completed_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    goal_id, user_id, values["title"], values["description"], values["target_at"],
+                    values["status"], values["progress"], now, now, None,
+                ),
+            )
+            self._audit_locked(user_id, "goal.created", {"goal_id": goal_id}, now)
+            row = self.db.execute(
+                "SELECT * FROM goals WHERE id=? AND user_id=?", (goal_id, user_id)
+            ).fetchone()
+        return self._goal_dict(row) or {}
+
+    def get_goal(self, user_id: str, goal_id: str) -> dict[str, Any] | None:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM goals WHERE id=? AND user_id=?", (goal_id, user_id)
+            ).fetchone()
+        return self._goal_dict(row)
+
+    def list_goals(self, user_id: str, status: str | None = None) -> list[dict[str, Any]]:
+        if status is not None and status not in GOAL_STATUSES:
+            raise GoalError("invalid goal status")
+        with self.lock:
+            if status is None:
+                rows = self.db.execute(
+                    "SELECT * FROM goals WHERE user_id=? ORDER BY updated_at DESC,created_at",
+                    (user_id,),
+                ).fetchall()
+            else:
+                rows = self.db.execute(
+                    "SELECT * FROM goals WHERE user_id=? AND status=? ORDER BY updated_at DESC,created_at",
+                    (user_id, status),
+                ).fetchall()
+        return [self._goal_dict(row) or {} for row in rows]
+
+    def update_goal(
+        self, user_id: str, goal_id: str, changes: dict[str, Any], now: float | None = None,
+        _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        now = time.time() if now is None else now
+        current = self.get_goal(user_id, goal_id)
+        if current is None:
+            raise GoalError("goal not found", "not_found")
+        allowed = {"title", "description", "target_at", "status", "progress"}
+        if not isinstance(changes, dict) or not changes or any(key not in allowed for key in changes):
+            raise GoalError("no valid goal changes")
+        if "progress" in changes and (
+            isinstance(changes["progress"], bool)
+            or not isinstance(changes["progress"], int)
+            or not 0 <= changes["progress"] <= 100
+        ):
+            raise GoalError("invalid goal progress")
+        title = changes.get("title", current["title"])
+        description = changes.get("description", current["description"])
+        target_at = changes.get("target_at", current["target_at"])
+        status = changes.get("status", current["status"])
+        progress = changes.get("progress", current["progress"])
+        completed_at = current["completed_at"]
+        if status == "completed":
+            if current["status"] != "completed" or completed_at is None:
+                completed_at = now
+            progress = 100
+        elif status == "active":
+            completed_at = None
+        values = self._goal_values(title, description, target_at, status, progress, completed_at)
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            self.db.execute(
+                """
+                UPDATE goals SET title=?,description=?,target_at=?,status=?,progress=?,
+                    updated_at=?,completed_at=? WHERE id=? AND user_id=?
+                """,
+                (
+                    values["title"], values["description"], values["target_at"], values["status"],
+                    values["progress"], now, values["completed_at"], goal_id, user_id,
+                ),
+            )
+            event = "goal.completed" if status == "completed" and current["status"] != "completed" else "goal.updated"
+            self._audit_locked(user_id, event, {"goal_id": goal_id, "status": status}, now)
+            row = self.db.execute(
+                "SELECT * FROM goals WHERE id=? AND user_id=?", (goal_id, user_id)
+            ).fetchone()
+        return self._goal_dict(row) or {}
+
+    def complete_goal(
+        self, user_id: str, goal_id: str, now: float | None = None,
+        _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        return self.update_goal(
+            user_id, goal_id, {"status": "completed"}, now, _manage_transaction
+        )
+
+    def delete_goal(self, user_id: str, goal_id: str, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        with self.lock, self.db:
+            cur = self.db.execute("DELETE FROM goals WHERE id=? AND user_id=?", (goal_id, user_id))
+            if cur.rowcount:
+                self._audit_locked(user_id, "goal.deleted", {"goal_id": goal_id}, now)
+            return bool(cur.rowcount)
+
+    # ---- scheduled local personal briefs -----------------------------------
+    @staticmethod
+    def _brief_schedule_dict(row: sqlite3.Row | None) -> dict[str, Any]:
+        if row is None:
+            return {
+                "enabled": False, "interval_minutes": DEFAULT_BRIEF_INTERVAL,
+                "next_at": None, "updated_at": None,
+            }
+        return {
+            "enabled": bool(row["enabled"]), "interval_minutes": row["interval_minutes"],
+            "next_at": row["next_at"], "updated_at": row["updated_at"],
+        }
+
+    def get_brief_schedule(self, user_id: str) -> dict[str, Any]:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM brief_schedules WHERE user_id=?", (user_id,)
+            ).fetchone()
+        return self._brief_schedule_dict(row)
+
+    def set_brief_schedule(
+        self, user_id: str, enabled: bool, interval_minutes: int = DEFAULT_BRIEF_INTERVAL,
+        next_at: float | None = None, now: float | None = None,
+    ) -> dict[str, Any]:
+        now = float(time.time() if now is None else now)
+        if not isinstance(enabled, bool) or isinstance(interval_minutes, bool) or not isinstance(interval_minutes, int) or not 1 <= interval_minutes <= MAX_REPEAT_MINUTES:
+            raise StoreError("invalid brief schedule")
+        with self.lock:
+            existing = self.db.execute(
+                "SELECT * FROM brief_schedules WHERE user_id=?", (user_id,)
+            ).fetchone()
+        if next_at is None:
+            next_at = existing["next_at"] if existing is not None else now
+        if isinstance(next_at, bool) or not isinstance(next_at, (int, float)) or not math.isfinite(next_at):
+            raise StoreError("invalid brief schedule time")
+        next_at = float(next_at)
+        with self.lock, self.db:
+            self.db.execute(
+                """
+                INSERT INTO brief_schedules(user_id,enabled,interval_minutes,next_at,updated_at)
+                VALUES(?,?,?,?,?)
+                ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled,
+                    interval_minutes=excluded.interval_minutes,next_at=excluded.next_at,
+                    updated_at=excluded.updated_at
+                """,
+                (user_id, int(enabled), interval_minutes, next_at, now),
+            )
+            self._audit_locked(
+                user_id, "brief.schedule_updated",
+                {"enabled": enabled, "interval_minutes": interval_minutes}, now,
+            )
+            row = self.db.execute(
+                "SELECT * FROM brief_schedules WHERE user_id=?", (user_id,)
+            ).fetchone()
+        return self._brief_schedule_dict(row)
+
+    @staticmethod
+    def _brief_outbox_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return dict(row)
+
+    def list_brief_outbox(self, user_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise StoreError("invalid brief outbox limit")
+        with self.lock:
+            rows = self.db.execute(
+                """
+                SELECT * FROM brief_outbox WHERE user_id=?
+                ORDER BY due_at DESC,created_at DESC LIMIT ?
+                """,
+                (user_id, limit),
+            ).fetchall()
+        return [self._brief_outbox_dict(row) for row in rows]
+
+    def clear_brief_outbox(self, user_id: str, now: float | None = None) -> int:
+        now = time.time() if now is None else now
+        with self.lock, self.db:
+            count = self.db.execute(
+                "DELETE FROM brief_outbox WHERE user_id=?", (user_id,)
+            ).rowcount
+            self._audit_locked(user_id, "brief.outbox_cleared", {"cleared": count}, now)
+            return count
+
+    def claim_due_briefs(self, user_id: str, now: float | None = None) -> dict[str, Any]:
+        """Claim due local briefs once and return fresh read-only snapshots.
+
+        The outbox is a delivery ledger, not a content archive. Missed schedule
+        intervals coalesce into one current brief; quiet hours defer the slot.
+        """
+        from .personal import build_local_brief
+
+        now = float(time.time() if now is None else now)
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                schedule = self.db.execute(
+                    "SELECT * FROM brief_schedules WHERE user_id=?", (user_id,)
+                ).fetchone()
+                if schedule is None or not schedule["enabled"]:
+                    self.db.commit()
+                    return {
+                        "items": [], "deferred": [], "next_at": None,
+                        "quiet_hours": False, "delivery": "local_outbox",
+                        "external_delivery": False, "live": False,
+                    }
+                pending = self.db.execute(
+                    """
+                    SELECT * FROM brief_outbox WHERE user_id=? AND status='pending'
+                    ORDER BY due_at,created_at LIMIT 20
+                    """,
+                    (user_id,),
+                ).fetchall()
+                quiet = self.notification_quiet_status(user_id, now)
+                if quiet["quiet"] and (schedule["next_at"] <= now or pending):
+                    deferred_at = float(quiet["deliver_at"])
+                    if schedule["next_at"] <= now:
+                        self.db.execute(
+                            "UPDATE brief_schedules SET next_at=?,updated_at=? WHERE user_id=?",
+                            (deferred_at, now, user_id),
+                        )
+                        self._audit_locked(
+                            user_id, "brief.deferred",
+                            {"reason": "quiet_hours", "deliver_at": deferred_at}, now,
+                        )
+                    self.db.commit()
+                    return {
+                        "items": [], "deferred": [{
+                            "kind": "brief", "deliver_at": deferred_at,
+                            "reason": "quiet_hours",
+                        }],
+                        "next_at": deferred_at if schedule["next_at"] <= now else schedule["next_at"],
+                        "quiet_hours": True, "delivery": "local_outbox",
+                        "external_delivery": False, "live": False,
+                    }
+
+                if schedule["next_at"] <= now:
+                    due_at = float(schedule["next_at"])
+                    existing = self.db.execute(
+                        "SELECT id FROM brief_outbox WHERE user_id=? AND due_at=?",
+                        (user_id, due_at),
+                    ).fetchone()
+                    count = self.db.execute(
+                        "SELECT count(*) AS count FROM brief_outbox WHERE user_id=?", (user_id,)
+                    ).fetchone()["count"]
+                    if existing is None and count >= MAX_BRIEF_OUTBOX:
+                        raise StoreError("brief outbox storage limit reached")
+                    if existing is None:
+                        outbox_id = _new_id()
+                        self.db.execute(
+                            """
+                            INSERT INTO brief_outbox(id,user_id,due_at,status,created_at,claimed_at)
+                            VALUES(?,? ,?,'pending',?,NULL)
+                            """,
+                            (outbox_id, user_id, due_at, now),
+                        )
+                        self._audit_locked(
+                            user_id, "brief.scheduled",
+                            {"outbox_id": outbox_id, "due_at": due_at}, now,
+                        )
+                    interval = int(schedule["interval_minutes"]) * 60
+                    next_due = due_at + interval
+                    # Coalesce missed intervals rather than creating a burst of briefs.
+                    for _ in range(10_000):
+                        if next_due > now:
+                            break
+                        next_due += interval
+                    else:
+                        raise StoreError("cannot advance brief schedule")
+                    self.db.execute(
+                        "UPDATE brief_schedules SET next_at=?,updated_at=? WHERE user_id=?",
+                        (next_due, now, user_id),
+                    )
+
+                rows = self.db.execute(
+                    """
+                    SELECT * FROM brief_outbox WHERE user_id=? AND status='pending'
+                    ORDER BY due_at,created_at LIMIT 20
+                    """,
+                    (user_id,),
+                ).fetchall()
+                items: list[dict[str, Any]] = []
+                for row in rows:
+                    brief = build_local_brief(self, user_id, now)
+                    if len(canonical_json(brief).encode("utf-8")) > MAX_TOOL_RESULT_BYTES:
+                        raise StoreError("local brief exceeds the safety bound")
+                    claimed = self.db.execute(
+                        """
+                        UPDATE brief_outbox SET status='claimed',claimed_at=?
+                        WHERE id=? AND user_id=? AND status='pending'
+                        """,
+                        (now, row["id"], user_id),
+                    )
+                    if claimed.rowcount != 1:
+                        continue
+                    self._audit_locked(
+                        user_id, "brief.claimed",
+                        {"outbox_id": row["id"], "due_at": row["due_at"]}, now,
+                    )
+                    items.append({
+                        "id": row["id"], "due_at": row["due_at"],
+                        "claimed_at": now, "brief": brief,
+                    })
+                next_at = self.db.execute(
+                    "SELECT next_at FROM brief_schedules WHERE user_id=?", (user_id,)
+                ).fetchone()["next_at"]
+                self.db.commit()
+                return {
+                    "items": items, "deferred": [], "next_at": next_at,
+                    "quiet_hours": False, "delivery": "local_outbox",
+                    "external_delivery": False, "live": False,
+                }
+            except Exception:
+                self.db.rollback()
+                raise
 
     # ---- user-owned inert files --------------------------------------------
     def add_file(
@@ -3064,6 +3838,26 @@ class Store:
             if cur.rowcount:
                 self._audit_locked(user_id, "file.deleted", {"file_id": file_id}, now)
             return bool(cur.rowcount)
+
+    # ---- encrypted backup envelopes ---------------------------------------
+    def export_encrypted_data(self, user_id: str, now: float | None = None) -> dict[str, Any]:
+        if self.storage_key is None:
+            raise StoreError("storage key is not configured")
+        try:
+            return encrypt_backup(self.export_data(user_id, now), self.storage_key)
+        except StorageError as exc:
+            raise StoreError(str(exc)) from exc
+
+    def restore_encrypted_data(
+        self, user_id: str, data: dict[str, Any], now: float | None = None
+    ) -> dict[str, int]:
+        if self.storage_key is None:
+            raise StoreError("storage key is not configured")
+        try:
+            plaintext = decrypt_backup(data, self.storage_key)
+        except StorageError as exc:
+            raise StoreError(str(exc)) from exc
+        return self.restore_data(user_id, plaintext, now)
 
     # ---- open-format backup and restore ------------------------------------
     def export_data(self, user_id: str, now: float | None = None) -> dict[str, Any]:
@@ -3195,6 +3989,13 @@ class Store:
                     "SELECT step_index FROM long_task_effects WHERE task_id=? ORDER BY step_index",
                     (row["id"],),
                 ).fetchall()
+                tool_rows = self.db.execute(
+                    """
+                    SELECT step_index,tool,arguments,status,result,created_at,updated_at
+                    FROM long_task_tools WHERE task_id=? ORDER BY step_index
+                    """,
+                    (row["id"],),
+                ).fetchall()
                 long_tasks.append(
                     {
                         "title": row["title"],
@@ -3206,6 +4007,16 @@ class Store:
                         "started_at": row["started_at"],
                         "completed_at": row["completed_at"],
                         "effects": [effect["step_index"] for effect in effects],
+                        "tools": [
+                            {
+                                "step_index": tool["step_index"], "tool": tool["tool"],
+                                "arguments": json.loads(tool["arguments"]),
+                                "status": tool["status"],
+                                "result": json.loads(tool["result"]) if tool["result"] else None,
+                                "created_at": tool["created_at"], "updated_at": tool["updated_at"],
+                            }
+                            for tool in tool_rows
+                        ],
                     }
                 )
         notification_fields = (
@@ -3224,6 +4035,20 @@ class Store:
         notifications = [
             {key: row[key] for key in notification_fields}
             for row in self.list_notifications(user_id)
+        ]
+        goals = [
+            {
+                "id": row["id"],
+                "title": row["title"],
+                "description": row["description"],
+                "target_at": row["target_at"],
+                "status": row["status"],
+                "progress": row["progress"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "completed_at": row["completed_at"],
+            }
+            for row in self.list_goals(user_id)
         ]
         files = []
         for metadata in self.list_files(user_id):
@@ -3244,6 +4069,14 @@ class Store:
                 "created_at": row["created_at"],
             })
         preferences = self.get_notification_preferences(user_id)
+        conversation_preferences = self.get_conversation_preferences(user_id)
+        conversation_turns = self.list_conversation(user_id, MAX_CONVERSATION_HISTORY)
+        with self.lock:
+            brief_schedule_row = self.db.execute(
+                "SELECT * FROM brief_schedules WHERE user_id=?", (user_id,)
+            ).fetchone()
+        brief_schedule = self._brief_schedule_dict(brief_schedule_row) if brief_schedule_row else None
+        brief_outbox = self.list_brief_outbox(user_id, MAX_BRIEF_OUTBOX)
         return {
             "format": "rex-v1-backup",
             "version": 1,
@@ -3257,6 +4090,7 @@ class Store:
             "long_tasks": long_tasks,
             "notifications": notifications,
             "files": files,
+            "goals": goals,
             "notification_preferences": {
                 key: preferences[key]
                 for key in (
@@ -3267,6 +4101,22 @@ class Store:
                     "updated_at",
                 )
             },
+            "conversation_preferences": conversation_preferences,
+            "conversation_turns": [
+                {
+                    "role": row["role"], "content": row["content"],
+                    "context": row["context"], "created_at": row["created_at"],
+                }
+                for row in conversation_turns
+            ],
+            "brief_schedule": brief_schedule,
+            "brief_outbox": [
+                {
+                    "id": row["id"], "due_at": row["due_at"], "status": row["status"],
+                    "created_at": row["created_at"], "claimed_at": row["claimed_at"],
+                }
+                for row in brief_outbox
+            ],
         }
 
     def restore_data(self, user_id: str, data: dict[str, Any], now: float | None = None) -> dict[str, int]:
@@ -3280,7 +4130,8 @@ class Store:
             name: data.get(name, [])
             for name in (
                 "memories", "memory_history", "memory_derivatives", "tasks", "task_history",
-                "approvals", "long_tasks", "notifications", "files"
+                "approvals", "long_tasks", "notifications", "files", "goals",
+                "conversation_turns", "brief_outbox"
             )
         }
         if any(not isinstance(items, list) or len(items) > 1000 for items in sections.values()):
@@ -3303,6 +4154,26 @@ class Store:
             self._validate_backup_notification(item) for item in sections["notifications"]
         ]
         files = [self._validate_backup_file(item) for item in sections["files"]]
+        goals = [self._validate_backup_goal(item) for item in sections["goals"]]
+        conversation_turns = [
+            self._validate_backup_conversation_turn(item) for item in sections["conversation_turns"]
+        ]
+        conversation_preferences = (
+            self._validate_backup_conversation_preferences(data["conversation_preferences"])
+            if data.get("conversation_preferences") is not None else None
+        )
+        if conversation_preferences is not None and len(conversation_turns) > conversation_preferences["max_turns"]:
+            raise StoreError("conversation backup exceeds its retention bound")
+        brief_outbox = [self._validate_backup_brief_outbox(item) for item in sections["brief_outbox"]]
+        brief_schedule = (
+            self._validate_backup_brief_schedule(data["brief_schedule"])
+            if data.get("brief_schedule") is not None else None
+        )
+        if len(brief_outbox) > MAX_BRIEF_OUTBOX:
+            raise StoreError("brief outbox backup exceeds its storage bound")
+        brief_due_times = [item["due_at"] for item in brief_outbox]
+        if len(brief_due_times) != len(set(brief_due_times)):
+            raise StoreError("duplicate brief due time in backup")
         if sum(item["size_bytes"] for item in files) > MAX_USER_FILE_BYTES:
             raise StoreError("backup file content exceeds the restore limit")
         preferences = (
@@ -3323,6 +4194,11 @@ class Store:
             self.db.execute("DELETE FROM approvals WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM long_tasks WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM files WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM goals WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM conversation_turns WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM conversation_preferences WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM brief_outbox WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM brief_schedules WHERE user_id=?", (user_id,))
             for item in memories:
                 self.db.execute(
                     """
@@ -3467,6 +4343,13 @@ class Store:
                         item["used_at"],
                     ),
                 )
+            restored_file_ids = [_new_id() for _ in files]
+            file_id_map = {
+                item["id"]: restored_file_ids[index]
+                for index, item in enumerate(files) if item.get("id")
+            }
+            if len(file_id_map) != sum(1 for item in files if item.get("id")):
+                raise StoreError("duplicate file id in backup")
             for item in long_tasks:
                 task_id = _new_id()
                 self.db.execute(
@@ -3495,6 +4378,23 @@ class Store:
                         VALUES(?,?,?,?)
                         """,
                         (task_id, step_index, f"{task_id}:{step_index}", now),
+                    )
+                for tool in item["tools"]:
+                    self.db.execute(
+                        """
+                        INSERT INTO long_task_tools(
+                            task_id,user_id,step_index,tool,arguments,status,result,created_at,updated_at
+                        ) VALUES(?,?,?,?,?,?,?,?,?)
+                        """,
+                        (
+                            task_id, user_id, tool["step_index"], tool["tool"],
+                            canonical_json(self._remap_file_tool_value(tool["arguments"], file_id_map)),
+                            tool["status"],
+                            canonical_json(
+                                self._remap_file_tool_value(tool["result"], file_id_map)
+                            ) if tool["result"] is not None else None,
+                            tool["created_at"], tool["updated_at"],
+                        ),
                     )
             for item in notifications:
                 old_notification_id = item.get("id")
@@ -3625,8 +4525,53 @@ class Store:
                         preferences["updated_at"] if preferences["updated_at"] is not None else now,
                     ),
                 )
-            for item in files:
-                file_id = _new_id()
+            if conversation_preferences is not None:
+                self.db.execute(
+                    """
+                    INSERT INTO conversation_preferences(user_id,enabled,max_turns,updated_at)
+                    VALUES(?,?,?,?)
+                    """,
+                    (
+                        user_id, int(conversation_preferences["enabled"]),
+                        conversation_preferences["max_turns"],
+                        conversation_preferences["updated_at"] if conversation_preferences["updated_at"] is not None else now,
+                    ),
+                )
+            for item in conversation_turns:
+                self.db.execute(
+                    """
+                    INSERT INTO conversation_turns(user_id,role,content,context_json,created_at)
+                    VALUES(?,?,?,?,?)
+                    """,
+                    (
+                        user_id, item["role"], item["content"], canonical_json(item["context"]),
+                        item["created_at"],
+                    ),
+                )
+            if brief_schedule is not None:
+                self.db.execute(
+                    """
+                    INSERT INTO brief_schedules(user_id,enabled,interval_minutes,next_at,updated_at)
+                    VALUES(?,?,?,?,?)
+                    """,
+                    (
+                        user_id, int(brief_schedule["enabled"]), brief_schedule["interval_minutes"],
+                        brief_schedule["next_at"], brief_schedule["updated_at"],
+                    ),
+                )
+            for item in brief_outbox:
+                self.db.execute(
+                    """
+                    INSERT INTO brief_outbox(id,user_id,due_at,status,created_at,claimed_at)
+                    VALUES(?,?,?,?,?,?)
+                    """,
+                    (
+                        _new_id(), user_id, item["due_at"], item["status"],
+                        item["created_at"], item["claimed_at"],
+                    ),
+                )
+            for file_index, item in enumerate(files):
+                file_id = restored_file_ids[file_index]
                 self.db.execute(
                     "INSERT INTO files(id,user_id,name,mime,content,created_at) VALUES(?,?,?,?,?,?)",
                     (file_id, user_id, item["name"], item["mime"], item["content"], item["created_at"]),
@@ -3642,6 +4587,20 @@ class Store:
                         item["size_bytes"], item["sha256"], "safe", canonical_json(item["overview"]),
                     ),
                 )
+            for item in goals:
+                self.db.execute(
+                    """
+                    INSERT INTO goals(
+                        id,user_id,title,description,target_at,status,progress,
+                        created_at,updated_at,completed_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        _new_id(), user_id, item["title"], item["description"], item["target_at"],
+                        item["status"], item["progress"], item["created_at"], item["updated_at"],
+                        item["completed_at"],
+                    ),
+                )
             counts = {
                 "memories": len(memories),
                 "tasks": len(tasks),
@@ -3649,6 +4608,9 @@ class Store:
                 "long_tasks": len(long_tasks),
                 "notifications": len(notifications),
                 "files": len(files),
+                "goals": len(goals),
+                "conversation_turns": len(conversation_turns),
+                "brief_outbox": len(brief_outbox),
             }
             self._audit_locked(user_id, "backup.restored", counts, now)
         return counts
@@ -3970,6 +4932,107 @@ class Store:
         }
 
     @classmethod
+    def _validate_backup_goal(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid goal backup")
+        title = cls._text(item, "title", 500)
+        description = item.get("description", "")
+        if not isinstance(description, str) or len(description) > 5000:
+            raise StoreError("invalid goal description backup")
+        status = item.get("status", "active")
+        if not isinstance(status, str) or status not in GOAL_STATUSES:
+            raise StoreError("invalid goal status backup")
+        progress = item.get("progress", 0)
+        if isinstance(progress, bool) or not isinstance(progress, int):
+            raise StoreError("invalid goal progress backup")
+        target_at = cls._number(item, "target_at", optional=True)
+        completed_at = cls._number(item, "completed_at", optional=True)
+        values = cls._goal_values(title, description, target_at, status, progress, completed_at)
+        goal_id = item.get("id")
+        if goal_id is not None and (
+            not isinstance(goal_id, str) or not goal_id or len(goal_id) > 180
+        ):
+            raise StoreError("invalid goal id backup")
+        return {
+            "id": goal_id,
+            **values,
+            "created_at": cls._number(item, "created_at"),
+            "updated_at": cls._number(item, "updated_at"),
+        }
+
+    @classmethod
+    def _validate_backup_brief_schedule(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid brief schedule backup")
+        enabled = item.get("enabled")
+        interval = item.get("interval_minutes")
+        if not isinstance(enabled, bool) or isinstance(interval, bool) or not isinstance(interval, int) or not 1 <= interval <= MAX_REPEAT_MINUTES:
+            raise StoreError("invalid brief schedule backup")
+        return {
+            "enabled": enabled,
+            "interval_minutes": interval,
+            "next_at": cls._number(item, "next_at"),
+            "updated_at": cls._number(item, "updated_at"),
+        }
+
+    @classmethod
+    def _validate_backup_brief_outbox(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid brief outbox backup")
+        status = item.get("status")
+        if status not in {"pending", "claimed"}:
+            raise StoreError("invalid brief outbox status")
+        claimed_at = cls._number(item, "claimed_at", optional=True)
+        if status == "claimed" and claimed_at is None:
+            raise StoreError("claimed brief backup needs a claim time")
+        if status == "pending" and claimed_at is not None:
+            raise StoreError("pending brief backup cannot have a claim time")
+        item_id = item.get("id")
+        if item_id is not None and (
+            not isinstance(item_id, str) or not item_id or len(item_id) > 180
+        ):
+            raise StoreError("invalid brief outbox id")
+        return {
+            "due_at": cls._number(item, "due_at"),
+            "status": status,
+            "created_at": cls._number(item, "created_at"),
+            "claimed_at": claimed_at,
+        }
+
+    @classmethod
+    def _validate_backup_conversation_preferences(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid conversation preferences backup")
+        enabled = item.get("enabled", False)
+        max_turns = item.get("max_turns", 20)
+        if not isinstance(enabled, bool) or isinstance(max_turns, bool) or not isinstance(max_turns, int) or not 1 <= max_turns <= MAX_CONVERSATION_TURNS:
+            raise StoreError("invalid conversation preferences backup")
+        return {
+            "enabled": enabled,
+            "max_turns": max_turns,
+            "updated_at": cls._number(item, "updated_at", optional=True),
+        }
+
+    @classmethod
+    def _validate_backup_conversation_turn(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid conversation turn backup")
+        role = item.get("role")
+        if role not in {"user", "assistant"}:
+            raise StoreError("invalid conversation role backup")
+        content = item.get("content")
+        maximum = 4000 if role == "user" else 10000
+        if not isinstance(content, str) or not content.strip() or len(content) > maximum:
+            raise StoreError("invalid conversation content backup")
+        context = item.get("context", {})
+        if not isinstance(context, dict) or len(canonical_json(context)) > 10000:
+            raise StoreError("invalid conversation context backup")
+        return {
+            "role": role, "content": content, "context": context,
+            "created_at": cls._number(item, "created_at"),
+        }
+
+    @classmethod
     def _validate_backup_file(cls, item: Any) -> dict[str, Any]:
         if not isinstance(item, dict):
             raise StoreError("invalid file backup")
@@ -4098,16 +5161,63 @@ class Store:
             or set(effects) != set(range(current_step))
         ):
             raise StoreError("invalid long-task effect ledger")
+        created_at = cls._number(item, "created_at")
+        updated_at = cls._number(item, "updated_at")
+        tools = item.get("tools", [])
+        if not isinstance(tools, list) or len(tools) > len(steps):
+            raise StoreError("invalid long-task tool backup")
+        from .tools import READ_ONLY_TOOLS, normalize_tool_call
+
+        validated_tools = []
+        seen_steps: set[int] = set()
+        for tool in tools:
+            if not isinstance(tool, dict):
+                raise StoreError("invalid long-task tool backup")
+            step_index = tool.get("step_index")
+            if (
+                isinstance(step_index, bool) or not isinstance(step_index, int)
+                or not 0 <= step_index < len(steps) or step_index in seen_steps
+            ):
+                raise StoreError("invalid long-task tool step")
+            seen_steps.add(step_index)
+            tool_name = tool.get("tool")
+            if tool_name not in READ_ONLY_TOOLS:
+                raise StoreError("long-task backup contains a non-read-only tool")
+            tool_name, arguments = normalize_tool_call(
+                tool_name, tool.get("arguments"), created_at
+            )
+            tool_status = tool.get("status")
+            if tool_status not in {"pending", "completed"}:
+                raise StoreError("invalid long-task tool status")
+            result = tool.get("result")
+            if tool_status == "completed" and not isinstance(result, dict):
+                raise StoreError("completed tool backup needs a result")
+            if tool_status == "pending" and result is not None:
+                raise StoreError("pending tool backup cannot contain a result")
+            if tool_status == "completed" and step_index not in effects:
+                raise StoreError("completed tool backup is missing its effect")
+            if result is not None and len(canonical_json(result).encode("utf-8")) > MAX_TOOL_RESULT_BYTES:
+                raise StoreError("tool result exceeds the backup safety bound")
+            validated_tools.append({
+                "step_index": step_index,
+                "tool": tool_name,
+                "arguments": arguments,
+                "status": tool_status,
+                "result": result,
+                "created_at": cls._number(tool, "created_at"),
+                "updated_at": cls._number(tool, "updated_at"),
+            })
         return {
             "title": cls._text(item, "title", 200),
             "steps": steps,
             "current_step": current_step,
             "status": status,
-            "created_at": cls._number(item, "created_at"),
-            "updated_at": cls._number(item, "updated_at"),
+            "created_at": created_at,
+            "updated_at": updated_at,
             "started_at": cls._number(item, "started_at", optional=True),
             "completed_at": cls._number(item, "completed_at", optional=True),
             "effects": effects,
+            "tools": validated_tools,
         }
 
     @classmethod

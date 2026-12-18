@@ -41,31 +41,92 @@ Acceptance focus: CAP-A-035 structural intake, CAP-A-036 tenant-scoped verbatim 
 
 Evidence: the complete Rex suite passed **86 tests in 10.66s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1468 passed, 10 skipped, 16 deselected, 3 failed in 165.06s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-frozen-documents.log`. This is a partial V1-A milestone, not full V1-A completion.
 
+## Completed batch: goals and proactive personal briefs (additive v7 goals)
+
+Implemented and tested together:
+
+1. Tenant-scoped goal CRUD with title, description, optional target time, progress, completion, archiving, deletion, validation, a 1,000-goal per-user cap, and metadata-only audit events.
+2. Syrian Arabic chat commands for creating, listing, completing, and deleting goals, plus a local proactive-brief request.
+3. A read-only proactive brief combining goals, upcoming/overdue tasks, due reminders, resumable long tasks, and recent file metadata. It never contacts a provider or performs an external action.
+4. Goals in export/restore with fresh IDs, ownership checks, status/progress/timestamp validation, and tamper rejection. The additive goals table preserves the existing v7 migration assertions.
+
+Acceptance focus: an integrated personal workflow rather than isolated goal storage; Arabic/Syrian RTL chat, goals, tasks, reminders, files, long tasks, audit, and backup/restore remain connected through the same user-scoped product.
+
+Evidence: the complete Rex suite passed **91 tests in 13.72s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed. The full repository run reached **1473 passed, 10 skipped, 16 deselected, 3 failed in 167.97s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-goals-final.log`. This is a partial V1-A milestone, not a claim of complete product parity.
+
+## Completed batch: safe local tools and durable read-only tool steps
+
+Implemented and tested together:
+
+1. An allowlisted tool catalog with bounded owner-scoped memory search, cited file search, reminder parsing, and approval-gated local task/goal writes. No shell, network, arbitrary-path, or provider tool is exposed.
+2. Exact-payload tool approvals with expiry, single-use consumption, payload-change invalidation, transactional rollback on failure, and idempotent pending-card reuse. Existing non-tool approval cards remain simulations.
+3. Optional read-only tool attachments on long-task steps. Tool results and progress commit with the existing effect ledger, preserving pause/resume, restart recovery, and no-duplicate behavior.
+4. Tool attachments/results in validated backup/restore, including file-ID and citation remapping, non-read-only tool rejection, and a 100 KB result bound. The RTL UI includes a tool console and optional read-only tool attachment controls.
+
+Acceptance focus: safe local tools are integrated with the existing personal data, approvals, audit, long-running tasks, and backup rather than presented as an isolated demo.
+
+Evidence: the complete Rex suite passed **97 tests in 14.59s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1479 passed, 10 skipped, 16 deselected, 3 failed in 166.86s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-tools-final.log`. This remains a partial V1-A milestone, not a claim of complete product parity or a live model/integration.
+
+## Completed batch: opt-in conversation context and Syrian follow-ups
+
+Implemented and tested together:
+
+1. Conversation history is disabled by default. Explicit opt-in enables bounded per-user user/assistant turns; disabling stops new retention without silently deleting existing history, and a confirmed clear action removes it.
+2. A deterministic follow-up subset handles Arabic/Arabizi negation and correction of saved memory/goals, ordinal goal completion/deletion, and one-question clarification for ambiguous reminder changes. It does not claim general NLP or live-model understanding.
+3. Owner-scoped conversation list/export/clear APIs and validated backup/restore. Conversation roles, content, context, and retention are bounded; older backups without conversation preferences restore with history disabled. Audit events contain metadata rather than message content.
+4. RTL chat controls for consent, retained-history status, clear, and export.
+
+Evidence: the complete Rex suite passed **100 tests in 16.54s**; Ruff, Bandit, Python/JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1482 passed, 10 skipped, 16 deselected, 3 failed in 168.60s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-conversation-final.log`. This is a partial V1-A milestone; persistent history does not imply a live model, cross-user sharing, or general conversation branching.
+
+## Completed batch: optional encryption at rest
+
+Implemented and tested together:
+
+1. A strict 32-byte hex/base64url `REX_STORAGE_KEY` parser; keys come from the process environment, are not accepted from browser requests, and are never logged or committed.
+2. Optional SQLCipher whole-file database encryption for new databases, with immediate wrong-key verification and fail-closed behavior when the key is missing.
+3. Offline plaintext-to-SQLCipher migration that checkpoints and closes the source, exports to an encrypted sibling, preserves the schema version, verifies the result, and atomically replaces the original only after success.
+4. AES-256-GCM authenticated backup envelopes with tamper/wrong-key rejection. When a key is configured, normal and explicit encrypted exports use the envelope; restore accepts encrypted and legacy open JSON backups with CSRF and explicit confirmation.
+5. RTL backup-status labeling and documentation of the remaining limits. Legacy plaintext backup files are not retroactively encrypted, and production key rotation/recovery remains outside this prototype batch.
+
+Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1492 passed, 10 skipped, 16 deselected, 3 failed in 169.77s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-storage-encryption-final.log`. This is a partial V1-A security milestone, not a production key-management or clean-environment recovery claim.
+
 ## Remaining V1-A batches
 
 ### B — Memory, provenance, and deletion (partial)
 
-- People registry with name variants and confirmed merges; goals, promises, and preferences with explicit consent and category filters (the v7 batch has basic category/person/consent metadata, not the full registry or goal/promise model).
+- People registry with name variants and confirmed merges; promises and preferences with explicit consent and category filters (the v7 batch has basic category/person/consent metadata, not the full registry or promise model). Goals now have a separate additive CRUD/brief batch, not a full goal-planning or commitment engine.
 - Verified purge for external or otherwise unregistered derivative stores; v7 covers registered local task/notification/brief links and backup round trips, not external services.
 - Open-format memory/task import preview, identity deduplication, conflict handling, and lossless Arabic round trips.
 - Memory undo is intentionally limited to corrections; deletion undo and automatic natural-language derivation of task/brief links remain unimplemented. Brief derivative rows are local registrations, not external brief mutations.
 
 ### C — Safe files and document workflows (partial)
 
-- OCR for image-only/scanned PDFs, semantic/vector ranking, folder sharing, and a persistent encrypted search index are not implemented. Search extracts from the owned source on demand; raw SQLite/JSON storage is not encrypted.
+- OCR for image-only/scanned PDFs, semantic/vector ranking, folder sharing, and a persistent encrypted search index are not implemented. Search extracts from the owned source on demand. SQLite/JSON storage is plaintext by default; optional SQLCipher/AES-256-GCM requires an explicit high-entropy environment key and offline migration for an existing database, and legacy plaintext backups are not retroactively encrypted.
 - Multipart upload endpoints, user-selectable extracted-text retention, production malware scanning, and quarantine review workflows remain outside the bounded JSON/base64 intake path.
 - Summary focus/output-language controls and translation are not implemented; contradiction detection is a conservative numeric-label heuristic, not a general semantic entailment check.
 - Editable document creation (CAP-A-038), safe conversion (CAP-A-039), and document comparison (CAP-A-040) remain later boundaries.
 
 ### D — Conversation and personalization
 
-- Persistent conversation state, Arabic/Arabizi negation/correction/ellipsis handling, ordinal references, and one-question clarification.
+- Persistent opt-in conversation state and a bounded deterministic Arabic/Arabizi negation/correction/ordinal subset are implemented. General ellipsis resolution, full Arabic/Arabizi negation, ordinal references outside goals, and one-question clarification for every ambiguous intent remain unimplemented.
 - Consent-based tone/preference proposals and rollback; no silent durable learning.
-- Open conversation export/branching without system prompts, cross-user data, or inherited external approvals.
-- Live free-model routing remains declared degradation until an authorized provider and quota are available.
+- Open conversation export is implemented without system prompts or cross-user data; conversation branching and inherited external approvals remain unimplemented.
+- Live free-model routing remains declared degradation. The environment probe found no local `transformers`/`torch`/`ollama` runtime, LiteLLM could not reach its model-cost endpoint, and no authorized free provider credential is available; no paid fallback or real account connection is enabled.
+- Syrian Arabic voice preparation is limited to bounded owner-supplied text normalization, a SHA-256 audit digest, and explicit readiness flags. `GET /api/voice/syrian/readiness` and `POST /api/voice/syrian/text-preview` generate no audio, clone no voice, read no TTS credential, contact no provider, and perform no external delivery; real voice activation requires separate explicit approval.
+- Evidence: the complete Rex suite passed **122 tests in 19.65s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The final full repository run reached **1504 passed, 10 skipped, 16 deselected, 3 failed in 170.32s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-voice-final.log`. This is local text-preparation evidence only, not live voice, pronunciation, or quality evidence.
+- Local specialist helpers provide deterministic safety and domain verdicts for existing tool proposals. `GET /api/specialists` and `POST /api/specialists/review` cross-check both verdicts with mutual veto and return normalized arguments only when both approve. They do not execute tools, create approvals, mutate data, contact providers, or constitute autonomous agent orchestration.
+- Evidence: the complete Rex suite passed **125 tests in 17.69s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1507 passed, 10 skipped, 16 deselected, 3 failed in 171.18s**; the failures remain outside Rex in the same three known tests. Full-run log: `/tmp/rex-full-repo-specialists.log`. This is local review-boundary evidence, not measured specialist or model quality.
+- Proactive briefs are on-demand, read-only snapshots of local state. An opt-in local schedule can claim fresh briefs with quiet-hour deferral, coalesced missed slots, and a bounded metadata-only outbox ledger; it requires an explicit claim and does not provide background push, external delivery, channels, or specialist-agent orchestration.
+- Evidence: the scheduled-brief batch passed **105 Rex tests in 15.87s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The final full repository run reached **1487 passed, 10 skipped, 16 deselected, 3 failed in 169.04s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-brief-schedule-final.log`. This is a partial V1-A milestone; the outbox is a local metadata ledger, not external delivery or a brief-content archive.
 
 ### E — Calendar, follow-up, and notification control
 
+- Read-only Google preparation is limited to a disabled manifest of proposed `.readonly` scopes and GET-only Calendar/Gmail/Drive operations. `GET /api/integrations/google/readiness` performs no OAuth, credential lookup, network request, real account linking, or write/send/delete/publish action; a live Google integration requires separate explicit approval.
+- Evidence: the complete Rex suite passed **113 tests in 16.90s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1495 passed, 10 skipped, 16 deselected, 3 failed in 170.04s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-google-readonly.log`. This is preparation evidence only, not a measured live Google integration or quality claim.
+- Offline integration-factory proof constructs only the existing synthetic Calendar/Gmail/Drive adapters. `create_integration()` rejects unknown/live providers and scenarios, and `SyntheticIntegration.fetch()` fails closed if an adapter returns live, network-enabled, non-data-only, or non-synthetic metadata. `GET /api/integrations/factory/{provider}` and the integration catalog expose only these simulations; no HTTP client, credential lookup, OAuth flow, live-provider registry, or real account connection is enabled.
+- Evidence: the complete Rex suite passed **129 tests in 17.97s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1511 passed, 10 skipped, 16 deselected, 3 failed in 170.53s**; the failures remain outside Rex in the same three known tests. Full-run log: `/tmp/rex-full-repo-factory.log`. This proves offline factory wiring only, not a live integration or provider quality.
+- Telegram channel preparation is a disabled catalog/readiness manifest only. It reads no bot token, exposes no send/publish route, and performs no network or external delivery; activation requires separate explicit approval.
+- Evidence: the complete Rex suite passed **115 tests in 17.22s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1497 passed, 10 skipped, 16 deselected, 3 failed in 168.61s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-channels.log`. This is disabled-preparation evidence only, not an activated channel or delivery test.
 - Local day/week/agenda calendar, event creation/editing, conflict/buffer analysis, and invitation drafts without sending.
 - Grouped notification center, per-type disable controls, digest timing, frequency caps, and consented channel preferences.
 - Complete missed-promise tracking and neutral reschedule/complete/drop actions.
@@ -74,7 +135,7 @@ Evidence: the complete Rex suite passed **86 tests in 10.66s**; Ruff, Bandit, Py
 
 - Auth/session rate limits, CSRF/CORS tests, account deletion across derived stores, and clean-environment restore drills.
 - Keyboard/screen-reader/contrast checks, install/offline/push-limit tests on declared devices.
-- Encrypted backup format and deletion/expiry verification where required by the specification.
+- Production key rotation/recovery, deletion/expiry verification, and clean-environment encrypted-restore drills remain outside the optional encryption batch; authenticated backup envelopes and offline SQLCipher migration are implemented locally.
 - End-to-end synthetic acceptance evidence with numerator, denominator, environment, data type, and date.
 
 ## Later tiers and external boundaries

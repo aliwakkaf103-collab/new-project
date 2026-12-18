@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .channels import channels_catalog, telegram_readiness
 from .documents import (
     DocumentError,
     analyse_document,
@@ -24,6 +25,8 @@ from .documents import (
     structural_overview,
     summarise_document,
 )
+from .google_readonly import google_readonly_plan
+from .integration_factory import create_integration, integration_factory_catalog
 from .integrations import (
     PROVIDER_LABELS,
     SCENARIOS,
@@ -31,19 +34,36 @@ from .integrations import (
     build_briefing,
     fetch_provider,
 )
+from .personal import build_local_brief
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, parse_clock
 from .service import RexService, local_label, parse_datetime, parse_reminder
+from .specialists import review_local_proposal, specialist_catalog
+from .storage_crypto import ENCRYPTED_BACKUP_FORMAT
 from .store import (
     APPROVAL_TTL,
     MAX_REPEAT_MINUTES,
     SESSION_TTL,
     SNOOZE_OPTIONS,
     ApprovalError,
+    GoalError,
     LongTaskError,
     NotificationError,
     Store,
     StoreError,
     TaskError,
+)
+from .tools import (
+    READ_ONLY_TOOLS,
+    ToolError,
+    execute_local_tool,
+    normalize_tool_call,
+    tool_catalog,
+)
+from .voice import (
+    MAX_SPEECH_TEXT_CHARACTERS,
+    VoicePreparationError,
+    prepare_syrian_speech,
+    syrian_voice_readiness,
 )
 
 COOKIE = "rex_session"
@@ -116,9 +136,41 @@ class OccurrenceRescheduleIn(BaseModel):
     due_at: str | float
 
 
+class GoalIn(BaseModel):
+    title: str = Field(min_length=1, max_length=500)
+    description: str = Field(default="", max_length=5000)
+    target_at: str | float | None = None
+
+
+class GoalPatch(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=500)
+    description: str | None = Field(default=None, max_length=5000)
+    target_at: str | float | None = None
+    status: str | None = None
+    progress: int | None = Field(default=None, ge=0, le=100)
+
+
 class LongTaskIn(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     steps: list[str]
+
+
+class LongTaskToolIn(BaseModel):
+    step_index: int = Field(ge=0)
+    tool: str = Field(min_length=1, max_length=60)
+    arguments: dict[str, Any]
+
+
+class ToolExecuteIn(BaseModel):
+    tool: str = Field(min_length=1, max_length=60)
+    arguments: dict[str, Any]
+    approval_id: str | None = Field(default=None, min_length=1, max_length=180)
+
+
+class SpecialistReviewIn(BaseModel):
+    tool: str = Field(min_length=1, max_length=60)
+    arguments: dict[str, Any]
+    model_config = {"extra": "forbid"}
 
 
 class SnoozeIn(BaseModel):
@@ -134,6 +186,12 @@ class NotificationPreferencesIn(BaseModel):
 
 class ChatIn(BaseModel):
     text: str = Field(min_length=1, max_length=4_000)
+
+
+class ConversationPreferencesIn(BaseModel):
+    enabled: bool
+    max_turns: int = Field(default=20, ge=1, le=100)
+    clear: bool = False
 
 
 class ApprovalIn(BaseModel):
@@ -162,6 +220,17 @@ class BriefingIn(BaseModel):
     scenario: str = Field(default="complete", max_length=30)
 
 
+class SyrianSpeechPreviewIn(BaseModel):
+    text: str = Field(max_length=MAX_SPEECH_TEXT_CHARACTERS)
+    model_config = {"extra": "forbid"}
+
+
+class BriefScheduleIn(BaseModel):
+    enabled: bool
+    interval_minutes: int = Field(default=1440, ge=1, le=MAX_REPEAT_MINUTES)
+    next_at: str | float | None = None
+
+
 @dataclass(frozen=True)
 class AuthContext:
     user_id: str
@@ -180,13 +249,16 @@ def create_app(
     *,
     store: Store | None = None,
     clock=time.time,
+    storage_key: str | bytes | None = None,
 ):
     """Build an isolated app; tests can inject a store and a deterministic clock."""
     if store is None:
         selected = str(data_dir or os.environ.get("REX_DATA_DIR", "data/rex"))
         if selected != ":memory:" and Path(selected).suffix.lower() not in {".db", ".sqlite", ".sqlite3"}:
             selected = str(Path(selected) / "rex.db")
-        store = Store(selected)
+        if storage_key is None:
+            storage_key = os.environ.get("REX_STORAGE_KEY")
+        store = Store(selected, storage_key=storage_key)
     service = RexService(store, clock)
 
     @asynccontextmanager
@@ -197,6 +269,19 @@ def create_app(
         yield
 
     app = FastAPI(title="Rex V1", version="0.1.0", lifespan=lifespan)
+    if store.storage_encrypted:
+        try:
+            import sqlcipher3
+        except ImportError:
+            pass
+        else:
+            @app.exception_handler(sqlcipher3.IntegrityError)
+            async def sqlcipher_integrity_error(_request: Request, _exc: Exception) -> JSONResponse:
+                return _json_error(409, "record already exists")
+
+            @app.exception_handler(sqlcipher3.Error)
+            async def sqlcipher_error(_request: Request, _exc: Exception) -> JSONResponse:
+                return _json_error(400, "database operation failed")
     app.state.store = store
     app.state.service = service
     app.state.clock = clock
@@ -236,11 +321,17 @@ def create_app(
             "csrf": auth["csrf"],
             "mode": "local_mock",
             "live": False,
+            "backup_encrypted": store.storage_key is not None,
         }
 
     @app.exception_handler(ApprovalError)
     async def approval_error(_request: Request, exc: ApprovalError) -> JSONResponse:
         return _json_error(409, str(exc), exc.code)
+
+    @app.exception_handler(ToolError)
+    async def tool_error(_request: Request, exc: ToolError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else 400
+        return _json_error(status, str(exc), exc.code)
 
     @app.exception_handler(LongTaskError)
     async def long_task_error(_request: Request, exc: LongTaskError) -> JSONResponse:
@@ -255,6 +346,11 @@ def create_app(
     @app.exception_handler(TaskError)
     async def task_error(_request: Request, exc: TaskError) -> JSONResponse:
         status = 404 if exc.code == "not_found" else 409
+        return _json_error(status, str(exc), exc.code)
+
+    @app.exception_handler(GoalError)
+    async def goal_error(_request: Request, exc: GoalError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else 400
         return _json_error(status, str(exc), exc.code)
 
     @app.exception_handler(StoreError)
@@ -291,7 +387,9 @@ def create_app(
             "mode": "local_mock",
             "live": False,
             "egress": "disabled",
-            "storage": "sqlite",
+            "storage": "sqlcipher" if store.storage_encrypted else "sqlite",
+            "storage_encrypted": store.storage_encrypted,
+            "backup_encrypted": store.storage_key is not None,
         }
 
     @router.post("/api/auth/signup")
@@ -324,6 +422,7 @@ def create_app(
             "csrf": context.csrf,
             "mode": "local_mock",
             "live": False,
+            "backup_encrypted": store.storage_key is not None,
         }
 
     @router.get("/api/memories")
@@ -620,6 +719,37 @@ def create_app(
     ) -> dict[str, Any]:
         return {"item": store.mark_notification_read(context.user_id, notification_id, clock())}
 
+    @router.get("/api/conversation")
+    def conversation(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        preferences = store.get_conversation_preferences(context.user_id)
+        return {
+            "enabled": preferences["enabled"], "max_turns": preferences["max_turns"],
+            "items": store.list_conversation(context.user_id), "live": False,
+        }
+
+    @router.patch("/api/conversation/preferences")
+    def conversation_preferences(
+        payload: ConversationPreferencesIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            "item": store.set_conversation_preferences(
+                context.user_id, payload.enabled, payload.max_turns, clock(), clear=payload.clear
+            ),
+            "live": False,
+        }
+
+    @router.delete("/api/conversation")
+    def clear_conversation(context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        return {"ok": True, "cleared": store.clear_conversation(context.user_id, clock())}
+
+    @router.get("/api/conversation/export")
+    def export_conversation(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {
+            "format": "rex-conversation-v1",
+            "items": store.list_conversation(context.user_id, 1000),
+            "data_only": True, "live": False,
+        }
+
     @router.post("/api/chat")
     def chat(payload: ChatIn, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
         return service.chat(context.user_id, payload.text)
@@ -647,6 +777,139 @@ def create_app(
             "mode": "local_mock",
             "live": False,
             "web_search": False,
+        }
+
+    @router.get("/api/goals")
+    def goals(
+        status: str | None = None, context: AuthContext = Depends(current_user)
+    ) -> dict[str, Any]:
+        return {"items": store.list_goals(context.user_id, status), "live": False}
+
+    @router.post("/api/goals", status_code=201)
+    def create_goal(payload: GoalIn, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        now = clock()
+        target_at = (
+            parse_datetime(payload.target_at, now)
+            if isinstance(payload.target_at, str) else payload.target_at
+        )
+        return {
+            "item": store.create_goal(
+                context.user_id, payload.title.strip(), payload.description, target_at, now
+            ),
+            "live": False,
+        }
+
+    @router.get("/api/goals/{goal_id}")
+    def get_goal(goal_id: str, context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        row = store.get_goal(context.user_id, goal_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="goal not found")
+        return {"item": row}
+
+    @router.patch("/api/goals/{goal_id}")
+    def patch_goal(
+        goal_id: str, payload: GoalPatch, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        now = clock()
+        changes = payload.model_dump(exclude_unset=True)
+        if isinstance(changes.get("target_at"), str):
+            changes["target_at"] = parse_datetime(changes["target_at"], now)
+        return {
+            "item": store.update_goal(context.user_id, goal_id, changes, now),
+            "live": False,
+        }
+
+    @router.post("/api/goals/{goal_id}/complete")
+    def complete_goal(goal_id: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        return {"item": store.complete_goal(context.user_id, goal_id, clock()), "live": False}
+
+    @router.delete("/api/goals/{goal_id}")
+    def delete_goal(goal_id: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        if not store.delete_goal(context.user_id, goal_id, clock()):
+            raise HTTPException(status_code=404, detail="goal not found")
+        return {"ok": True, "deleted": True}
+
+    @router.get("/api/tools")
+    def tools(_context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {"items": tool_catalog(), "live": False, "external_action": False}
+
+    @router.get("/api/specialists")
+    def specialists(_context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {
+            "items": specialist_catalog(),
+            "live": False,
+            "external_action": False,
+        }
+
+    @router.post("/api/specialists/review")
+    def review_specialists(
+        payload: SpecialistReviewIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        return review_local_proposal(payload.tool, payload.arguments, clock())
+
+    @router.post("/api/tools/execute")
+    def execute_tool(
+        payload: ToolExecuteIn, context: AuthContext = Depends(write_user)
+    ) -> Response:
+        now = clock()
+        tool, arguments = normalize_tool_call(payload.tool, payload.arguments, now)
+        approval_payload = {"tool": tool, "arguments": arguments}
+        if tool in READ_ONLY_TOOLS:
+            result = execute_local_tool(store, context.user_id, tool, arguments, now)
+            store.record_event(context.user_id, "tool.executed", {"tool": tool}, now)
+            return JSONResponse(result)
+        if payload.approval_id is None:
+            action = f"local_tool:{tool}"
+            approval = next(
+                (
+                    row for row in store.list_approvals(context.user_id)
+                    if row["action"] == action and row["payload"] == approval_payload
+                    and row["status"] == "pending" and row["expires_at"] > now
+                ),
+                None,
+            )
+            if approval is None:
+                approval = store.create_approval(context.user_id, action, approval_payload, now)
+            return JSONResponse(
+                status_code=202,
+                content={
+                    "approval_required": True,
+                    "approval": approval,
+                    "live": False,
+                    "external_action": False,
+                },
+            )
+
+        def run_tool(action: str, approved_payload: dict[str, Any]) -> dict[str, Any]:
+            del action
+            return execute_local_tool(
+                store, context.user_id, tool, approved_payload["arguments"], now,
+                manage_transaction=False,
+            )
+
+        result = store.execute_approval(
+            context.user_id, payload.approval_id, approval_payload, now, executor=run_tool
+        )
+        store.record_event(context.user_id, "tool.executed", {"tool": tool}, now)
+        return JSONResponse(result)
+
+    @router.get("/api/long-tasks/{task_id}/tools")
+    def long_task_tools(
+        task_id: str, context: AuthContext = Depends(current_user)
+    ) -> dict[str, Any]:
+        return {"items": store.list_long_task_tools(context.user_id, task_id), "live": False}
+
+    @router.post("/api/long-tasks/{task_id}/tools", status_code=201)
+    def attach_long_task_tool(
+        task_id: str, payload: LongTaskToolIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            "item": store.attach_long_task_tool(
+                context.user_id, task_id, payload.step_index, payload.tool,
+                payload.arguments, clock(),
+            ),
+            "live": False,
         }
 
     @router.get("/api/long-tasks")
@@ -689,14 +952,44 @@ def create_app(
     def advance_long_task(task_id: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
         return store.advance_long_task(context.user_id, task_id, clock())
 
+    @router.get("/api/channels")
+    def channels(_context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {
+            "items": channels_catalog(),
+            "live": False,
+            "external_delivery": False,
+        }
+
+    @router.get("/api/channels/telegram/readiness")
+    def telegram_channel_readiness(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return telegram_readiness()
+
     @router.get("/api/integrations")
     def integrations(_context: AuthContext = Depends(current_user)) -> dict[str, Any]:
         return {
             "providers": [{"id": key, "title": value, "mode": "simulation"} for key, value in PROVIDER_LABELS.items()],
             "scenarios": sorted(SCENARIOS),
+            "factory": integration_factory_catalog(),
             "live": False,
             "real_account_connections": False,
         }
+
+    @router.get("/api/integrations/google/readiness")
+    def google_readiness(
+        operation: str | None = Query(default=None, max_length=80),
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return google_readonly_plan(operation)
+
+    @router.get("/api/integrations/factory/{provider}")
+    def factory_simulated_provider(
+        provider: str,
+        scenario: str = "complete",
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return create_integration(provider, scenario).fetch(clock())
 
     @router.get("/api/integrations/{provider}")
     def simulated_provider(
@@ -718,6 +1011,74 @@ def create_app(
             clock(),
         )
         return result
+
+    @router.post("/api/briefs/proactive")
+    @router.post("/api/briefing/local")
+    def proactive_brief(context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        result = build_local_brief(store, context.user_id, clock())
+        store.record_event(
+            context.user_id,
+            "brief.generated",
+            {"sections": len(result["sections"]), "proactive": len(result["proactive"])},
+            clock(),
+        )
+        return result
+
+    @router.get("/api/briefs/proactive")
+    def current_proactive_brief(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return build_local_brief(store, context.user_id, clock())
+
+    @router.get("/api/voice/syrian/readiness")
+    def voice_syrian_readiness(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return syrian_voice_readiness()
+
+    @router.post("/api/voice/syrian/text-preview")
+    def voice_syrian_text_preview(
+        payload: SyrianSpeechPreviewIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        try:
+            return prepare_syrian_speech(payload.text)
+        except VoicePreparationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/api/briefs/schedule")
+    def brief_schedule(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {
+            "item": store.get_brief_schedule(context.user_id),
+            "quiet": store.notification_quiet_status(context.user_id, clock()),
+            "live": False,
+        }
+
+    @router.patch("/api/briefs/schedule")
+    def update_brief_schedule(
+        payload: BriefScheduleIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        now = clock()
+        next_at = (
+            parse_datetime(payload.next_at, now)
+            if isinstance(payload.next_at, str) else payload.next_at
+        )
+        return {
+            "item": store.set_brief_schedule(
+                context.user_id, payload.enabled, payload.interval_minutes, next_at, now
+            ),
+            "live": False,
+        }
+
+    @router.post("/api/briefs/claim")
+    def claim_briefs(context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        return store.claim_due_briefs(context.user_id, clock())
+
+    @router.get("/api/briefs/outbox")
+    def brief_outbox(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {"items": store.list_brief_outbox(context.user_id), "live": False}
+
+    @router.delete("/api/briefs/outbox")
+    def clear_brief_outbox(context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        return {"ok": True, "cleared": store.clear_brief_outbox(context.user_id, clock())}
 
     @router.get("/api/approvals")
     def approvals(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
@@ -752,16 +1113,35 @@ def create_app(
 
     @router.get("/api/export")
     def export(context: AuthContext = Depends(current_user)) -> JSONResponse:
+        if store.storage_key is not None:
+            return JSONResponse(
+                store.export_encrypted_data(context.user_id, clock()),
+                headers={
+                    "Content-Disposition": 'attachment; filename="rex-v1-backup-encrypted.json"'
+                },
+            )
         return JSONResponse(
             store.export_data(context.user_id, clock()),
             headers={"Content-Disposition": 'attachment; filename="rex-v1-backup.json"'},
+        )
+
+    @router.get("/api/export/encrypted")
+    def export_encrypted(context: AuthContext = Depends(current_user)) -> JSONResponse:
+        return JSONResponse(
+            store.export_encrypted_data(context.user_id, clock()),
+            headers={
+                "Content-Disposition": 'attachment; filename="rex-v1-backup-encrypted.json"'
+            },
         )
 
     @router.post("/api/restore")
     def restore(payload: RestoreIn, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
         if not payload.confirm:
             raise HTTPException(status_code=400, detail="explicit confirmation is required")
-        counts = store.restore_data(context.user_id, payload.data, clock())
+        if payload.data.get("format") == ENCRYPTED_BACKUP_FORMAT:
+            counts = store.restore_encrypted_data(context.user_id, payload.data, clock())
+        else:
+            counts = store.restore_data(context.user_id, payload.data, clock())
         return {"ok": True, "restored": counts, "live": False}
 
     @router.get("/api/files")

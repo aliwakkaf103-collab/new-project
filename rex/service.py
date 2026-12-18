@@ -1,16 +1,24 @@
-"""Deterministic, offline domain behaviour for the Rex V1 prototype.
+"""Domain behaviour for the Rex V1 prototype.
 
-No model or provider is called here.  The chat endpoint therefore always labels
-its answers as local/mock degradation instead of implying live model access.
+Deterministic local commands always run first. Only when no local command
+matches may chat fall through to the free-model brain (rex.model_brain), and
+only when a credential was injected via the environment; otherwise the
+answer stays honestly labelled local_mock / live: false. The model can only
+propose tools; write proposals become approval cards, never direct execution.
 """
 from __future__ import annotations
 
+import json
+import os
 import re
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .model_brain import PrivacyClass, RexModelBrain
 from .scheduling import (
     ScheduleError,
     get_zone,
@@ -274,10 +282,179 @@ def parse_reminder(text: str, now: float) -> dict[str, Any] | None:
     }
 
 
+def _env_flag(environ: Any, name: str) -> bool:
+    return str(environ.get(name, "")).strip().lower() in {"1", "true", "yes"}
+
+
+def _groq_transport(endpoint: str, headers: dict, payload: dict,
+                    timeout: float) -> tuple[int, dict, dict]:
+    """Stdlib HTTPS transport; only called when a credential is present."""
+    request = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    # Never follow redirects with the credential header attached, and cap
+    # the response size: the endpoint is allowlisted, a redirect is not.
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read(1_048_577)
+            if len(raw) > 1_048_576:
+                return 502, {}, {}
+            body = json.loads(raw.decode("utf-8") or "{}")
+            return response.status, dict(response.headers), body
+    except urllib.error.HTTPError as error:
+        try:
+            body = json.loads(error.read(65_536).decode("utf-8") or "{}")
+        except (ValueError, UnicodeDecodeError):
+            body = {}
+        return error.code, dict(error.headers or {}), body
+
+
 class RexService:
-    def __init__(self, store: Store, clock=time.time):
+    def __init__(self, store: Store, clock=time.time, brain: Any = None,
+                 environ: Any = None):
         self.store = store
         self.clock = clock
+        env = os.environ if environ is None else environ
+        self._model_private_opt_in = _env_flag(env, "REX_MODEL_PRIVATE_OPT_IN")
+        if brain is not None:
+            self.brain = brain
+        else:
+            credential = str(env.get("REX_GROQ_API_KEY", "")).strip() or None
+            self.brain = RexModelBrain(
+                transport=_groq_transport if credential else None,
+                credential=credential,
+                retention_confirmed=_env_flag(
+                    env, "REX_GROQ_ZERO_RETENTION_CONFIRMED"),
+            )
+
+    def _review_model_proposal(
+        self, user_id: str, proposal: Any, now: float
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Gate one model proposal through local review before any approval.
+
+        The model's own ``requires_approval`` flag is never trusted: the
+        local tool catalog decides.  Arguments are normalized by the same
+        validator the tool endpoint uses, so an approval created here can
+        actually match and execute later; proposals for tools with no
+        local executor, or with invalid arguments, are rejected visibly
+        instead of becoming dead approval cards.  When the specialist
+        helpers are present (``rex.specialists``), their mutual-veto
+        review runs first and its normalized arguments are used.
+        Imports are lazy because ``rex.tools`` imports this module.
+        """
+        tool = getattr(proposal, "tool", None)
+        arguments = getattr(proposal, "arguments", None)
+        item: dict[str, Any] = {
+            "tool": tool,
+            "arguments": arguments,
+            "reason_ar": getattr(proposal, "reason_ar", ""),
+            "requires_approval": False,
+            "executable_by_model": False,
+            "status": "rejected_local_review",
+            "review": {"approved": False, "findings": []},
+        }
+        try:
+            from .tools import WRITE_TOOLS, normalize_tool_call
+        except Exception:  # fail closed: no local review, no approval
+            item["review"]["findings"] = ["local tool review unavailable"]
+            return item, None
+        normalized: dict[str, Any] | None = None
+        findings: list[str] = []
+        try:
+            from .specialists import review_local_proposal
+        except ImportError:
+            review_local_proposal = None  # type: ignore[assignment]
+        if review_local_proposal is not None:
+            try:
+                review = review_local_proposal(tool, arguments, now)
+            except Exception as exc:  # a broken reviewer vetoes, never passes
+                item["review"]["findings"] = [f"specialist review failed: {exc}"[:200]]
+                return item, None
+            findings = [str(f)[:200] for f in review.get("findings", [])]
+            if not review.get("review_approved"):
+                item["review"]["findings"] = findings or ["specialist veto"]
+                return item, None
+            normalized = (review.get("normalized") or {}).get("arguments")
+            if not isinstance(normalized, dict):
+                item["review"]["findings"] = findings + [
+                    "specialist approval without normalized arguments"]
+                return item, None
+        else:
+            try:
+                _tool, normalized = normalize_tool_call(tool, arguments, now)
+            except Exception as exc:
+                item["review"]["findings"] = [str(exc)[:200]]
+                return item, None
+            findings = ["local tool argument validation passed"]
+        requires_approval = tool in WRITE_TOOLS
+        item.update({
+            "arguments": normalized,
+            "requires_approval": requires_approval,
+            "status": "pending_approval" if requires_approval else "read_only",
+            "review": {"approved": True, "findings": findings},
+        })
+        if not requires_approval:
+            return item, None
+        approval = self.store.create_approval(
+            user_id,
+            f"local_tool:{tool}",
+            {"tool": tool, "arguments": normalized},
+            now,
+        )
+        card = {
+            "tool": tool,
+            "arguments": normalized,
+            "reason_ar": item["reason_ar"],
+            "approval_required": True,
+            "executed": False,
+            "approval": approval,
+        }
+        return item, card
+
+    def _model_fallback(self, user_id: str, text: str, now: float) -> dict[str, Any]:
+        """Free-model path for non-command chat; honest local degradation."""
+        local_text = (
+            "أنا في وضع محلي تجريبي، وما في نموذج حي موصول. "
+            "جرّب «تذكر المفتاح: القيمة»، «شو بتذكر عني»، أو «ذكّرني بعد ساعتين …»."
+        )
+        try:
+            result = self.brain.chat(
+                text,
+                privacy=PrivacyClass.PRIVATE,
+                caller_opt_in_private=self._model_private_opt_in,
+            )
+        except Exception:  # provider/config errors degrade, never crash chat
+            return self._response(local_text, degradation_reason="model_error")
+        if not getattr(result, "live", False):
+            return self._response(
+                local_text,
+                degradation_reason=getattr(result, "degradation_reason", None),
+                retry_after_seconds=getattr(result, "retry_after_seconds", None),
+            )
+        proposals: list[dict[str, Any]] = []
+        approval_cards: list[dict[str, Any]] = []
+        for proposal in getattr(result, "proposals", []) or []:
+            item, card = self._review_model_proposal(user_id, proposal, now)
+            proposals.append(item)
+            if card is not None:
+                approval_cards.append(card)
+        return {
+            "text": result.text,
+            "mode": "live_free",
+            "live": True,
+            "provider": getattr(result, "provider", None),
+            "model": getattr(result, "model", None),
+            "proposals": proposals,
+            "approval_cards": approval_cards,
+        }
 
     def _now(self) -> float:
         return float(self.clock())
@@ -286,11 +463,232 @@ class RexService:
     def _response(text: str, **extra: Any) -> dict[str, Any]:
         return {"text": text, "mode": "local_mock", "live": False, **extra}
 
+    def _goal_matches(self, user_id: str, query: str) -> list[dict[str, Any]]:
+        normalized = normalise_text(query)
+        return [
+            row for row in self.store.list_goals(user_id)
+            if normalise_text(row["title"]) == normalized or normalized in normalise_text(row["title"])
+        ]
+
+    @staticmethod
+    def _context_row(row: Any) -> dict[str, str] | None:
+        if not isinstance(row, dict):
+            return None
+        if row.get("memory_key"):
+            return {"id": row["memory_key"], "title": row["memory_key"]}
+        if row.get("id") and row.get("title"):
+            return {"id": row["id"], "title": row["title"]}
+        return None
+
+    @classmethod
+    def _conversation_context(cls, response: dict[str, Any]) -> dict[str, Any]:
+        context: dict[str, Any] = {}
+        for key in ("goals", "tasks", "memories"):
+            rows = response.get(key)
+            if isinstance(rows, list):
+                context[key] = [item for row in rows if (item := cls._context_row(row))]
+        for key in ("goal", "task", "memory"):
+            item = cls._context_row(response.get(key))
+            if item:
+                context[key] = item
+        return context
+
+    @staticmethod
+    def _followup_turns(turns: list[dict[str, Any]]) -> tuple[str | None, dict[str, Any]]:
+        previous_user: str | None = None
+        previous_context: dict[str, Any] = {}
+        for turn in reversed(turns):
+            if previous_user is None and turn["role"] == "user":
+                previous_user = turn["content"]
+            if turn["role"] == "assistant" and turn.get("context") and not previous_context:
+                previous_context = turn["context"]
+        return previous_user, previous_context
+
+    @staticmethod
+    def _negation_value(text: str) -> str | None:
+        match = re.match(
+            r"^\s*(?:لا|la|laa|wrong)\s*[,،:]?\s*(.+)$", text.strip(), re.IGNORECASE
+        )
+        if match is None:
+            return None
+        return match.group(1).strip(" .!?؟")
+
+    @staticmethod
+    def _memory_command_parts(command: str) -> tuple[str, str] | None:
+        parts = command.strip().split(maxsplit=1)
+        if len(parts) != 2 or not re.match(
+            r"^(?:تذكر|احفظ|remember|صحح|عدّل|correct)\b", parts[0], re.IGNORECASE
+        ):
+            return None
+        expression = re.sub(r"^(?:أن|ان|that)\s+", "", parts[1], flags=re.IGNORECASE)
+        if ":" not in expression and "：" not in expression:
+            return None
+        key, value = re.split(r"[:：]", expression, maxsplit=1)
+        if not key.strip() or not value.strip():
+            return None
+        return key.strip(), value.strip()
+
+    @staticmethod
+    def _goal_command_title(command: str) -> str | None:
+        match = re.match(
+            r"^(?:هدفي|اريد هدف|أريد هدف|goal)\s*(?::|：)?\s*(.+)$",
+            command.strip(), re.IGNORECASE,
+        )
+        return match.group(1).strip(" .!?؟") if match else None
+
+    def _resolve_conversation_followup(
+        self, user_id: str, text: str, turns: list[dict[str, Any]], now: float
+    ) -> dict[str, Any] | None:
+        previous_user, context = self._followup_turns(turns)
+        if previous_user is None:
+            return None
+        normalized = normalise_text(text)
+        ordinal = re.match(
+            r"^(?:(انجز|انهي|احذف|حذف|complete|delete)\s+)?(الاول|الثاني|الثالث|الرابع|الخامس)$",
+            normalized,
+        )
+        goals = context.get("goals") or ([context["goal"]] if context.get("goal") else [])
+        if ordinal and goals:
+            indexes = {"الاول": 0, "الثاني": 1, "الثالث": 2, "الرابع": 3, "الخامس": 4}
+            selected = goals[indexes[ordinal.group(2)]] if indexes[ordinal.group(2)] < len(goals) else None
+            if selected is None:
+                return self._response("سؤال واحد: ما رقم الهدف الذي تقصده؟", clarification=True)
+            action = ordinal.group(1)
+            if action in {"انجز", "انهي", "complete"}:
+                row = self.store.complete_goal(user_id, selected["id"], now=now)
+                return self._response(f"أنجزت هدف: {row['title']}", goal=row, followup=True)
+            if action in {"احذف", "حذف", "delete"}:
+                self.store.delete_goal(user_id, selected["id"], now=now)
+                return self._response(f"حذفت هدف: {selected['title']}", followup=True)
+            return self._response(
+                f"سؤال واحد: هل تقصد إكمال هدف «{selected['title']}» أم تعديله؟",
+                clarification=True,
+            )
+
+        corrected_value = self._negation_value(text)
+        if corrected_value:
+            memory_parts = self._memory_command_parts(previous_user)
+            if memory_parts:
+                key, _ = memory_parts
+                current = next(
+                    (
+                        row for row in self.store.list_memories(user_id)
+                        if normalise_text(row["memory_key"]) == normalise_text(key)
+                    ),
+                    None,
+                )
+                if current is None:
+                    return self._response("سؤال واحد: ما مفتاح الذاكرة الذي تقصده؟", clarification=True)
+                row = self.store.patch_memory(
+                    user_id, current["memory_key"], {"value": corrected_value}, now=now
+                )
+                return self._response(
+                    f"صححت: {row['memory_key']} = {row['value']}",
+                    memory=row, history_id=row["history_id"], followup=True,
+                )
+            if self._goal_command_title(previous_user):
+                goals_now = self.store.list_goals(user_id)
+                selected = context.get("goal")
+                if selected and self.store.get_goal(user_id, selected["id"]) is not None:
+                    goal_id = selected["id"]
+                elif goals_now:
+                    goal_id = goals_now[0]["id"]
+                else:
+                    return self._response("سؤال واحد: ما الهدف الذي تقصده؟", clarification=True)
+                row = self.store.update_goal(user_id, goal_id, {"title": corrected_value}, now=now)
+                return self._response(f"صححت هدفك: {row['title']}", goal=row, followup=True)
+            if _TRIGGER.match(normalise_text(previous_user)):
+                return self._response(
+                    "سؤال واحد: هل تقصد تعديل التذكير السابق أم إنشاء تذكير جديد؟",
+                    clarification=True,
+                )
+
+        if context and normalized in {"لا", "صحح", "عدّل", "wrong", "correct"}:
+            return self._response(
+                "سؤال واحد: اكتب المفتاح أو الهدف والتصحيح المطلوب، مثلاً: صحح اللغة: English.",
+                clarification=True,
+            )
+        return None
+
     def chat(self, user_id: str, text: str) -> dict[str, Any]:
         now = self._now()
+        preferences = self.store.get_conversation_preferences(user_id)
+        if not preferences["enabled"]:
+            return self._chat(user_id, text, now)
+        turns = self.store.list_conversation(user_id, 4)
+        response = self._resolve_conversation_followup(user_id, text, turns, now)
+        if response is None:
+            response = self._chat(user_id, text, now)
+        self.store.append_conversation_turn(user_id, "user", text, now)
+        self.store.append_conversation_turn(
+            user_id, "assistant", response["text"], now,
+            context=self._conversation_context(response),
+        )
+        return response
+
+    def _chat(self, user_id: str, text: str, now: float | None = None) -> dict[str, Any]:
+        now = self._now() if now is None else now
         cleaned = normalise_text(text)
         if not cleaned:
             return self._response("اكتب رسالتك من فضلك.")
+
+        goal_save = re.match(
+            r"^(?:هدفي|اريد هدف|أريد هدف|goal)\s*(?::|：)?\s*(.+)$", cleaned, re.IGNORECASE
+        )
+        if goal_save:
+            title = re.sub(
+                r"^(?:هدفي|اريد هدف|أريد هدف|goal)\s*(?::|：)?\s*", "", text.strip(),
+                count=1, flags=re.IGNORECASE,
+            ).strip(" .!?؟")
+            if not title:
+                return self._response("اكتب هدفك، مثلاً: هدفي: تعلم العربية.")
+            row = self.store.create_goal(user_id, title[:500], now=now)
+            return self._response(f"حفظت هدفك: {row['title']}", goal=row)
+
+        if re.match(r"^(?:شو اهدافي|شنو اهدافي|اهدافي|my goals|goals)$", cleaned):
+            goals = self.store.list_goals(user_id)
+            if not goals:
+                return self._response("ما في أهدافي محفوظة هلق.")
+            lines = [f"• {row['title']} — {row['status']} ({row['progress']}%)" for row in goals]
+            return self._response("أهدافي:\n" + "\n".join(lines), goals=goals)
+
+        complete_goal = re.match(r"^(?:انجز|أنجز|complete)\s+هدف\s+(.+)$", cleaned, re.IGNORECASE)
+        if complete_goal:
+            query = re.sub(
+                r"^(?:انجز|أنجز|complete)\s+هدف\s+", "", text.strip(), count=1, flags=re.IGNORECASE
+            ).strip()
+            matches = self._goal_matches(user_id, query or complete_goal.group(1))
+            if not matches:
+                return self._response("ما لقيت هدف بهذا الاسم.")
+            if len(matches) > 1:
+                return self._response("في عدة أهداف مطابقة. اكتب اسم الهدف بالضبط.")
+            try:
+                row = self.store.complete_goal(user_id, matches[0]["id"], now=now)
+            except StoreError:
+                return self._response("تعذر إكمال الهدف. جرّب من واجهة الأهداف.")
+            return self._response(f"أنجزت هدف: {row['title']}", goal=row)
+
+        delete_goal = re.match(r"^(?:احذف|حذف|delete)\s+هدف\s+(.+)$", cleaned, re.IGNORECASE)
+        if delete_goal:
+            query = re.sub(
+                r"^(?:احذف|حذف|delete)\s+هدف\s+", "", text.strip(), count=1, flags=re.IGNORECASE
+            ).strip()
+            matches = self._goal_matches(user_id, query or delete_goal.group(1))
+            if not matches:
+                return self._response("ما لقيت هدف بهذا الاسم.")
+            if len(matches) > 1:
+                return self._response("في عدة أهداف مطابقة. اكتب اسم الهدف بالضبط.")
+            self.store.delete_goal(user_id, matches[0]["id"], now=now)
+            return self._response(f"حذفت هدف: {matches[0]['title']}")
+
+        if re.match(
+            r"^(?:شو بدك تعمل هلق|شنو بدك تعمل هلق|شو خطتي|شنو الخطة|what should i do|plan)$",
+            cleaned,
+        ):
+            from .personal import build_local_brief, local_brief_text
+
+            brief = build_local_brief(self.store, user_id, now)
+            return self._response(local_brief_text(brief), brief=brief)
 
         if re.search(r"^(?:شو|وشو|ما هي|what do you remember|memory)\b.*(?:تذكر|تحفظ|remember)|^(?:what do you remember|memory)$", cleaned):
             memories = self.store.list_memories(user_id)
@@ -399,14 +797,11 @@ class RexService:
 
         if re.match(r"^(?:help|مساعدة|شو فيك تعمل)$", cleaned):
             return self._response(
-                "أقدر أحفظ وأصحح وأحذف الذاكرة، وأضيف مهام وتذكيرات، وأعرض المحفوظات. "
+                "أقدر أحفظ وأصحح وأحذف الذاكرة، وأضيف مهام وتذكيرات وأهدافاً، وأعرض ملخصاً شخصياً محلياً. "
                 "هذا build محلي تجريبي؛ لا يوجد نموذج حي أو ربط حسابات."
             )
 
-        return self._response(
-            "أنا في وضع محلي تجريبي، وما في نموذج حي موصول. "
-            "جرّب «تذكر المفتاح: القيمة»، «شو بتذكر عني»، أو «ذكّرني بعد ساعتين …»."
-        )
+        return self._model_fallback(user_id, text, now)
 
     def search(
         self, user_id: str, query: str, *, file_id: str | None = None
@@ -500,3 +895,4 @@ __all__ = [
     "parse_datetime",
     "parse_reminder",
 ]
+

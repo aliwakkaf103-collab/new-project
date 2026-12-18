@@ -40,6 +40,11 @@ function showDashboard(data) {
   $("#auth-panel").hidden = true;
   $("#dashboard").hidden = false;
   $("#user-name").textContent = data.user?.name || "";
+  const encrypted = data.backup_encrypted === true;
+  $("#backup-mode-tag").textContent = encrypted ? "AES-256-GCM" : "open JSON";
+  $("#backup-mode-hint").textContent = encrypted
+    ? "التصدير مشفر AES-256-GCM بمفتاح البيئة فقط؛ لا يدخل المفتاح إلى المتصفح. يمكن استعادة النسخ المشفرة أو القديمة بعد التأكيد."
+    : "التصدير الحالي JSON مفتوح للتوافق. لتفعيل التشفير عند الراحة اضبط REX_STORAGE_KEY بمفتاح عالي العشوائية؛ لا تضع المفتاح في المستودع.";
 }
 
 function element(tag, className = "", text = "") {
@@ -73,6 +78,15 @@ function formatDate(epoch, timeZone = "Asia/Damascus") {
 
 function formValues(form) {
   return Object.fromEntries(new FormData(form).entries());
+}
+
+async function loadConversation() {
+  const data = await api("/api/conversation");
+  $("#conversation-enabled").checked = data.enabled;
+  $("#conversation-status").textContent = data.enabled
+    ? `سياق المحادثة محفوظ محلياً · ${data.items.length} رسائل محفوظة (الحد ${data.max_turns}).`
+    : `سياق المحادثة غير محفوظ افتراضياً · ${data.items.length} رسائل محفوظة.`;
+  $("#clear-conversation").disabled = data.items.length === 0;
 }
 
 async function loadMemories() {
@@ -174,6 +188,35 @@ function occurrenceDetails(row) {
     } catch (error) { toast(error.message, true); }
   });
   return details;
+}
+
+async function loadGoals() {
+  const data = await api("/api/goals");
+  const list = $("#goal-list");
+  if (!data.items.length) return emptyList(list, "ما في أهدافي محفوظة هلق.");
+  list.replaceChildren(...data.items.map((row) => {
+    const card = element("div", "item");
+    const top = element("div", "item-top");
+    top.append(element("span", "item-title", row.title));
+    const actions = element("div", "item-actions");
+    if (row.status === "active") {
+      actions.append(actionButton("إكمال", async () => {
+        await api(`/api/goals/${encodeURIComponent(row.id)}/complete`, { method: "POST", body: {} });
+        await Promise.all([loadGoals(), loadAudit()]);
+        toast("تم إكمال الهدف");
+      }));
+    }
+    actions.append(actionButton("حذف", async () => {
+      await api(`/api/goals/${encodeURIComponent(row.id)}`, { method: "DELETE" });
+      await Promise.all([loadGoals(), loadAudit()]);
+      toast("تم حذف الهدف");
+    }, "text-button danger-text"));
+    top.append(actions);
+    const target = row.target_at ? ` · ${formatDate(row.target_at)}` : "";
+    card.append(top, element("div", "item-meta", `${row.status} · ${row.progress}%${target}`));
+    if (row.description) card.append(element("p", "", row.description));
+    return card;
+  }));
 }
 
 async function loadTasks() {
@@ -423,7 +466,10 @@ async function loadLongTasks() {
   const data = await api("/api/long-tasks");
   const list = $("#long-task-list");
   if (!data.items.length) return emptyList(list, "لا توجد مهام طويلة.");
-  list.replaceChildren(...data.items.map((row) => {
+  const toolResponses = await Promise.all(data.items.map((row) =>
+    api(`/api/long-tasks/${encodeURIComponent(row.id)}/tools`)
+  ));
+  list.replaceChildren(...data.items.map((row, index) => {
     const card = element("div", "item");
     const top = element("div", "item-top");
     top.append(element("span", "item-title", row.title));
@@ -433,7 +479,7 @@ async function loadLongTasks() {
         method: "POST", body: {},
       });
       if (action === "advance") {
-        toast(result.applied ? "تمت خطوة محاكاة واحدة" : "تمت استعادة خطوة مسجلة مسبقاً");
+        toast(result.tool ? "تم تنفيذ أداة قراءة محلية" : result.applied ? "تمت خطوة محاكاة واحدة" : "تمت استعادة خطوة مسجلة مسبقاً");
       }
       await Promise.all([loadLongTasks(), loadAudit()]);
     };
@@ -454,6 +500,20 @@ async function loadLongTasks() {
     card.append(element("div", "item-meta", `الحالة: ${row.status} · التقدم: ${row.current_step}/${row.total_steps}`));
     const nextStep = row.steps[row.current_step];
     if (nextStep) card.append(element("div", "item-meta", `الخطوة التالية: ${nextStep}`));
+    const tools = toolResponses[index].items;
+    if (tools.length) {
+      const details = element("details", "occurrence-details");
+      details.append(element("summary", "", `أدوات القراءة (${tools.length})`));
+      tools.forEach((tool) => {
+        details.append(element("div", "item-meta", `الخطوة ${tool.step_index + 1}: ${tool.tool} · ${tool.status}`));
+        if (tool.result) {
+          const output = element("pre", "item-meta", JSON.stringify(tool.result, null, 2));
+          output.style.whiteSpace = "pre-wrap";
+          details.append(output);
+        }
+      });
+      card.append(details);
+    }
     return card;
   }));
 }
@@ -462,6 +522,14 @@ function renderBriefing(data) {
   const output = $("#briefing-output");
   output.replaceChildren();
   output.append(element("p", "briefing-meta", `الاكتمال: ${data.completeness} · ${data.generated_at}`));
+  if (data.proactive?.length) {
+    const urgent = element("div", "briefing-section");
+    urgent.append(element("h4", "", "إجراءات مقترحة محلياً"));
+    const list = element("ul");
+    data.proactive.forEach((item) => list.append(element("li", "", item.text)));
+    urgent.append(list);
+    output.append(urgent);
+  }
   data.sections.forEach((section) => {
     const card = element("div", "briefing-section");
     card.append(element("h4", "", section.title));
@@ -492,8 +560,28 @@ function renderBriefing(data) {
   }
 }
 
+async function loadBriefSchedule() {
+  const [schedule, outbox] = await Promise.all([
+    api("/api/briefs/schedule"), api("/api/briefs/outbox"),
+  ]);
+  const item = schedule.item;
+  const form = $("#brief-schedule-form");
+  form.elements.enabled.checked = item.enabled;
+  form.elements.interval_minutes.value = item.interval_minutes;
+  const next = item.next_at ? ` · القادم: ${formatDate(item.next_at)}` : "";
+  const quiet = schedule.quiet?.quiet ? " · الوقت الهادئ مفعّل" : "";
+  $("#brief-schedule-status").textContent = item.enabled
+    ? `الجدولة المحلية مفعّلة كل ${item.interval_minutes} دقيقة${next}${quiet}`
+    : `الجدولة المحلية متوقفة${next}${quiet}`;
+  const list = $("#brief-outbox-list");
+  if (!outbox.items.length) return emptyList(list, "لا يوجد سجل ملخصات.");
+  list.replaceChildren(...outbox.items.map((row) => element(
+    "div", "item", `${row.status} · ${formatDate(row.due_at)}${row.claimed_at ? ` · طُلب ${formatDate(row.claimed_at)}` : ""}`
+  )));
+}
+
 async function loadAll() {
-  await Promise.all([loadMemories(), loadTasks(), loadNotifications(), loadNotificationPreferences(), loadLongTasks(), loadApprovals(), loadAudit(), loadFiles(), loadFollowUp()]);
+  await Promise.all([loadMemories(), loadConversation(), loadGoals(), loadTasks(), loadNotifications(), loadNotificationPreferences(), loadLongTasks(), loadApprovals(), loadAudit(), loadFiles(), loadFollowUp(), loadBriefSchedule()]);
 }
 
 function appendMessage(text, role) {
@@ -551,6 +639,27 @@ function bindForms() {
     } catch (error) { toast(error.message, true); }
   });
 
+  $("#conversation-enabled").addEventListener("change", async (event) => {
+    const checkbox = event.currentTarget;
+    const enabled = checkbox.checked;
+    try {
+      await api("/api/conversation/preferences", { method: "PATCH", body: { enabled, max_turns: 20 } });
+      await loadConversation();
+      toast(enabled ? "تم تفعيل حفظ سياق المحادثة محلياً" : "تم إيقاف حفظ سياق جديد؛ المحفوظ يبقى حتى حذفه");
+    } catch (error) {
+      checkbox.checked = !enabled;
+      toast(error.message, true);
+    }
+  });
+  $("#clear-conversation").addEventListener("click", async () => {
+    if (!window.confirm("هل تريد حذف سياق المحادثة المحفوظ لهذا المستخدم؟")) return;
+    try {
+      await api("/api/conversation", { method: "DELETE" });
+      await loadConversation();
+      toast("تم حذف سياق المحادثة المحلي");
+    } catch (error) { toast(error.message, true); }
+  });
+
   $("#chat-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.currentTarget;
@@ -562,7 +671,7 @@ function bindForms() {
     try {
       const data = await api("/api/chat", { method: "POST", body: { text } });
       appendMessage(data.text, "assistant");
-      await Promise.all([loadMemories(), loadTasks(), loadAudit()]);
+      await Promise.all([loadMemories(), loadConversation(), loadGoals(), loadTasks(), loadAudit()]);
     } catch (error) { appendMessage(error.message, "assistant"); toast(error.message, true); }
   });
 
@@ -584,6 +693,22 @@ function bindForms() {
       $("#memory-form [name=consent]").checked = true;
       await Promise.all([loadMemories(), loadAudit()]);
       toast("تم حفظ الذاكرة");
+    } catch (error) { toast(error.message, true); }
+  });
+
+  $("#goal-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const values = formValues(form);
+    try {
+      await api("/api/goals", { method: "POST", body: {
+        title: values.title,
+        description: values.description || "",
+        target_at: values.target_at ? new Date(values.target_at).toISOString() : null,
+      } });
+      form.reset();
+      await Promise.all([loadGoals(), loadAudit()]);
+      toast("تم حفظ الهدف");
     } catch (error) { toast(error.message, true); }
   });
 
@@ -626,6 +751,53 @@ function bindForms() {
     } catch (error) { toast(error.message, true); } finally { button.disabled = false; }
   });
 
+  $("#proactive-brief-button").addEventListener("click", async () => {
+    const button = $("#proactive-brief-button");
+    button.disabled = true;
+    try {
+      const data = await api("/api/briefs/proactive", { method: "POST", body: {} });
+      renderBriefing(data);
+      await loadAudit();
+      toast("تم إنشاء ملخصك الشخصي المحلي");
+    } catch (error) { toast(error.message, true); } finally { button.disabled = false; }
+  });
+
+  $("#brief-schedule-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    try {
+      await api("/api/briefs/schedule", { method: "PATCH", body: {
+        enabled: form.elements.enabled.checked,
+        interval_minutes: Number(form.elements.interval_minutes.value),
+        next_at: null,
+      } });
+      await loadBriefSchedule();
+      toast("تم حفظ الجدولة المحلية");
+    } catch (error) { toast(error.message, true); }
+  });
+  $("#claim-briefs-button").addEventListener("click", async () => {
+    try {
+      const data = await api("/api/briefs/claim", { method: "POST", body: {} });
+      if (data.items.length) {
+        renderBriefing(data.items[0].brief);
+        toast(`تم طلب ${data.items.length} ملخص محلي`);
+      } else if (data.deferred.length) {
+        toast(`تم تأجيل الملخص حتى ${formatDate(data.deferred[0].deliver_at)}`);
+      } else {
+        toast("لا توجد ملخصات مستحقة");
+      }
+      await Promise.all([loadBriefSchedule(), loadAudit()]);
+    } catch (error) { toast(error.message, true); }
+  });
+  $("#clear-brief-outbox-button").addEventListener("click", async () => {
+    if (!window.confirm("هل تريد حذف سجل الملخصات المحلية؟")) return;
+    try {
+      await api("/api/briefs/outbox", { method: "DELETE" });
+      await loadBriefSchedule();
+      toast("تم حذف سجل الملخصات");
+    } catch (error) { toast(error.message, true); }
+  });
+
   $("#claim-button").addEventListener("click", async () => {
     try {
       const data = await api("/api/reminders/claim", { method: "POST", body: {} });
@@ -663,12 +835,53 @@ function bindForms() {
     const form = event.currentTarget;
     const values = formValues(form);
     const steps = values.steps.split("\n").map((step) => step.trim()).filter(Boolean);
+    let toolArguments = null;
+    const toolStep = Number(values.tool_step || 0);
+    if (values.tool_name) {
+      try { toolArguments = JSON.parse(values.tool_arguments || "{}"); } catch { return toast("معاملات الأداة JSON غير صحيحة", true); }
+      if (!toolArguments || Array.isArray(toolArguments) || typeof toolArguments !== "object") return toast("معاملات الأداة يجب أن تكون كائناً", true);
+      if (!Number.isInteger(toolStep) || toolStep < 0 || toolStep >= steps.length) return toast("رقم خطوة الأداة غير صحيح", true);
+    }
     try {
-      await api("/api/long-tasks", { method: "POST", body: { title: values.title, steps } });
+      const created = await api("/api/long-tasks", { method: "POST", body: { title: values.title, steps } });
+      if (values.tool_name) {
+        await api(`/api/long-tasks/${encodeURIComponent(created.item.id)}/tools`, { method: "POST", body: {
+          step_index: toolStep, tool: values.tool_name, arguments: toolArguments,
+        } });
+      }
       form.reset();
       $("#long-task-form [name=steps]").value = "تحضير البيانات\nتنفيذ خطوة محاكاة\nمراجعة النتيجة";
+      $("#long-task-form [name=tool_step]").value = "0";
+      $("#long-task-form [name=tool_name]").value = "";
+      $("#long-task-form [name=tool_arguments]").value = '{"query":"اللغة"}';
       await Promise.all([loadLongTasks(), loadAudit()]);
-      toast("تمت إضافة المهمة الطويلة");
+      toast("تمت إضافة المهمة الطويلة" + (values.tool_name ? " وأداة القراءة" : ""));
+    } catch (error) { toast(error.message, true); }
+  });
+
+  $("#tool-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const values = formValues(form);
+    let args;
+    try { args = JSON.parse(values.arguments); } catch { return toast("معاملات الأداة JSON غير صحيحة", true); }
+    if (!args || Array.isArray(args) || typeof args !== "object") return toast("معاملات الأداة يجب أن تكون كائناً", true);
+    try {
+      const data = await api("/api/tools/execute", { method: "POST", body: {
+        tool: values.tool, arguments: args, approval_id: values.approval_id || null,
+      } });
+      const output = $("#tool-output");
+      output.replaceChildren(element("pre", "item", JSON.stringify(data, null, 2)));
+      $("#tool-output pre").style.whiteSpace = "pre-wrap";
+      if (data.approval_required) {
+        $("#tool-approval-id").value = data.approval.id;
+        await loadApprovals();
+        toast("تم إنشاء بطاقة موافقة؛ اعتمدها ثم أعد تنفيذ الأداة");
+      } else {
+        $("#tool-approval-id").value = "";
+        await Promise.all([loadTasks(), loadGoals(), loadApprovals(), loadAudit()]);
+        toast("تم تنفيذ الأداة محلياً");
+      }
     } catch (error) { toast(error.message, true); }
   });
 

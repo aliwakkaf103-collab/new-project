@@ -68,6 +68,12 @@
             <button type="submit" class="primary">إرسال</button>
           </form>
           <p class="hint">جرّب: «تذكر اللغة: العربية»، «شو بتذكر عني»، أو «ذكّرني بعد ساعتين اشرب مي».</p>
+          <div class="button-row conversation-controls">
+            <label class="checkbox"><input id="conversation-enabled" type="checkbox"> حفظ سياق المحادثة محلياً</label>
+            <button id="clear-conversation" class="text-button danger-text" type="button">حذف سياق المحادثة</button>
+            <a class="text-button" href="./api/conversation/export" download>تصدير المحادثة</a>
+          </div>
+          <p id="conversation-status" class="hint" aria-live="polite">سياق المحادثة غير محفوظ افتراضياً.</p>
         </section>
 
         <section class="card briefing-card" aria-labelledby="briefing-title">
@@ -81,9 +87,25 @@
               <option value="rate_limited">حد معدل</option>
               <option value="unavailable">المصدر غير متاح</option>
             </select>
-            <button id="briefing-button" class="secondary" type="button">أنشئ الملخص</button>
+            <button id="briefing-button" class="secondary" type="button">أنشئ الملخص التجريبي</button>
+            <button id="proactive-brief-button" class="text-button" type="button">ملخص شخصي استباقي</button>
           </div>
           <div id="briefing-output" class="briefing-output" aria-live="polite"></div>
+          <details class="audit-details">
+            <summary>جدولة الملخص المحلي</summary>
+            <p class="hint">الجدولة تعمل عند التحقق من الاستحقاق فقط؛ لا يوجد إرسال خارجي أو إشعار push.</p>
+            <form id="brief-schedule-form" class="stack compact">
+              <label class="checkbox"><input name="enabled" type="checkbox"> تفعيل الجدولة المحلية</label>
+              <label>الفاصل بين الملخصات (دقائق) <input name="interval_minutes" type="number" min="1" max="10080" value="1440" required></label>
+              <button type="submit" class="secondary">حفظ الجدولة</button>
+            </form>
+            <div class="button-row">
+              <button id="claim-briefs-button" class="text-button" type="button">تحقق من الملخصات المستحقة</button>
+              <button id="clear-brief-outbox-button" class="text-button danger-text" type="button">حذف سجل الملخصات</button>
+            </div>
+            <p id="brief-schedule-status" class="hint" aria-live="polite"></p>
+            <div id="brief-outbox-list" class="item-list small"></div>
+          </details>
         </section>
 
         <section class="card" aria-labelledby="memory-title">
@@ -106,6 +128,18 @@
             <button type="submit" class="secondary">حفظ / تصحيح</button>
           </form>
           <div id="memory-list" class="item-list"></div>
+        </section>
+
+        <section class="card" aria-labelledby="goals-title">
+          <div class="card-heading"><h3 id="goals-title">أهدافي</h3><span class="tag">per user</span></div>
+          <form id="goal-form" class="stack compact">
+            <label>الهدف <input name="title" required maxlength="500" placeholder="أتعلّم العربية"></label>
+            <label>تفاصيل (اختياري) <textarea name="description" rows="2" maxlength="5000"></textarea></label>
+            <label>الموعد المستهدف (اختياري) <input name="target_at" type="datetime-local"></label>
+            <button type="submit" class="secondary">إضافة الهدف</button>
+          </form>
+          <p class="hint">يمكنك إكمال الهدف أو حذفه؛ الملخص الشخصي يقرأ أهدافك دون إرسال أي إجراء.</p>
+          <div id="goal-list" class="item-list"></div>
         </section>
 
         <section class="card" aria-labelledby="tasks-title">
@@ -163,15 +197,35 @@
 
         <section class="card long-task-card" aria-labelledby="long-task-title">
           <div class="card-heading"><h3 id="long-task-title">المهام الطويلة</h3><span class="tag">persistent simulation</span></div>
-          <p class="hint">خطوات نصية محلية فقط. تبقى الحالة بعد إعادة التشغيل، ولا تتكرر الخطوة المقيدة.</p>
+          <p class="hint">الخطوات النصية محاكاة صراحة. أدوات القراءة المسموحة تنفذ محلياً، وتبقى الحالة والنتائج بعد إعادة التشغيل دون تكرار الخطوة المقيدة.</p>
           <form id="long-task-form" class="stack compact">
             <label>عنوان المهمة <input name="title" required maxlength="200" placeholder="تجهيز تقرير تجريبي"></label>
             <label>الخطوات (سطر لكل خطوة) <textarea name="steps" rows="4" required>تحضير البيانات
 تنفيذ خطوة محاكاة
 مراجعة النتيجة</textarea></label>
+            <details class="audit-details">
+              <summary>إضافة أداة قراءة لخطوة (اختياري)</summary>
+              <div class="stack compact tool-step-fields">
+                <label>رقم الخطوة (يبدأ من 0) <input name="tool_step" type="number" min="0" value="0"></label>
+                <label>الأداة <select name="tool_name"><option value="">بدون أداة</option><option value="memory.search">البحث في الذاكرة</option><option value="file.search">البحث في الملفات</option><option value="reminder.parse">قراءة وقت تذكير</option></select></label>
+                <label>معاملات الأداة JSON <textarea name="tool_arguments" rows="3">{&quot;query&quot;:&quot;اللغة&quot;}</textarea></label>
+              </div>
+            </details>
             <button type="submit" class="secondary">إنشاء المهمة الطويلة</button>
           </form>
           <div id="long-task-list" class="item-list"></div>
+        </section>
+
+        <section class="card" aria-labelledby="tools-title">
+          <div class="card-heading"><h3 id="tools-title">أدوات محلية محدودة</h3><span class="tag">allowlist</span></div>
+          <p class="hint">القراءة محلية فورية. إنشاء مهمة أو إكمال هدف يحتاج موافقة تطابق الحمولة؛ لا توجد أوامر shell أو شبكة.</p>
+          <form id="tool-form" class="stack compact">
+            <label>الأداة <select name="tool"><option value="memory.search">البحث في الذاكرة</option><option value="file.search">البحث في الملفات</option><option value="reminder.parse">قراءة وقت تذكير</option><option value="task.create">إنشاء مهمة محلية</option><option value="goal.complete">إكمال هدف محلي</option></select></label>
+            <label>المعاملات JSON <textarea name="arguments" rows="4" required>{&quot;query&quot;:&quot;اللغة&quot;}</textarea></label>
+            <input id="tool-approval-id" name="approval_id" type="hidden">
+            <button type="submit" class="secondary">تنفيذ الأداة</button>
+          </form>
+          <div id="tool-output" class="briefing-output" aria-live="polite"></div>
         </section>
 
         <section class="card" aria-labelledby="approval-title">
@@ -209,8 +263,8 @@
         </section>
 
         <section class="card" aria-labelledby="backup-title">
-          <div class="card-heading"><h3 id="backup-title">النسخ الاحتياطي والاستعادة</h3><span class="tag">open JSON</span></div>
-          <p class="hint">التصدير يشمل الذاكرة والمهام والإشعارات وسجل التأجيل وبطاقات الموافقة، ولا يشمل كلمة المرور أو جلسات الدخول.</p>
+          <div class="card-heading"><h3 id="backup-title">النسخ الاحتياطي والاستعادة</h3><span id="backup-mode-tag" class="tag">open JSON</span></div>
+          <p id="backup-mode-hint" class="hint">التصدير يشمل الذاكرة والأهداف والمهام والأدوات المحلية والملفات والإشعارات والموافقات، ولا يشمل كلمة المرور أو جلسات الدخول. عند ضبط REX_STORAGE_KEY تكون النسخة مشفرة AES-256-GCM؛ وإلا تبقى JSON مفتوحة للتوافق.</p>
           <div class="button-row">
             <a class="button secondary" href="./api/export" download>تصدير JSON</a>
             <button id="refresh-button" class="text-button" type="button">تحديث البيانات</button>
