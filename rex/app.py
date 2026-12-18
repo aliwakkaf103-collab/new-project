@@ -24,6 +24,7 @@ from .documents import (
     structural_overview,
     summarise_document,
 )
+from .google_readonly import google_readonly_plan
 from .integrations import (
     PROVIDER_LABELS,
     SCENARIOS,
@@ -34,6 +35,7 @@ from .integrations import (
 from .personal import build_local_brief
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, parse_clock
 from .service import RexService, local_label, parse_datetime, parse_reminder
+from .storage_crypto import ENCRYPTED_BACKUP_FORMAT
 from .store import (
     APPROVAL_TTL,
     MAX_REPEAT_MINUTES,
@@ -203,6 +205,12 @@ class BriefingIn(BaseModel):
     scenario: str = Field(default="complete", max_length=30)
 
 
+class BriefScheduleIn(BaseModel):
+    enabled: bool
+    interval_minutes: int = Field(default=1440, ge=1, le=MAX_REPEAT_MINUTES)
+    next_at: str | float | None = None
+
+
 @dataclass(frozen=True)
 class AuthContext:
     user_id: str
@@ -221,13 +229,16 @@ def create_app(
     *,
     store: Store | None = None,
     clock=time.time,
+    storage_key: str | bytes | None = None,
 ):
     """Build an isolated app; tests can inject a store and a deterministic clock."""
     if store is None:
         selected = str(data_dir or os.environ.get("REX_DATA_DIR", "data/rex"))
         if selected != ":memory:" and Path(selected).suffix.lower() not in {".db", ".sqlite", ".sqlite3"}:
             selected = str(Path(selected) / "rex.db")
-        store = Store(selected)
+        if storage_key is None:
+            storage_key = os.environ.get("REX_STORAGE_KEY")
+        store = Store(selected, storage_key=storage_key)
     service = RexService(store, clock)
 
     @asynccontextmanager
@@ -238,6 +249,19 @@ def create_app(
         yield
 
     app = FastAPI(title="Rex V1", version="0.1.0", lifespan=lifespan)
+    if store.storage_encrypted:
+        try:
+            import sqlcipher3
+        except ImportError:
+            pass
+        else:
+            @app.exception_handler(sqlcipher3.IntegrityError)
+            async def sqlcipher_integrity_error(_request: Request, _exc: Exception) -> JSONResponse:
+                return _json_error(409, "record already exists")
+
+            @app.exception_handler(sqlcipher3.Error)
+            async def sqlcipher_error(_request: Request, _exc: Exception) -> JSONResponse:
+                return _json_error(400, "database operation failed")
     app.state.store = store
     app.state.service = service
     app.state.clock = clock
@@ -277,6 +301,7 @@ def create_app(
             "csrf": auth["csrf"],
             "mode": "local_mock",
             "live": False,
+            "backup_encrypted": store.storage_key is not None,
         }
 
     @app.exception_handler(ApprovalError)
@@ -342,7 +367,9 @@ def create_app(
             "mode": "local_mock",
             "live": False,
             "egress": "disabled",
-            "storage": "sqlite",
+            "storage": "sqlcipher" if store.storage_encrypted else "sqlite",
+            "storage_encrypted": store.storage_encrypted,
+            "backup_encrypted": store.storage_key is not None,
         }
 
     @router.post("/api/auth/signup")
@@ -375,6 +402,7 @@ def create_app(
             "csrf": context.csrf,
             "mode": "local_mock",
             "live": False,
+            "backup_encrypted": store.storage_key is not None,
         }
 
     @router.get("/api/memories")
@@ -898,6 +926,13 @@ def create_app(
             "real_account_connections": False,
         }
 
+    @router.get("/api/integrations/google/readiness")
+    def google_readiness(
+        operation: str | None = Query(default=None, max_length=80),
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return google_readonly_plan(operation)
+
     @router.get("/api/integrations/{provider}")
     def simulated_provider(
         provider: str,
@@ -935,6 +970,42 @@ def create_app(
     def current_proactive_brief(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
         return build_local_brief(store, context.user_id, clock())
 
+    @router.get("/api/briefs/schedule")
+    def brief_schedule(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {
+            "item": store.get_brief_schedule(context.user_id),
+            "quiet": store.notification_quiet_status(context.user_id, clock()),
+            "live": False,
+        }
+
+    @router.patch("/api/briefs/schedule")
+    def update_brief_schedule(
+        payload: BriefScheduleIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        now = clock()
+        next_at = (
+            parse_datetime(payload.next_at, now)
+            if isinstance(payload.next_at, str) else payload.next_at
+        )
+        return {
+            "item": store.set_brief_schedule(
+                context.user_id, payload.enabled, payload.interval_minutes, next_at, now
+            ),
+            "live": False,
+        }
+
+    @router.post("/api/briefs/claim")
+    def claim_briefs(context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        return store.claim_due_briefs(context.user_id, clock())
+
+    @router.get("/api/briefs/outbox")
+    def brief_outbox(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {"items": store.list_brief_outbox(context.user_id), "live": False}
+
+    @router.delete("/api/briefs/outbox")
+    def clear_brief_outbox(context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        return {"ok": True, "cleared": store.clear_brief_outbox(context.user_id, clock())}
+
     @router.get("/api/approvals")
     def approvals(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
         return {"items": store.list_approvals(context.user_id), "ttl_seconds": APPROVAL_TTL}
@@ -968,16 +1039,35 @@ def create_app(
 
     @router.get("/api/export")
     def export(context: AuthContext = Depends(current_user)) -> JSONResponse:
+        if store.storage_key is not None:
+            return JSONResponse(
+                store.export_encrypted_data(context.user_id, clock()),
+                headers={
+                    "Content-Disposition": 'attachment; filename="rex-v1-backup-encrypted.json"'
+                },
+            )
         return JSONResponse(
             store.export_data(context.user_id, clock()),
             headers={"Content-Disposition": 'attachment; filename="rex-v1-backup.json"'},
+        )
+
+    @router.get("/api/export/encrypted")
+    def export_encrypted(context: AuthContext = Depends(current_user)) -> JSONResponse:
+        return JSONResponse(
+            store.export_encrypted_data(context.user_id, clock()),
+            headers={
+                "Content-Disposition": 'attachment; filename="rex-v1-backup-encrypted.json"'
+            },
         )
 
     @router.post("/api/restore")
     def restore(payload: RestoreIn, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
         if not payload.confirm:
             raise HTTPException(status_code=400, detail="explicit confirmation is required")
-        counts = store.restore_data(context.user_id, payload.data, clock())
+        if payload.data.get("format") == ENCRYPTED_BACKUP_FORMAT:
+            counts = store.restore_encrypted_data(context.user_id, payload.data, clock())
+        else:
+            counts = store.restore_data(context.user_id, payload.data, clock())
         return {"ok": True, "restored": counts, "live": False}
 
     @router.get("/api/files")

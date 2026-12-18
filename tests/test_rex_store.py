@@ -135,7 +135,7 @@ def test_backup_restore_round_trip_does_not_touch_other_users(tmp_path):
     target.save_memory(other["id"], "keep", "untouched", now=NOW + 1)
     counts = target.restore_data(target_auth["id"], backup, NOW + 3)
 
-    assert counts == {"memories": 1, "tasks": 1, "approvals": 1, "long_tasks": 0, "notifications": 0, "files": 0, "goals": 0, "conversation_turns": 0}
+    assert counts == {"memories": 1, "tasks": 1, "approvals": 1, "long_tasks": 0, "notifications": 0, "files": 0, "goals": 0, "conversation_turns": 0, "brief_outbox": 0}
     assert target.list_memories(target_auth["id"])[0]["value"] == "value"
     assert target.list_tasks(target_auth["id"])[0]["title"] == "task"
     assert target.list_approvals(target_auth["id"])[0]["payload"] == {"x": 1}
