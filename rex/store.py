@@ -21,6 +21,7 @@ from contextlib import nullcontext, suppress
 from pathlib import Path
 from typing import Any, Callable
 
+from .provenance import ProvenanceMixin
 from .scheduling import (
     DEFAULT_TIMEZONE,
     RECURRENCE_KINDS,
@@ -153,7 +154,7 @@ LEFT JOIN task_metadata ON task_metadata.task_id=tasks.id
 """
 
 
-class Store:
+class Store(ProvenanceMixin):
     """A small, thread-safe store for the local V1-A journeys.
 
     A single connection is guarded by an reentrant lock.  File-backed databases use
@@ -483,6 +484,55 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS task_history_task
                     ON task_history(user_id, task_id, id);
+                CREATE TABLE IF NOT EXISTS person_registry(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    name_key TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    UNIQUE(user_id,name_key)
+                );
+                CREATE INDEX IF NOT EXISTS person_registry_user
+                    ON person_registry(user_id,name_key);
+                CREATE TABLE IF NOT EXISTS person_aliases(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    person_id TEXT NOT NULL REFERENCES person_registry(id) ON DELETE CASCADE,
+                    alias TEXT NOT NULL,
+                    alias_key TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    UNIQUE(user_id,alias_key)
+                );
+                CREATE INDEX IF NOT EXISTS person_aliases_person
+                    ON person_aliases(user_id,person_id,alias_key);
+                CREATE TABLE IF NOT EXISTS personal_preferences(
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    category TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    consent INTEGER NOT NULL DEFAULT 0,
+                    confirmed_at REAL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY(user_id,category,key)
+                );
+                CREATE INDEX IF NOT EXISTS personal_preferences_user
+                    ON personal_preferences(user_id,category);
+                CREATE TABLE IF NOT EXISTS personal_promises(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    category TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    consent INTEGER NOT NULL DEFAULT 0,
+                    confirmed_at REAL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    completed_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS personal_promises_user
+                    ON personal_promises(user_id,category,status);
                 """
             )
             file_metadata_columns = {

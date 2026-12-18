@@ -35,6 +35,7 @@ from .integrations import (
     fetch_provider,
 )
 from .personal import build_local_brief
+from .provenance import ProvenanceError
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, parse_clock
 from .service import RexService, local_label, parse_datetime, parse_reminder
 from .specialists import review_local_proposal, specialist_catalog
@@ -106,6 +107,42 @@ class MemoryDerivativeIn(BaseModel):
     kind: str = Field(min_length=1, max_length=30)
     reference_id: str = Field(min_length=1, max_length=180)
     title: str = Field(min_length=1, max_length=500)
+
+
+class PersonIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    aliases: list[str] = Field(default_factory=list, max_length=20)
+    model_config = {"extra": "forbid"}
+
+
+class PersonMergeIn(BaseModel):
+    target_id: str = Field(min_length=1, max_length=180)
+    source_ids: list[str] = Field(min_length=1, max_length=20)
+    confirm: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class PersonalPreferenceIn(BaseModel):
+    category: str = Field(min_length=1, max_length=80)
+    key: str = Field(min_length=1, max_length=120)
+    value: str = Field(min_length=1, max_length=10_000)
+    consent: bool = False
+    confirmed_at: float | None = None
+    model_config = {"extra": "forbid"}
+
+
+class PersonalPromiseIn(BaseModel):
+    category: str = Field(min_length=1, max_length=80)
+    title: str = Field(min_length=1, max_length=500)
+    consent: bool = False
+    confirmed_at: float | None = None
+    model_config = {"extra": "forbid"}
+
+
+class PromiseStatusIn(BaseModel):
+    status: str = Field(min_length=1, max_length=30)
+    confirm: bool = False
+    model_config = {"extra": "forbid"}
 
 
 class TaskIn(BaseModel):
@@ -357,6 +394,13 @@ def create_app(
     async def store_error(_request: Request, exc: StoreError) -> JSONResponse:
         return _json_error(400, str(exc))
 
+    @app.exception_handler(ProvenanceError)
+    async def provenance_error(_request: Request, exc: ProvenanceError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else (
+            409 if exc.code in {"consent_required", "confirmation_required", "duplicate_identity", "identity_conflict"} else 400
+        )
+        return _json_error(status, str(exc), exc.code)
+
     @app.exception_handler(IntegrationError)
     async def integration_error(_request: Request, exc: IntegrationError) -> JSONResponse:
         return _json_error(422, str(exc), "invalid_integration_request")
@@ -515,6 +559,99 @@ def create_app(
         if not deleted:
             raise HTTPException(status_code=404, detail="memory not found")
         return {"ok": True, "deleted": True, "mode": "local_mock", "live": False}
+
+    @router.get("/api/people")
+    def people(
+        query: str | None = None, context: AuthContext = Depends(current_user)
+    ) -> dict[str, Any]:
+        return {"items": store.list_people(context.user_id, query=query)}
+
+    @router.post("/api/people", status_code=201)
+    def create_person(
+        payload: PersonIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            "item": store.create_person(
+                context.user_id, payload.name, payload.aliases, clock()
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.post("/api/people/merge")
+    def merge_people(
+        payload: PersonMergeIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            **store.merge_people(
+                context.user_id, payload.target_id, payload.source_ids,
+                clock(), confirm=payload.confirm,
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.get("/api/preferences")
+    def personal_preferences(
+        category: str | None = None, context: AuthContext = Depends(current_user)
+    ) -> dict[str, Any]:
+        return {"items": store.list_personal_preferences(context.user_id, category)}
+
+    @router.post("/api/preferences", status_code=201)
+    def save_personal_preference(
+        payload: PersonalPreferenceIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            "item": store.set_personal_preference(
+                context.user_id, payload.category, payload.key, payload.value,
+                payload.consent, payload.confirmed_at, clock(),
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.delete("/api/preferences/{category}/{key}")
+    def delete_personal_preference(
+        category: str, key: str, confirm: bool = False,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        deleted = store.delete_personal_preference(
+            context.user_id, category, key, clock(), confirm=confirm
+        )
+        if not deleted:
+            raise HTTPException(status_code=404, detail="preference not found")
+        return {"ok": True, "mode": "local_mock", "live": False}
+
+    @router.get("/api/promises")
+    def personal_promises(
+        category: str | None = None, status: str | None = None,
+        context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return {
+            "items": store.list_promises(context.user_id, category, status),
+            "external_action": False,
+        }
+
+    @router.post("/api/promises", status_code=201)
+    def create_personal_promise(
+        payload: PersonalPromiseIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            "item": store.create_promise(
+                context.user_id, payload.category, payload.title,
+                payload.consent, payload.confirmed_at, clock(),
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.patch("/api/promises/{promise_id}")
+    def update_personal_promise(
+        promise_id: str, payload: PromiseStatusIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        return {
+            "item": store.set_promise_status(
+                context.user_id, promise_id, payload.status, clock(), confirm=payload.confirm
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
 
     @router.get("/api/tasks")
     def tasks(

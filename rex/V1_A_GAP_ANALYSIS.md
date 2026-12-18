@@ -2,6 +2,19 @@
 
 This is a working inventory against the uploaded specification, not a claim that the prototype is tier-complete. Live providers, payments, publishing, real account access, and external approvals remain disabled.
 
+## Completed batch B1: owner-scoped provenance registry and consent records (additive v7 tables)
+
+Implemented and tested together:
+
+1. A local people registry with canonical names, normalized alias lookup, owner isolation, and duplicate-identity rejection.
+2. Confirmed local merges that retain aliases, canonicalize affected memory person labels, preserve correction history, and mark linked derivatives for review. Merges never contact an external service.
+3. Explicit-consent personal preferences and promises with category/status filters, bounded storage, metadata-only audit events, and confirmed local deletion/status changes.
+4. New additive SQLite tables; the established v7 schema version and existing memory rows are preserved.
+
+Evidence: the focused provenance suite passed **5 tests**; the complete Rex suite passed **176 tests**; the full repository run passed **1563 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: this is an API/store increment, not a new browser workflow. Open-format import preview/apply, external or unregistered derivative purges, and backup/restore coverage for the new people/preference/promise tables remain later work. No live model, linking, publishing, payment, or secret handling was added.
+
 ## Completed batch: task and reminder lifecycle (schema v6)
 
 Implemented and focused-tested together:
