@@ -2695,13 +2695,18 @@ class Store:
             return self._notification_dict(row, include_history=True) if row else None
 
     def snooze_notification(
-        self, user_id: str, notification_id: str, minutes: int, now: float | None = None
+        self, user_id: str, notification_id: str, minutes: int,
+        now: float | None = None, _manage_transaction: bool = True,
     ) -> dict[str, Any]:
+        # _manage_transaction=False lets an approval executor snooze
+        # inside the approval-consumption transaction, so the card and
+        # the change commit or roll back together.
         now = time.time() if now is None else float(now)
         if isinstance(minutes, bool) or minutes not in SNOOZE_OPTIONS:
             raise NotificationError("choose a bounded snooze option", "invalid_snooze")
         new_due = now + minutes * 60
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM notifications WHERE id=? AND user_id=?",
                 (notification_id, user_id),
@@ -2746,10 +2751,13 @@ class Store:
         return self._notification_dict(updated, include_history=True)
 
     def mark_notification_read(
-        self, user_id: str, notification_id: str, now: float | None = None
+        self, user_id: str, notification_id: str, now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
+        # Same approval-atomicity discipline as snooze_notification.
         now = time.time() if now is None else float(now)
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM notifications WHERE id=? AND user_id=?",
                 (notification_id, user_id),

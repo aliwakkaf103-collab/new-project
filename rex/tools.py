@@ -13,6 +13,7 @@ from .scheduling import DEFAULT_TIMEZONE, ScheduleError, get_zone
 from .service import RexService, normalise_text, parse_datetime, parse_reminder
 from .store import (
     MAX_REPEAT_MINUTES,
+    SNOOZE_OPTIONS,
     MAX_TOOL_RESULT_BYTES,
     Store,
     StoreError,
@@ -22,7 +23,7 @@ from .store import (
 
 READ_ONLY_TOOLS = {
     "memory.search", "file.search", "reminder.parse",
-    "task.list", "goal.list", "brief.local",
+    "task.list", "goal.list", "brief.local", "notification.list",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -31,6 +32,7 @@ WRITE_TOOLS = {
     "goal.create", "goal.complete", "goal.progress", "goal.archive",
     "goal.reopen", "goal.update", "memory.correct",
     "memory.remember", "memory.forget",
+    "notification.snooze", "notification.read",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -56,6 +58,10 @@ TOOL_DEFINITIONS = {
     "brief.local": {
         "title": "الموجز المحلي", "kind": "read",
         "description": "موجز محلي من بيانات المستخدم فقط؛ لا مصدر خارجي ولا إرسال.",
+    },
+    "notification.list": {
+        "title": "عرض الإشعارات المحلية", "kind": "read",
+        "description": "عرض إشعارات المستخدم المملوكة فقط، بحد أقصى محدود ودون مفاتيح داخلية.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -121,6 +127,14 @@ TOOL_DEFINITIONS = {
         "title": "نسيان ذاكرة محلية", "kind": "write",
         "description": "حذف ذاكرة موجودة ومملوكة ومشتقاتها المرتبطة محلياً بعد موافقة تطابق الحمولة تماماً؛ لا حذف خارجي.",
     },
+    "notification.snooze": {
+        "title": "تأجيل إشعار محلي", "kind": "write",
+        "description": "تأجيل إشعار غير مقروء أو مؤجّل ومملوك بخيار محدود (5/15/30/60 دقيقة) بعد موافقة تطابق الحمولة تماماً؛ لا إرسال خارجي.",
+    },
+    "notification.read": {
+        "title": "تعليم إشعار مقروءًا", "kind": "write",
+        "description": "تعليم إشعار غير مقروء ومملوك مقروءًا بعد موافقة تطابق الحمولة تماماً؛ لا حذف.",
+    },
 }
 
 
@@ -179,6 +193,24 @@ def _goal_selector(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
     raise ToolError(f"{tool} needs exactly one of goal_id, title, query")
 
 
+def _notification_selector(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one selector: known notification_id, or title/query.
+
+    Same discipline as task/goal selectors: never an invented id; the
+    title as the user said it resolves locally to one owned notification
+    in an eligible status before any approval card exists.
+    """
+    keys = set(arguments)
+    if keys == {"notification_id"}:
+        return {"notification_id": _string(
+            arguments.get("notification_id"), "notification_id", 180)}
+    if keys == {"title"}:
+        return {"title": _string(arguments.get("title"), "title", 500)}
+    if keys == {"query"}:
+        return {"query": _string(arguments.get("query"), "query", 500)}
+    raise ToolError(f"{tool} needs exactly one of notification_id, title, query")
+
+
 def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
     if not isinstance(arguments, dict):
         raise ToolError("tool arguments must be an object")
@@ -199,6 +231,17 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         if set(arguments) != {"text"}:
             raise ToolError("reminder.parse needs only text")
         return {"text": _string(arguments.get("text"), "text", 4000)}
+    if tool == "notification.list":
+        if not set(arguments) <= {"status", "query", "limit"}:
+            raise ToolError("invalid notification.list arguments")
+        status = arguments.get("status", "unread")
+        if status not in {"unread", "snoozed", "read", "all"}:
+            raise ToolError("invalid notification.list status")
+        query = arguments.get("query")
+        if query is not None:
+            query = _string(query, "query", 200)
+        limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
+        return {"status": status, "query": query, "limit": limit}
     if tool in {"task.list", "goal.list"}:
         # Read-only listing: the model may only narrow by a status word
         # it was told, an optional title query, and a bounded limit.
@@ -444,6 +487,20 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         if set(arguments) != {"key"}:
             raise ToolError("memory.forget needs only key")
         return {"key": _string(arguments.get("key"), "key", 120)}
+    if tool == "notification.snooze":
+        # Minutes must be one bounded option the user stated; any other
+        # duration is rejected, never rounded into an invented schedule.
+        if "minutes" not in arguments:
+            raise ToolError("notification.snooze needs minutes")
+        selector = _notification_selector(
+            tool, {k: v for k, v in arguments.items() if k != "minutes"})
+        minutes = arguments.get("minutes")
+        if not isinstance(minutes, int) or isinstance(minutes, bool) \
+                or minutes not in SNOOZE_OPTIONS:
+            raise ToolError("notification.snooze minutes must be 5, 15, 30 or 60")
+        return {**selector, "minutes": minutes}
+    if tool == "notification.read":
+        return _notification_selector(tool, arguments)
     raise ToolError("unknown local tool", "unknown_tool")
 
 
@@ -569,6 +626,47 @@ def resolve_reopenable_goal(store: Store, user_id: str,
         "completed or archived")
 
 
+def _resolve_notification(store: Store, user_id: str,
+                          selector: dict[str, Any], statuses: set[str],
+                          label: str) -> dict[str, Any]:
+    """Exactly one owned notification in ``statuses``, fail closed."""
+    notification_id = selector.get("notification_id")
+    if notification_id:
+        row = store.get_notification(user_id, notification_id)
+        if row is None:
+            raise ToolError("notification not found for this user", "not_found")
+        if row.get("status") not in statuses:
+            raise ToolError(f"notification is not {label}", "not_unread")
+        return row
+    wanted = normalise_text(selector.get("title") or selector.get("query") or "")
+    if not wanted:
+        raise ToolError("notification selector is empty")
+    rows = [r for r in store.list_notifications(user_id)
+            if r.get("status") in statuses]
+    exact = [r for r in rows if normalise_text(r.get("title", "")) == wanted]
+    matches = exact or [
+        r for r in rows if wanted in normalise_text(r.get("title", ""))]
+    if len(matches) != 1:
+        raise ToolError(
+            f"notification selector matched {len(matches)} {label} notifications",
+            "ambiguous_notification" if matches else "not_found",
+        )
+    return matches[0]
+
+
+def resolve_snoozable_notification(store: Store, user_id: str,
+                                   selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one unread/snoozed owned notification (snooze)."""
+    return _resolve_notification(
+        store, user_id, selector, {"unread", "snoozed"}, "unread or snoozed")
+
+
+def resolve_unread_notification(store: Store, user_id: str,
+                                selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one unread owned notification (read), fail closed."""
+    return _resolve_notification(store, user_id, selector, {"unread"}, "unread")
+
+
 def execute_local_tool(
     store: Store,
     user_id: str,
@@ -661,6 +759,27 @@ def execute_local_tool(
             "citation_scope": "owner_only",
             "live": False,
             "external_delivery": False,
+        }
+    elif tool == "notification.list":
+        rows = store.list_notifications(user_id)
+        if args["status"] != "all":
+            rows = [r for r in rows if r.get("status") == args["status"]]
+        if args["query"]:
+            wanted = normalise_text(args["query"])
+            rows = [r for r in rows
+                    if wanted in normalise_text(r.get("title", ""))]
+        result = {
+            "items": [
+                {
+                    "id": r["id"], "title": r["title"],
+                    "status": r["status"], "due_at": r["due_at"],
+                    "snoozed_until": r.get("snoozed_until"),
+                }
+                for r in rows[:args["limit"]]
+            ],
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
+            "citation_scope": "owner_only",
         }
     elif tool == "task.create":
         idempotency_key = args["idempotency_key"] or "tool-" + sha256(
@@ -819,6 +938,26 @@ def execute_local_tool(
             "memory_key": args["key"], "deleted": True,
             "derivative_count": preview.get("derivative_count", 0),
         }
+    elif tool in {"notification.snooze", "notification.read"}:
+        # Re-resolve at execution: state may have changed after the
+        # approval card, and a stale transition must fail closed.
+        if tool == "notification.snooze":
+            row = resolve_snoozable_notification(store, user_id, args)
+            updated = store.snooze_notification(
+                user_id, row["id"], args["minutes"], now=now,
+                _manage_transaction=manage_transaction,
+            )
+        else:
+            row = resolve_unread_notification(store, user_id, args)
+            updated = store.mark_notification_read(
+                user_id, row["id"], now=now,
+                _manage_transaction=manage_transaction,
+            )
+        result = {
+            "id": updated["id"], "title": updated["title"],
+            "status": updated["status"], "due_at": updated["due_at"],
+            "snoozed_until": updated.get("snoozed_until"),
+        }
     elif tool == "memory.correct":
         # patch_memory fails closed when the key does not exist, so a
         # correction can never silently create a new memory; prior value
@@ -847,5 +986,6 @@ __all__ = [
     "WRITE_TOOLS", "ToolError", "execute_local_tool", "normalize_tool_call",
     "resolve_active_goal", "resolve_archivable_goal",
     "resolve_open_task", "resolve_reopenable_goal",
-    "resolve_reopenable_task", "tool_catalog",
+    "resolve_reopenable_task", "resolve_snoozable_notification",
+    "resolve_unread_notification", "tool_catalog",
 ]
