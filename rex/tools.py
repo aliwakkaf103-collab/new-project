@@ -32,6 +32,7 @@ READ_ONLY_TOOLS = {
     "task.detail", "goal.detail", "memory.detail", "file.detail",
     "notification.detail", "approval.detail", "brief.outbox",
     "longtask.history", "memory.derivatives", "followup.local",
+    "upcoming.local",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -168,6 +169,10 @@ TOOL_DEFINITIONS = {
     "followup.local": {
         "title": "عرض متابعة محلية فائتة", "kind": "read",
         "description": "عرض المهام والتذكيرات المحلية المملوكة التي فات موعدها ضمن نافذة أيام محدودة (عنوان وحالة وموعد) دون معرّفات داخلية؛ قراءة فقط لا تنفّذ ولا ترسل شيئًا.",
+    },
+    "upcoming.local": {
+        "title": "عرض القادم المحلي", "kind": "read",
+        "description": "عرض المهام والتذكيرات المحلية المملوكة القادمة وأهداف نشطة موعدها ضمن نافذة أيام محدودة (عنوان وحالة وموعد) دون معرّفات داخلية؛ قراءة فقط لا تنفّذ ولا ترسل شيئًا.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -634,6 +639,15 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         # The model can never name a user or turn this into a send.
         if not set(arguments) <= {"days", "limit"}:
             raise ToolError("invalid followup.local arguments")
+        return {
+            "days": _integer(arguments.get("days", 7), "days", 1, 90),
+            "limit": _integer(arguments.get("limit", 20), "limit", 1, 50),
+        }
+    if tool == "upcoming.local":
+        # Read-only upcoming window: bounded days + limit only.
+        # The model can never name a user or turn this into a send.
+        if not set(arguments) <= {"days", "limit"}:
+            raise ToolError("invalid upcoming.local arguments")
         return {
             "days": _integer(arguments.get("days", 7), "days", 1, 90),
             "limit": _integer(arguments.get("limit", 20), "limit", 1, 50),
@@ -2250,6 +2264,44 @@ def execute_local_tool(
             "truncated": (len(tasks) > args["limit"]
                           or len(reminders) > args["limit"]),
             "promises_tracked": False,
+            "live": False,
+            "external_delivery": False,
+            "citation_scope": "owner_only",
+        }
+    elif tool == "upcoming.local":
+        # Owner-scoped forward window from the store; project title/
+        # status/due (goals: title/status/progress/target) only --
+        # raw rows carry ids, user_id, descriptions and idempotency
+        # keys that never leave through this read.
+        data = store.upcoming(user_id, days=args["days"], now=now)
+        def _soon(rows, due_key="due_at"):
+            return [
+                {"title": (r["title"][:200]
+                           if isinstance(r.get("title"), str) else None),
+                 "title_truncated": (
+                     isinstance(r.get("title"), str)
+                     and len(r["title"]) > 200),
+                 "status": r.get("status"),
+                 due_key: r.get(due_key)}
+                for r in rows[:args["limit"]]
+            ]
+        tasks = data.get("tasks") or []
+        reminders = data.get("reminders") or []
+        goals = data.get("goals") or []
+        goal_items = _soon(goals, "target_at")
+        for item, row in zip(goal_items, goals):
+            item["progress"] = row.get("progress")
+        result = {
+            "window": data.get("window"),
+            "tasks": _soon(tasks),
+            "reminders": _soon(reminders),
+            "goals": goal_items,
+            "counts": {"tasks": len(tasks),
+                       "reminders": len(reminders),
+                       "goals": len(goals)},
+            "truncated": (len(tasks) > args["limit"]
+                          or len(reminders) > args["limit"]
+                          or len(goals) > args["limit"]),
             "live": False,
             "external_delivery": False,
             "citation_scope": "owner_only",

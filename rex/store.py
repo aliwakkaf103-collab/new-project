@@ -3039,6 +3039,55 @@ class Store:
             "live": False,
         }
 
+    def upcoming(self, user_id: str, days: int = 7, now: float | None = None) -> dict[str, Any]:
+        # Forward mirror of follow_up: open tasks, pending reminders
+        # (unread/snoozed), and active goals whose target lands in
+        # [now, now+days). Owner-scoped; read-only, sends nothing.
+        now = float(time.time() if now is None else now)
+        if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 365:
+            raise StoreError("invalid upcoming window")
+        end = now + days * 86_400
+        with self.lock:
+            task_rows = self.db.execute(
+                _TASK_SELECT
+                + """
+                WHERE tasks.user_id=? AND tasks.status IN ('pending','fired')
+                    AND tasks.due_at>=? AND tasks.due_at<?
+                ORDER BY tasks.due_at,tasks.created_at
+                """,
+                (user_id, now, end),
+            ).fetchall()
+            reminder_rows = self.db.execute(
+                """
+                SELECT * FROM notifications
+                WHERE user_id=? AND status IN ('unread','snoozed')
+                    AND due_at>=? AND due_at<?
+                ORDER BY due_at,created_at
+                """,
+                (user_id, now, end),
+            ).fetchall()
+            goal_rows = self.db.execute(
+                """
+                SELECT * FROM goals
+                WHERE user_id=? AND status='active'
+                    AND target_at IS NOT NULL AND target_at>=? AND target_at<?
+                ORDER BY target_at,created_at
+                """,
+                (user_id, now, end),
+            ).fetchall()
+        tasks = [dict(row) for row in task_rows]
+        reminders = [dict(row) for row in reminder_rows]
+        goals = [dict(row) for row in goal_rows]
+        return {
+            "window": {"start": now, "end": end, "days": days},
+            "tasks": tasks,
+            "reminders": reminders,
+            "goals": goals,
+            "counts": {"tasks": len(tasks), "reminders": len(reminders),
+                       "goals": len(goals)},
+            "live": False,
+        }
+
     def list_notifications(self, user_id: str) -> list[dict[str, Any]]:
         with self.lock:
             rows = self.db.execute(
