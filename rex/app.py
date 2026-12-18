@@ -1542,22 +1542,28 @@ def create_app(
 
     @router.post("/api/channels/whatsapp/simulate")
     def whatsapp_simulate(
-        payload: WhatsAppSimulateIn, _context: AuthContext = Depends(current_user),
+        payload: WhatsAppSimulateIn, context: AuthContext = Depends(current_user),
     ) -> dict[str, Any]:
-        """Local simulation only; there is no send route on this provider."""
+        """Local simulation only; there is no send route on this provider.
+
+        ``opted_in`` and ``window_opened_at`` are request fields for this
+        simulation, so the gates are self-satisfied by construction here.
+        Activation must source consent and the conversation window from
+        durable owner-scoped records, never from request fields.
+        """
         from .whatsapp import consent_record, conversation_window
 
         now = clock()
         opened = payload.window_opened_at if payload.window_opened_at is not None else now
         try:
             consent = consent_record(
-                _context.user_id, payload.contact_label, payload.purpose,
+                context.user_id, payload.contact_label, payload.purpose,
                 payload.surface, payload.opted_in, now,
             )
             window = conversation_window(opened, now)
             return simulate_outbound(
                 payload.template_id, payload.variables, consent=consent,
-                window=window, outcome=payload.outcome,
+                window=window, outcome=payload.outcome, owner=context.user_id,
             )
         except WhatsAppPreparationError as exc:
             raise HTTPException(status_code=422, detail={"message": str(exc), "code": exc.code}) from exc

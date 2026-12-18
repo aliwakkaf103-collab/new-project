@@ -61,6 +61,13 @@ def test_templates_cover_required_categories_with_arabic_and_opt_out():
         assert template["opt_out_wording"].strip()
         assert template["expiry_hours"] == 24
         assert template["variables"]
+        # Arabic-first copy: the opt-out verb is «ردّ», never the ررد/ردد typos.
+        assert "ررد" not in template["copy_ar"], template["id"]
+        assert "ردد" not in template["copy_ar"], template["id"]
+        assert "ررد" not in template["opt_out_wording"], template["id"]
+        assert "ردد" not in template["opt_out_wording"], template["id"]
+        assert "ردّ" in template["copy_ar"], template["id"]
+        assert "ردّ" in template["opt_out_wording"], template["id"]
 
 
 def test_template_validation_rejects_missing_long_bidi_and_secret_values():
@@ -103,13 +110,35 @@ def test_consent_opt_out_and_withdrawal_propagation():
 
     withdrawn = consent_record("owner-1", "tester-a", "reminder", "in_app", False, NOW + 1)
     queued = [
-        {"contact_label": "tester-a", "status": "queued"},
-        {"contact_label": "tester-b", "status": "queued"},
+        {"owner_user_id": "owner-1", "purpose": "reminder",
+         "contact_label": "tester-a", "status": "queued"},
+        {"owner_user_id": "owner-1", "purpose": "reminder",
+         "contact_label": "tester-b", "status": "queued"},
+        {"owner_user_id": "owner-2", "purpose": "reminder",
+         "contact_label": "tester-a", "status": "queued"},
+        {"owner_user_id": "owner-1", "purpose": "support_reply",
+         "contact_label": "tester-a", "status": "queued"},
     ]
     result = propagate_withdrawal(withdrawn, queued)
-    assert [item["status"] for item in result["suppressed"]] == ["suppressed_by_consent"]
-    assert [item["contact_label"] for item in result["remaining"]] == ["tester-b"]
+    # Only the exact (owner, purpose, contact) triple is suppressed.
+    assert [(item["owner_user_id"], item["contact_label"]) for item in result["suppressed"]] == [
+        ("owner-1", "tester-a")
+    ]
+    assert len(result["remaining"]) == 3
+    assert all(item["status"] == "queued" for item in result["remaining"])
     assert result["external_delivery"] is False
+
+    # A record without a contact label and a queue entry without owner/purpose
+    # fail closed instead of guessing whose queue to touch.
+    with pytest.raises(WhatsAppPreparationError) as no_label:
+        propagate_withdrawal(
+            {"opted_in": False, "owner_user_id": "owner-1", "purpose": "reminder"},
+            queued[:1],
+        )
+    assert no_label.value.code == "invalid_contact_label"
+    with pytest.raises(WhatsAppPreparationError) as bare_queue:
+        propagate_withdrawal(withdrawn, [{"contact_label": "tester-a"}])
+    assert bare_queue.value.code == "invalid_queue"
 
 
 def test_conversation_window_is_explicit_and_boundary_safe():
@@ -213,3 +242,105 @@ def test_whatsapp_api_is_local_only_and_has_no_send_route(monkeypatch):
             "/api/channels/whatsapp/queue",
         ):
             assert client.post(path, headers=headers, json={}).status_code in {404, 405}
+
+
+def test_consent_is_bound_to_owner_and_template_purpose():
+    from rex.whatsapp import CONSENT_PURPOSES
+
+    # Consent purposes align one-to-one with template categories.
+    assert set(CONSENT_PURPOSES) == {t["category"] for t in TEMPLATES.values()}
+    window = conversation_window(NOW - 60, NOW)
+    consent = consent_record("owner-1", "tester-a", "reminder", "in_app", True, NOW)
+
+    accepted = simulate_outbound(
+        "reminder", VARIABLES["reminder"], consent=consent, window=window,
+        owner="owner-1",
+    )
+    assert accepted["delivery_state"] == "simulated_accepted"
+
+    # Same consent, simulated by a different owner: blocked.
+    wrong_owner = simulate_outbound(
+        "reminder", VARIABLES["reminder"], consent=consent, window=window,
+        owner="owner-2",
+    )
+    assert wrong_owner["delivery_state"] == "blocked_owner_mismatch"
+
+    # Consent granted for another purpose never satisfies this template.
+    support = consent_record("owner-1", "tester-a", "support_reply", "in_app", True, NOW)
+    wrong_purpose = simulate_outbound(
+        "reminder", VARIABLES["reminder"], consent=support, window=window,
+        owner="owner-1",
+    )
+    assert wrong_purpose["delivery_state"] == "blocked_purpose_mismatch"
+
+    # A bare consent dict fails closed: no owner identity -> owner gate;
+    # with no owner argument passed -> purpose gate. Never accepted.
+    bare = simulate_outbound(
+        "reminder", VARIABLES["reminder"], consent={"opted_in": True},
+        window=window, owner="owner-1",
+    )
+    assert bare["delivery_state"] == "blocked_owner_mismatch"
+    bare_no_owner = simulate_outbound(
+        "reminder", VARIABLES["reminder"], consent={"opted_in": True},
+        window=window,
+    )
+    assert bare_no_owner["delivery_state"] == "blocked_purpose_mismatch"
+
+    # Withdrawal in one purpose never suppresses another purpose's queue.
+    withdrawn = consent_record("owner-1", "tester-a", "reminder", "in_app", False, NOW)
+    queued = [
+        {"owner_user_id": "owner-1", "purpose": "support_reply",
+         "contact_label": "tester-a", "status": "queued"},
+    ]
+    assert propagate_withdrawal(withdrawn, queued)["suppressed"] == []
+
+
+def test_conversation_window_rejects_future_infinite_and_bool_timestamps():
+    with pytest.raises(WhatsAppPreparationError) as future:
+        conversation_window(NOW + 10 * 86400, NOW)
+    assert future.value.code == "invalid_window"
+    with pytest.raises(WhatsAppPreparationError):
+        conversation_window(float("inf"), NOW)
+    with pytest.raises(WhatsAppPreparationError):
+        conversation_window(NOW - 60, float("nan"))
+    with pytest.raises(WhatsAppPreparationError):
+        conversation_window(True, NOW)
+    with pytest.raises(WhatsAppPreparationError):
+        conversation_window(NOW - 60, True)
+    # Small clock skew is tolerated; beyond it the opening is rejected.
+    skewed = conversation_window(NOW + 60, NOW)
+    assert skewed["in_window"] is True
+    with pytest.raises(WhatsAppPreparationError):
+        conversation_window(NOW + 301, NOW)
+
+
+def test_consent_record_rejects_bool_and_nonfinite_time():
+    with pytest.raises(WhatsAppPreparationError) as bool_time:
+        consent_record("owner-1", "tester-a", "reminder", "in_app", True, True)
+    assert bool_time.value.code == "invalid_consent"
+    with pytest.raises(WhatsAppPreparationError):
+        consent_record("owner-1", "tester-a", "reminder", "in_app", True, float("inf"))
+    with pytest.raises(WhatsAppPreparationError):
+        consent_record("owner-1", "tester-a", "reminder", "in_app", True, float("nan"))
+
+
+def test_bidi_safe_claim_matches_actual_validation():
+    # The claim covers explicit direction marks, zero-width characters, and
+    # C1 controls in addition to overrides/isolates and C0 controls.
+    for attack in (
+        "a‎b",   # LRM
+        "a‏b",   # RLM
+        "a​b",   # ZWSP
+        "﻿bom",        # BOM/ZWNBSP
+        "ab",     # C1 NEL
+        "a‮b",   # RLO override
+        "a⁦b",   # LRI isolate
+    ):
+        with pytest.raises(WhatsAppPreparationError) as rejected:
+            validate_template("reminder", {"title": attack, "due_local": "now"})
+        assert rejected.value.code == "invalid_variable_content", repr(attack)
+    # Legitimate Arabic-script shaping joiners stay allowed.
+    validated = validate_template(
+        "reminder", {"title": "مـوسـم", "due_local": "now"}
+    )
+    assert validated["bidi_safe"] is True

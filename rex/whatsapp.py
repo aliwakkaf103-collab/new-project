@@ -16,6 +16,7 @@ claim of this batch.
 """
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -24,8 +25,15 @@ WHATSAPP_BUSINESS_ACCOUNT_ENV = "WHATSAPP_BUSINESS_ACCOUNT_ID"  # nosec B105
 WHATSAPP_ACCESS_TOKEN_ENV = "WHATSAPP_ACCESS_TOKEN"  # nosec B105
 
 CONVERSATION_WINDOW_SECONDS = 24 * 60 * 60
+# Tolerated clock skew when validating a window opening timestamp.
+WINDOW_SKEW_TOLERANCE_SECONDS = 300
 SIMULATED_OUTCOMES = ("accepted", "read", "failed", "blocked", "template_rejected")
-CONSENT_PURPOSES = ("reminder", "approval_request", "task_update", "support_reply")
+# Consent purposes align one-to-one with the template categories, so a consent
+# granted for one purpose can never satisfy a template of another purpose.
+CONSENT_PURPOSES = (
+    "reminder", "approval_request", "task_completion", "delivery_update",
+    "support_reply",
+)
 CONSENT_SURFACES = ("web_pwa", "telegram_test", "in_app")
 
 # Synthetic contact labels must start with a letter, so a real phone number
@@ -43,12 +51,18 @@ _SECRET_PATTERNS = (
     re.compile(r"bearer\s+\S+", re.IGNORECASE),
     re.compile(r"(?:api[_-]?key|secret|password|token)\s*[:=]\s*\S+", re.IGNORECASE),
 )
-# Bidi overrides/isolates and control characters break safe rendering.
+# Bidi marks/overrides/isolates and control characters break safe rendering.
+# ``bidi_safe: True`` on a validated template means exactly this: no bidi
+# override/embedding/isolate marks (U+202A-U+202E, U+2066-U+2069, ALM), no
+# explicit direction marks or zero-width characters (LRM/RLM, ZWSP, BOM), no
+# C0/C1/DEL controls.  Joiners (U+200C/U+200D) stay allowed because they are
+# legitimate Arabic-script shaping characters.
 _UNSAFE_CHARACTERS = tuple(
     [chr(code) for code in range(0x202A, 0x202F)]  # embed/override marks
     + [chr(code) for code in range(0x2066, 0x206A)]  # isolates
-    + ["؜"]  # ALM
+    + [chr(0x061C), chr(0x200E), chr(0x200F), chr(0x200B), chr(0xFEFF)]  # ALM, LRM, RLM, ZWSP, BOM
     + [chr(code) for code in range(0x0000, 0x0020)]  # C0 controls
+    + [chr(code) for code in range(0x0080, 0x00A0)]  # C1 controls
     + ["\x7f"]
 )
 
@@ -56,42 +70,42 @@ TEMPLATES: dict[str, dict[str, Any]] = {
     "reminder": {
         "id": "reminder",
         "category": "reminder",
-        "copy_ar": "تذكير من ريكس: {title} — {due_local}. لإيقاف هذه الرسائل ررد: إلغاء.",
+        "copy_ar": "تذكير من ريكس: {title} — {due_local}. لإيقاف هذه الرسائل ردّ: إلغاء.",
         "variables": {"title": 120, "due_local": 40},
         "expiry_hours": 24,
-        "opt_out_wording": "ردد: إلغاء.",
+        "opt_out_wording": "ردّ: إلغاء.",
     },
     "approval_request": {
         "id": "approval_request",
         "category": "approval_request",
-        "copy_ar": "موافقة مطلوبة من ريكس: {title}. للقبول ررد: موافق — للرفض ررد: رفض.",
+        "copy_ar": "موافقة مطلوبة من ريكس: {title}. للقبول ردّ: موافق — للرفض ردّ: رفض.",
         "variables": {"title": 120},
         "expiry_hours": 24,
-        "opt_out_wording": "ردد: رفض.",
+        "opt_out_wording": "ردّ: رفض.",
     },
     "task_completion": {
         "id": "task_completion",
         "category": "task_completion",
-        "copy_ar": "أنجزت مهمة: {title}. التفاصيل داخل التطبيق. ررد: إلغاء لتوقف التنبيهات.",
+        "copy_ar": "أنجزت مهمة: {title}. التفاصيل داخل التطبيق. ردّ: إلغاء لتوقف التنبيهات.",
         "variables": {"title": 120},
         "expiry_hours": 24,
-        "opt_out_wording": "ردد: إلغاء.",
+        "opt_out_wording": "ردّ: إلغاء.",
     },
     "delivery_update": {
         "id": "delivery_update",
         "category": "delivery_update",
-        "copy_ar": "تحديث من ريكس: {status} — {item}. ررد: إلغاء لإيقاف التحديثات.",
+        "copy_ar": "تحديث من ريكس: {status} — {item}. ردّ: إلغاء لإيقاف التحديثات.",
         "variables": {"status": 40, "item": 120},
         "expiry_hours": 24,
-        "opt_out_wording": "ردد: إلغاء.",
+        "opt_out_wording": "ردّ: إلغاء.",
     },
     "support_reply": {
         "id": "support_reply",
         "category": "support_reply",
-        "copy_ar": "رد الدعم من ريكس: {message}. لفتح التفاصيل ادخل التطبيق. ررد: إلغاء.",
+        "copy_ar": "رد الدعم من ريكس: {message}. لفتح التفاصيل ادخل التطبيق. ردّ: إلغاء.",
         "variables": {"message": 500},
         "expiry_hours": 24,
-        "opt_out_wording": "ردد: إلغاء.",
+        "opt_out_wording": "ردّ: إلغاء.",
     },
 }
 
@@ -236,7 +250,9 @@ def consent_record(
         raise WhatsAppPreparationError("unsupported consent purpose", "invalid_purpose")
     if surface not in CONSENT_SURFACES:
         raise WhatsAppPreparationError("unsupported consent surface", "invalid_surface")
-    if not isinstance(opted_in, bool) or not isinstance(now, (int, float)):
+    if not isinstance(opted_in, bool) or isinstance(now, bool) or not isinstance(now, (int, float)):
+        raise WhatsAppPreparationError("invalid consent state", "invalid_consent")
+    if not math.isfinite(float(now)) or float(now) < 0:
         raise WhatsAppPreparationError("invalid consent state", "invalid_consent")
     return {
         "owner_user_id": user_id,
@@ -254,16 +270,44 @@ def consent_record(
 def propagate_withdrawal(
     record: dict[str, Any], queued: list[dict[str, Any]]
 ) -> dict[str, Any]:
-    """Withdrawal suppresses that contact's queued messages (CHAN-A06)."""
+    """Withdrawal suppresses only that owner's, purpose's queued messages.
+
+    The withdrawal scope is the exact triple (owner, contact, purpose): a
+    record without a valid contact label is rejected, and queued messages
+    must carry owner, purpose, and contact or the call fails closed instead
+    of guessing whose queue to touch (CHAN-A06).
+    """
     if not isinstance(record, dict) or record.get("opted_in") is not False:
         raise WhatsAppPreparationError("withdrawal needs an opted-out record", "invalid_consent")
     contact = record.get("contact_label")
+    if not isinstance(contact, str) or not _CONTACT_LABEL.match(contact):
+        raise WhatsAppPreparationError(
+            "withdrawal needs a valid synthetic contact label", "invalid_contact_label"
+        )
+    owner = record.get("owner_user_id")
+    purpose = record.get("purpose")
+    if not isinstance(owner, str) or not owner or purpose not in CONSENT_PURPOSES:
+        raise WhatsAppPreparationError("withdrawal needs owner and purpose", "invalid_consent")
     suppressed, remaining = [], []
     for message in queued:
         if not isinstance(message, dict):
             raise WhatsAppPreparationError("invalid queued message", "invalid_queue")
+        if (
+            not isinstance(message.get("owner_user_id"), str)
+            or not isinstance(message.get("purpose"), str)
+            or not isinstance(message.get("contact_label"), str)
+        ):
+            # Fail closed: a queue entry without owner/purpose/contact can
+            # never be safely attributed to this withdrawal.
+            raise WhatsAppPreparationError(
+                "queued message lacks owner, purpose, or contact", "invalid_queue"
+            )
         target = dict(message)
-        if target.get("contact_label") == contact:
+        if (
+            target["owner_user_id"] == owner
+            and target["purpose"] == purpose
+            and target["contact_label"] == contact
+        ):
             target["status"] = "suppressed_by_consent"
             suppressed.append(target)
         else:
@@ -276,8 +320,24 @@ def propagate_withdrawal(
     }
 
 
+def _timestamp(value: Any, label: str) -> float:
+    """Valid epoch seconds: real, finite, non-bool, non-negative."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise WhatsAppPreparationError(f"invalid {label} timestamp", "invalid_window")
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise WhatsAppPreparationError(f"invalid {label} timestamp", "invalid_window")
+    return number
+
+
 def conversation_window(opened_at: float | None, now: float) -> dict[str, Any]:
-    """Model the provider-defined 24-hour window explicitly (CHAN-A07)."""
+    """Model the provider-defined 24-hour window explicitly (CHAN-A07).
+
+    ``opened_at`` must be a real, finite timestamp no further in the future
+    than ``WINDOW_SKEW_TOLERANCE_SECONDS``: a future or infinite opening
+    can never manufacture an open window.
+    """
+    now_number = _timestamp(now, "now")
     if opened_at is None:
         return {
             "in_window": False,
@@ -287,10 +347,13 @@ def conversation_window(opened_at: float | None, now: float) -> dict[str, Any]:
             "window_hours": 24,
             "live": False,
         }
-    if not isinstance(opened_at, (int, float)) or not isinstance(now, (int, float)):
-        raise WhatsAppPreparationError("invalid window timestamps", "invalid_window")
-    expires_at = float(opened_at) + CONVERSATION_WINDOW_SECONDS
-    in_window = float(now) < expires_at
+    opened_number = _timestamp(opened_at, "window opening")
+    if opened_number > now_number + WINDOW_SKEW_TOLERANCE_SECONDS:
+        raise WhatsAppPreparationError(
+            "window opening cannot be in the future", "invalid_window"
+        )
+    expires_at = opened_number + CONVERSATION_WINDOW_SECONDS
+    in_window = now_number < expires_at
     return {
         "in_window": in_window,
         "opened_at": float(opened_at),
@@ -304,19 +367,25 @@ def conversation_window(opened_at: float | None, now: float) -> dict[str, Any]:
 def simulate_outbound(
     template_id: str, variables: dict[str, Any], *, consent: dict[str, Any],
     window: dict[str, Any], outcome: str = "accepted",
+    owner: str | None = None,
 ) -> dict[str, Any]:
     """Deterministic local delivery simulation; never contacts WhatsApp.
 
-    Consent and window are hard gates: without an explicit opt-in or outside
-    the 24-hour window the result is a block, whatever outcome is injected.
-    The five outcomes stay separate states (CHAN-A09): provider acceptance is
-    never reported as read or agreed.
+    Consent and window are hard gates: consent must be an explicit opt-in
+    bound to this owner (when a caller identity exists) and to the template's
+    own purpose, and the 24-hour window must be open — whatever outcome is
+    injected.  The five outcomes stay separate states (CHAN-A09): provider
+    acceptance is never reported as read or agreed.
     """
     if outcome not in SIMULATED_OUTCOMES:
         raise WhatsAppPreparationError("unsupported simulation outcome", "invalid_outcome")
     rendered = validate_template(template_id, variables)
     if not isinstance(consent, dict) or consent.get("opted_in") is not True:
         state = "blocked_no_consent"
+    elif owner is not None and consent.get("owner_user_id") != owner:
+        state = "blocked_owner_mismatch"
+    elif consent.get("purpose") != rendered["category"]:
+        state = "blocked_purpose_mismatch"
     elif not isinstance(window, dict) or window.get("in_window") is not True:
         state = "blocked_outside_window"
     else:

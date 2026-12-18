@@ -369,3 +369,50 @@ Implemented and tested together as fixes to the reviewed D2 defects, without cha
 Acceptance focus: every probe from the defect review is locked by a regression test in `tests/test_rex_d2_fixes.py` (6 tests): recurring/one-shot completion, five courtesy phrases in both history modes, genuine-correction preservation, «لا تنسى» plus prohibition safety, and idempotent goal wording.
 
 Evidence: the complete Rex suite passed **251 tests in 36.02s** (245 before this batch plus 6 new); Ruff reported all checks passed; the full repository run reached **1629 passed, 10 skipped, 16 deselected, 0 failed in 122.58s**. This is deterministic local behaviour evidence only: no live model, channel, or external delivery was exercised.
+
+## Completed batch: WhatsApp consent binding and validation fixes (review defect follow-up)
+
+The independent PR #11 review raised five consent/validation defects plus one minor
+note in the disabled WhatsApp preparation surface; all five are fixed with
+regression tests, and the minor note is documented.
+
+- **Consent bound to owner and purpose**: `simulate_outbound` now accepts an
+  `owner` identity and blocks with `blocked_owner_mismatch` when the consent
+  record belongs to a different owner, and with `blocked_purpose_mismatch` when
+  the consent purpose does not equal the template's own category. `CONSENT_PURPOSES`
+  was realigned from `task_update` (which no template ever produced) to the five
+  real template categories. A purpose-less consent dict fails closed.
+- **Withdrawal scoped to owner + purpose + contact**: `propagate_withdrawal`
+  suppresses only queued messages matching the exact
+  (owner, purpose, contact label) triple. A missing contact label on the record
+  raises `invalid_contact_label`; queued entries missing owner or purpose raise
+  `invalid_queue` instead of guessing whose queue to touch.
+- **Conversation window validation**: `conversation_window` rejects boolean,
+  non-finite, and negative timestamps, and an `opened_at` further in the future
+  than a 300-second clock-skew tolerance, so a future or infinite opening can
+  never manufacture an open window. `consent_record` likewise rejects boolean
+  and non-finite `now`.
+- **Arabic template typo**: all five templates and the opt-out wording used the
+  broken verb «ررد»/«ردد»; corrected to «ردّ» (shadda), asserted by test.
+- **`bidi_safe` claim matches behavior**: the unsafe-character set now also
+  rejects LRM (U+200E), RLM (U+200F), ZWSP (U+200B), BOM (U+FEFF), and the C1
+  range (U+0080–U+00A0) — written as explicit `chr()` codepoints, not invisible
+  literals — while Arabic shaping joiners (U+200C/U+200D) remain allowed, and
+  the `bidi_safe: True` claim now holds for everything accepted.
+- **Minor note (documented, not code)**: the API `/simulate` endpoint's
+  `opted_in`/`window_opened_at` request fields are simulation inputs that
+  self-satisfy the gates by construction; the route docstring now states that
+  activation must source consent and the conversation window from durable
+  owner-scoped records, never from request fields. Per-surface label
+  digit-caps are left for the activation batch that introduces durable records.
+
+Evidence (local Python 3.11 venv, `tests/test_rex_*.py` glob):
+- targeted `tests/test_rex_whatsapp.py`: **11 passed / 0.74s** (7 existing + 4 new regression tests for owner/purpose binding, window timestamp rejection, consent-time rejection, and the bidi claim);
+- Rex suite `tests/test_rex_*.py`: **246 passed / 29.54s**;
+- full repository `pytest -q`: **1633 passed, 10 skipped, 16 deselected, 0 failed / 118.41s** (1629 at the previous batch + 4 new tests);
+- ruff check clean, bandit on `rex/whatsapp.py` clean, `py_compile` clean.
+
+Not done here (honest limits): the D1 correction-pattern detector stays
+documented as not implemented; no durable consent store, no label format
+enforcement, and no activation of any channel — activation and merge remain
+explicitly gated on approval and on the coordinating merge owner.
