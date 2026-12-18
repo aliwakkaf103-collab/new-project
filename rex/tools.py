@@ -28,6 +28,7 @@ WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
     "reminder.create", "reminder.cancel",
     "goal.create", "goal.complete", "memory.correct",
+    "memory.remember", "memory.forget",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -85,6 +86,14 @@ TOOL_DEFINITIONS = {
     "memory.correct": {
         "title": "تصحيح ذاكرة محلية", "kind": "write",
         "description": "تصحيح قيمة ذاكرة موجودة ومملوكة بعد موافقة تطابق الحمولة تماماً؛ لا ينشئ ذاكرة جديدة.",
+    },
+    "memory.remember": {
+        "title": "حفظ ذاكرة محلية جديدة", "kind": "write",
+        "description": "حفظ معلومة جديدة بمفتاح غير موجود بعد موافقة تطابق الحمولة تماماً؛ لا يستبدل ذاكرة موجودة (التصحيح عبر memory.correct).",
+    },
+    "memory.forget": {
+        "title": "نسيان ذاكرة محلية", "kind": "write",
+        "description": "حذف ذاكرة موجودة ومملوكة ومشتقاتها المرتبطة محلياً بعد موافقة تطابق الحمولة تماماً؛ لا حذف خارجي.",
     },
 }
 
@@ -320,15 +329,21 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         }
     if tool == "goal.complete":
         return _goal_selector(arguments)
-    if tool == "memory.correct":
-        # Only the key and the new value: the model must never set
-        # provenance/consent/confidence metadata for a correction.
+    if tool in {"memory.correct", "memory.remember"}:
+        # Only the key and the value: the model must never set
+        # provenance/consent/confidence metadata for a memory write.
         if set(arguments) != {"key", "value"}:
-            raise ToolError("memory.correct needs only key and value")
+            raise ToolError(f"{tool} needs only key and value")
         return {
             "key": _string(arguments.get("key"), "key", 120),
             "value": _string(arguments.get("value"), "value", 5000),
         }
+    if tool == "memory.forget":
+        # Only the exact key: no query/fuzzy deletion, no confirm flag
+        # from the model -- the approval card is the confirmation.
+        if set(arguments) != {"key"}:
+            raise ToolError("memory.forget needs only key")
+        return {"key": _string(arguments.get("key"), "key", 120)}
     raise ToolError("unknown local tool", "unknown_tool")
 
 
@@ -575,6 +590,40 @@ def execute_local_tool(
         result = store.complete_goal(
             user_id, row["id"], now, _manage_transaction=manage_transaction
         )
+    elif tool == "memory.remember":
+        # A remember must never silently overwrite: an existing key is
+        # a correction (memory.correct), so fail closed here too, not
+        # only in proposal review (state may change after approval).
+        rows = store.list_memories(user_id, query=args["key"])
+        if any(row.get("memory_key") == args["key"] for row in rows
+               if isinstance(row, dict)):
+            raise ToolError(
+                "memory key already exists; use memory.correct",
+                "already_exists")
+        result = store.save_memory(
+            user_id, args["key"], args["value"],
+            source="user_approved_proposal", confidence=1.0, now=now,
+            _manage_transaction=manage_transaction,
+        )
+    elif tool == "memory.forget":
+        # Preview first: missing/foreign key fails closed, and the
+        # derivative count is reported. confirm=True is safe here
+        # because execution only happens after exact-payload approval.
+        try:
+            preview = store.preview_memory_deletion(user_id, args["key"])
+        except StoreError as exc:
+            raise ToolError(
+                "memory not found for this user", "not_found") from exc
+        deleted = store.delete_memory(
+            user_id, args["key"], now, confirm=True,
+            _manage_transaction=manage_transaction,
+        )
+        if not deleted:
+            raise ToolError("memory not found for this user", "not_found")
+        result = {
+            "memory_key": args["key"], "deleted": True,
+            "derivative_count": preview.get("derivative_count", 0),
+        }
     elif tool == "memory.correct":
         # patch_memory fails closed when the key does not exist, so a
         # correction can never silently create a new memory; prior value

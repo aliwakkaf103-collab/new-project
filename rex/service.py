@@ -394,6 +394,38 @@ class RexService:
                 item["review"]["findings"] = [str(exc)[:200]]
                 return item, None
             findings = ["local tool argument validation passed"]
+        if tool in {"memory.remember", "memory.forget"}:
+            # Remember must target a new key and forget an existing
+            # one; reject visibly instead of a dead or overwriting
+            # approval card. Forget also surfaces the linked-derivative
+            # count in findings so the card is informed.
+            list_memories = getattr(self.store, "list_memories", None)
+            try:
+                rows = list_memories(user_id, query=normalized["key"]) \
+                    if list_memories is not None else []
+            except Exception:
+                rows = []
+            exists = any(row.get("memory_key") == normalized["key"]
+                         for row in rows if isinstance(row, dict))
+            if tool == "memory.remember" and exists:
+                item["review"]["findings"] = findings + [
+                    "memory.remember key already exists; use memory.correct"]
+                return item, None
+            if tool == "memory.forget" and not exists:
+                item["review"]["findings"] = findings + [
+                    "memory.forget key not found for this user"]
+                return item, None
+            if tool == "memory.forget":
+                try:
+                    preview = self.store.preview_memory_deletion(
+                        user_id, normalized["key"])
+                    findings = findings + [
+                        "memory.forget derivative_count="
+                        + str(preview.get("derivative_count", 0))]
+                except Exception:
+                    item["review"]["findings"] = findings + [
+                        "memory.forget preview failed"]
+                    return item, None
         if tool == "memory.correct":
             # A correction for a key the user does not have can never
             # execute; reject visibly instead of a dead approval card.

@@ -1212,10 +1212,15 @@ class Store:
         )
 
     def delete_memory(
-        self, user_id: str, key: str, now: float | None = None, *, confirm: bool = False,
+        self, user_id: str, key: str, now: float | None = None, *,
+        confirm: bool = False, _manage_transaction: bool = True,
     ) -> bool:
         now = float(time.time() if now is None else now)
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor delete
+        # inside its outer transaction, so a later failure rolls the
+        # deletion back instead of this method committing early.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             row = self._memory_row_locked(user_id, key)
             if row is None:
                 return False
