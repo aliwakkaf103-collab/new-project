@@ -42,7 +42,7 @@ WRITE_TOOLS = {
     "memory.remember", "memory.forget", "memory.undo",
     "notification.snooze", "notification.read",
     "longtask.create", "longtask.pause", "longtask.resume",
-    "longtask.cancel", "brief.schedule.set",
+    "longtask.cancel", "longtask.advance", "brief.schedule.set",
     "occurrence.complete", "occurrence.cancel",
     "occurrence.reschedule", "notification.preferences.set",
     "conversation.preferences.set",
@@ -259,6 +259,10 @@ TOOL_DEFINITIONS = {
     "longtask.cancel": {
         "title": "إلغاء مهمة طويلة", "kind": "write",
         "description": "إلغاء مهمة طويلة غير منجزة ومملوكة بعد موافقة تطابق الحمولة تماماً؛ لا حذف.",
+    },
+    "longtask.advance": {
+        "title": "تقدّم خطوة واحدة في مهمة طويلة", "kind": "write",
+        "description": "إكمال الخطوة الحالية فقط من مهمة طويلة جارية ومملوكة بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت رقم الخطوة قبل البطاقة، فأي تقدّم أحدث يفشل مغلقًا، وخطوة بلا أداة محلية مرفقة تبقى محاكاة صريحة.",
     },
     "brief.schedule.set": {
         "title": "ضبط جدولة الموجز المحلي", "kind": "write",
@@ -1065,6 +1069,19 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         }
     if tool in {"longtask.pause", "longtask.resume", "longtask.cancel"}:
         return _longtask_selector(tool, arguments)
+    if tool == "longtask.advance":
+        # Proposal form is one selector only: the model never names a
+        # step. Local review resolves the running task and pins its
+        # exact current step_index into the approval payload; that
+        # normalized form is re-validated here at execution.
+        if set(arguments) == {"longtask_id", "step_index"}:
+            return {
+                "longtask_id": _string(
+                    arguments.get("longtask_id"), "longtask_id", 180),
+                "step_index": _integer(
+                    arguments.get("step_index"), "step_index", 0, 20),
+            }
+        return _longtask_selector(tool, arguments)
     raise ToolError("unknown local tool", "unknown_tool")
 
 
@@ -1380,6 +1397,12 @@ def resolve_cancellable_longtask(store: Store, user_id: str,
         store, user_id, selector,
         {"pending", "running", "paused", "interrupted"},
         "cancellable")
+
+
+def resolve_advanceable_longtask(store: Store, user_id: str,
+                                 selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one running owned long task (advance one step), fail closed."""
+    return _resolve_longtask(store, user_id, selector, {"running"}, "running")
 
 
 def resolve_any_longtask(store: Store, user_id: str,
@@ -2290,6 +2313,50 @@ def execute_local_tool(
             "total_steps": updated.get("total_steps", 0),
             "progress": updated.get("progress", 0),
         }
+    elif tool == "longtask.advance":
+        # Execution requires the review-pinned form: a bare selector
+        # has no pinned step, so it can never guess which step the
+        # card approved. Re-resolving fails a stale card closed when
+        # the task paused/completed or already advanced past the
+        # pinned step. One step only; an attached allowlisted
+        # read-only tool runs inside the same transaction, a bare
+        # text step stays an explicit simulation.
+        if "step_index" not in args:
+            raise ToolError(
+                "longtask.advance needs a review-pinned step_index",
+                "invalid_state")
+        row = resolve_advanceable_longtask(store, user_id, args)
+        if int(row.get("current_step", -1)) != args["step_index"]:
+            raise ToolError(
+                "longtask.advance step changed after the approval card",
+                "invalid_state")
+        advanced = store.advance_long_task(
+            user_id, row["id"], now=now,
+            expected_step_index=args["step_index"],
+            _manage_transaction=manage_transaction,
+        )
+        task = advanced.get("task") or {}
+        tool_result = advanced.get("tool_result")
+        result = {
+            "id": task.get("id"), "title": task.get("title"),
+            "status": task.get("status"),
+            "current_step": task.get("current_step", 0),
+            "total_steps": task.get("total_steps", 0),
+            "progress": task.get("progress", 0),
+            "step_index": advanced.get("step_index", args["step_index"]),
+            "step_title": advanced.get("step_title"),
+            "applied": bool(advanced.get("applied")),
+            "simulation": bool(advanced.get("simulation")),
+            "executed": bool(advanced.get("executed")),
+            "tool": advanced.get("tool"),
+            "live": False,
+            "external_action": False,
+        }
+        if tool_result is not None:
+            if len(canonical_json(tool_result).encode("utf-8")) <= 4000:
+                result["tool_result"] = tool_result
+            else:
+                result["tool_result_truncated"] = True
     elif tool == "task.undo":
         # Execution requires the review-pinned form: a bare selector
         # has no pinned change, so it can never guess what to undo.
@@ -2509,7 +2576,8 @@ __all__ = [
     "BRIEF_INTERVAL_OPTIONS", "OPEN_TASK_STATUSES", "READ_ONLY_TOOLS",
     "TOOL_DEFINITIONS",
     "WRITE_TOOLS", "ToolError", "execute_local_tool", "normalize_tool_call",
-    "resolve_active_goal", "resolve_archivable_goal",
+    "resolve_active_goal", "resolve_advanceable_longtask",
+    "resolve_archivable_goal",
     "resolve_any_longtask", "resolve_cancellable_longtask",
     "resolve_open_task",
     "resolve_pausable_longtask", "resolve_reopenable_goal",

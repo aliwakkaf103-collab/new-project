@@ -560,6 +560,46 @@ class RexService:
                 f"step={row.get('current_step', 0)}/"
                 f"{row.get('total_steps', 0)}"]
             normalized = {"longtask_id": row["id"]}
+        if tool == "longtask.advance":
+            # Pin the exact current step the card would complete.
+            # Only a running task can advance; pending/paused work is
+            # rejected visibly (resume first) instead of a dead card,
+            # and a newer advance after the card fails closed at
+            # execution. The next step title and any attached
+            # read-only tool go into findings so the card is informed;
+            # a bare text step is labelled simulation there too.
+            try:
+                from .tools import resolve_advanceable_longtask
+
+                row = resolve_advanceable_longtask(
+                    self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            step_index = int(row.get("current_step", 0))
+            steps = row.get("steps") or []
+            next_title = (steps[step_index][:200]
+                          if 0 <= step_index < len(steps)
+                          and isinstance(steps[step_index], str)
+                          else None)
+            attached_tool = None
+            try:
+                for attached in self.store.list_long_task_tools(
+                        user_id, row["id"]):
+                    if attached.get("step_index") == step_index:
+                        attached_tool = attached.get("tool")
+                        break
+            except Exception:
+                attached_tool = None
+            findings = findings + [
+                f"longtask.advance step={step_index}/"
+                f"{row.get('total_steps', 0)}"
+                + (f" next={next_title}" if next_title else "")
+                + (f" attached_tool={attached_tool}"
+                   if attached_tool
+                   else " simulation=true (no attached local tool)")]
+            normalized = {"longtask_id": row["id"],
+                          "step_index": step_index}
         if tool == "task.undo":
             # Resolve the selector to one owned task and pin the exact
             # history change the card would undo. A task with no

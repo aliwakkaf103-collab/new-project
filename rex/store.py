@@ -3477,12 +3477,29 @@ class Store:
         return self._long_task_tool_dict(attached)
 
     def advance_long_task(
-        self, user_id: str, task_id: str, now: float | None = None
+        self, user_id: str, task_id: str, now: float | None = None,
+        expected_step_index: int | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
-        """Claim one local step at most once, even across retries or restarts."""
+        """Claim one local step at most once, even across retries or restarts.
+
+        ``expected_step_index`` pins the exact step an approval card
+        approved: if the task already advanced past it, this fails
+        closed instead of completing a different step.
+        ``_manage_transaction=False`` lets an approval executor advance
+        inside the approval-consumption transaction, so the card and
+        the step commit or roll back together; the caller then owns
+        commit/rollback and this method never issues either.
+        """
         now = time.time() if now is None else now
+        if expected_step_index is not None and (
+                isinstance(expected_step_index, bool)
+                or not isinstance(expected_step_index, int)
+                or not 0 <= expected_step_index <= 20):
+            raise LongTaskError("invalid long-task step")
         with self.lock:
-            self.db.execute("BEGIN IMMEDIATE")
+            if _manage_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
             try:
                 row = self.db.execute(
                     "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
@@ -3493,6 +3510,11 @@ class Store:
                     raise LongTaskError("long task is not running", "invalid_state")
                 steps = json.loads(row["steps"])
                 index = int(row["current_step"])
+                if (expected_step_index is not None
+                        and index != expected_step_index):
+                    raise LongTaskError(
+                        "long-task step changed after approval",
+                        "invalid_state")
                 if index < 0:
                     raise LongTaskError("invalid long-task progress", "invalid_state")
                 if index >= len(steps):
@@ -3517,7 +3539,8 @@ class Store:
                         ),
                         now,
                     )
-                    self.db.commit()
+                    if _manage_transaction:
+                        self.db.commit()
                     return {
                         "task": self._long_task_dict(
                             self.db.execute(
@@ -3595,7 +3618,8 @@ class Store:
                     self._long_task_snapshot(row),
                     self._long_task_snapshot(updated), now,
                 )
-                self.db.commit()
+                if _manage_transaction:
+                    self.db.commit()
                 return {
                     "task": self._long_task_dict(updated),
                     "applied": applied,
@@ -3609,7 +3633,8 @@ class Store:
                     "executed": tool_row is not None,
                 }
             except Exception:
-                self.db.rollback()
+                if _manage_transaction:
+                    self.db.rollback()
                 raise
 
     # ---- approvals and tamper-evident audit --------------------------------
