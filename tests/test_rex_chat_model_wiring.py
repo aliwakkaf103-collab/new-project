@@ -84,7 +84,10 @@ def test_write_proposal_becomes_approval_card_not_execution():
         reason_ar="تذكير", requires_approval=True)
     service = RexService(store, clock=lambda: 1000.0,
                          brain=live_brain(proposals=[proposal]))
-    out = service.chat("u1", "ذكّرني اشرب مي بعدين")
+    # Non-command phrasing: must reach the model fallback, not the
+    # deterministic reminder parser.
+    out = service.chat("u1", "بدي حسّن صحتي واشرب مي أكتر، شو بتقترح؟")
+    assert out["mode"] == "live_free" and out["live"] is True
     assert out["approval_cards"][0]["approval_required"] is True
     assert out["approval_cards"][0]["executed"] is False
     assert store.approvals and store.approvals[0]["action"] == "local_tool:task.create"
@@ -106,6 +109,10 @@ def test_goal_create_proposal_becomes_approval_card():
         reason_ar="هدف جديد", requires_approval=True)
     service = RexService(store, clock=lambda: 1000.0,
                          brain=live_brain(proposals=[proposal]))
-    out = service.chat("u1", "هدفي أتعلم إنكليزي")
+    # Non-command phrasing: must reach the model fallback, not the
+    # deterministic goal command (which starts with «هدفي»).
+    out = service.chat("u1", "حابب طوّر حالي بالإنكليزي هالسنة، شو رأيك؟")
+    assert out["mode"] == "live_free" and out["live"] is True
+    assert out["approval_cards"][0]["approval_required"] is True
     assert out["approval_cards"][0]["executed"] is False
     assert store.approvals[0]["action"] == "local_tool:goal.create"
