@@ -510,3 +510,63 @@ durable transcript store exists (so no deletion flow is needed or faked); the
 D1 correction-pattern detector stays documented as not implemented. Channel
 and voice activation remain gated on Ali's explicit approval; Instinct
 coordinates merges.
+
+## Completed batch: deepened disabled Google read-only preparation (scope manifests, GET-only catalogs, consent blockers, synthetic fixture evidence, fail-closed scopes)
+
+Extends the disabled Google preparation surface without OAuth, credentials, or
+network access of any kind. Every route in this batch is a policy manifest or
+local fixture read; nothing contacts Google.
+
+- **Per-service readonly scope manifests**
+  (`GET /api/integrations/google/manifests?service=…`): for each of calendar,
+  gmail, and drive — the `.readonly` scope, a GET-only operation list, the
+  permanent blocked-operation set (`insert`, `create`, `update`, `patch`,
+  `delete`, `trash`, `send`, `publish`, `share`, `upload`, `move`,
+  `modify_labels`, `empty_trash`), an explicit consent block
+  (`required: true`, `granted: false`, `status: not_requested`,
+  `write_scopes_requested: false`, revocable-when-granted), shared activation
+  blockers (owner approval, free-only zero-spend with no paid fallback,
+  least-privilege scope review, synthetic fixture evidence before any
+  real-account test, credential/network review before a first live request),
+  plus a per-service blocker that any scope expansion needs a new explicitly
+  approved batch. Unknown services fail closed (`IntegrationError` → 422).
+- **GET-only operation catalogs** (`GET /api/integrations/google/operations`):
+  the catalog grew from 3 to 5 reads (`calendar.list`, `calendar.events.list`,
+  `gmail.list`, `gmail.labels.list`, `drive.list`), each `method: GET` on an
+  allowlisted `.readonly` scope and a `https://www.googleapis.com/` endpoint.
+  `validate_readonly_catalog()` enforces exactly those three properties and is
+  invoked at import (a broken shipped catalog never loads silently) and at the
+  start of every builder; it also accepts a caller-supplied catalog so tests
+  can prove POST methods, non-allowlisted scopes, non-Google endpoints, and
+  empty catalogs all fail closed. `write_operations_allowed: false`.
+- **Fail-closed unknown scopes**: `resolve_readonly_scope()` accepts only the
+  three `.readonly` allowlist entries and rejects everything else — including
+  the near-miss `.../calendar` (no suffix) and `.../gmail.modify` — and the
+  operations endpoint rejects unknown `service=` and `scope=` query values
+  with 422. Unknown operations on the original readiness route keep failing
+  closed as before.
+- **Synthetic fixture evidence** (`GET /api/integrations/google/fixture-evidence`):
+  runs the local `rex.integrations` fixture factory for calendar/gmail/drive
+  and records per service: `synthetic: true`, `source: synthetic://…`,
+  `mode: simulation`, `item_count: 2`, the `synthetic-*` item ids, and a
+  deterministic sha256 of the payload — proving what the readonly preparation
+  would read, with `real_account_data: false`, `network_used: false`,
+  `credential_lookup: false`, and `live: false` on every entry. Two runs at
+  the same clock produce byte-identical evidence.
+- **Consent/activation blockers** are stated in the manifests and on the
+  readiness plan (`consent_required: true`, `consent_granted: false`); no
+  consent screen, OAuth client, or credential exists or is looked up.
+
+Evidence (local Python 3.11 venv, `tests/test_rex_*.py` glob):
+- targeted `tests/test_rex_google_readonly.py`: **8 passed / 1.05s** (3 existing + 5 new regression tests covering manifests/consent/blockers, GET-only catalog with fail-closed filters, scope resolution and catalog validation, deterministic fixture evidence, and the authenticated 401/422 API surface);
+- Rex suite `tests/test_rex_*.py`: **263 passed / 36.07s** (255 at the previous batch + 5 new + 3 from merged PR #15);
+- full repository `pytest -q`: **1650 passed, 10 skipped, 16 deselected, 0 failed / 122.86s** (1642 at the previous batch + 8);
+- ruff check clean, bandit on `rex/google_readonly.py` clean, `py_compile` clean, `git diff --check` clean.
+
+Not done here (honest limits): no OAuth flow, no credential or environment
+lookup, no network request, no real account linking, and no write/send/delete
+capability anywhere in this batch; fixture evidence proves synthetic data
+sources only — it is not an accuracy, account, or live-integration claim; the
+three `.readonly` scopes are proposals for a future explicitly approved batch,
+not a statement that a Google OAuth client or consent screen exists. Instinct
+coordinates merges; activation remains gated on Ali's explicit approval.

@@ -32,7 +32,12 @@ from .documents import (
 from .documents import compare_documents as compare_inert_documents
 from .documents import convert_document as convert_inert_document
 from .documents import create_document as build_document
-from .google_readonly import google_readonly_plan
+from .google_readonly import (
+    google_operations_catalog,
+    google_readonly_plan,
+    google_scope_manifest,
+    synthetic_fixture_evidence,
+)
 from .integration_factory import create_integration, integration_factory_catalog
 from .integrations import (
     PROVIDER_LABELS,
@@ -1644,6 +1649,30 @@ def create_app(
         _context: AuthContext = Depends(current_user),
     ) -> dict[str, Any]:
         return google_readonly_plan(operation)
+
+    @router.get("/api/integrations/google/manifests")
+    def google_manifests(
+        service: str | None = Query(default=None, max_length=40),
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Per-service readonly scope manifests; unknown service fails closed."""
+        return google_scope_manifest(service)
+
+    @router.get("/api/integrations/google/operations")
+    def google_operations(
+        service: str | None = Query(default=None, max_length=40),
+        scope: str | None = Query(default=None, max_length=200),
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """GET-only operation catalog; unknown service or scope fails closed."""
+        return google_operations_catalog(service=service, scope=scope)
+
+    @router.get("/api/integrations/google/fixture-evidence")
+    def google_fixture_evidence(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Synthetic fixture evidence: local fixtures are the only data source."""
+        return synthetic_fixture_evidence(clock())
 
     @router.get("/api/integrations/factory/{provider}")
     def factory_simulated_provider(
