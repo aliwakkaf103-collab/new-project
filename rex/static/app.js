@@ -555,8 +555,28 @@ function renderBriefing(data) {
   }
 }
 
+async function loadBriefSchedule() {
+  const [schedule, outbox] = await Promise.all([
+    api("/api/briefs/schedule"), api("/api/briefs/outbox"),
+  ]);
+  const item = schedule.item;
+  const form = $("#brief-schedule-form");
+  form.elements.enabled.checked = item.enabled;
+  form.elements.interval_minutes.value = item.interval_minutes;
+  const next = item.next_at ? ` · القادم: ${formatDate(item.next_at)}` : "";
+  const quiet = schedule.quiet?.quiet ? " · الوقت الهادئ مفعّل" : "";
+  $("#brief-schedule-status").textContent = item.enabled
+    ? `الجدولة المحلية مفعّلة كل ${item.interval_minutes} دقيقة${next}${quiet}`
+    : `الجدولة المحلية متوقفة${next}${quiet}`;
+  const list = $("#brief-outbox-list");
+  if (!outbox.items.length) return emptyList(list, "لا يوجد سجل ملخصات.");
+  list.replaceChildren(...outbox.items.map((row) => element(
+    "div", "item", `${row.status} · ${formatDate(row.due_at)}${row.claimed_at ? ` · طُلب ${formatDate(row.claimed_at)}` : ""}`
+  )));
+}
+
 async function loadAll() {
-  await Promise.all([loadMemories(), loadConversation(), loadGoals(), loadTasks(), loadNotifications(), loadNotificationPreferences(), loadLongTasks(), loadApprovals(), loadAudit(), loadFiles(), loadFollowUp()]);
+  await Promise.all([loadMemories(), loadConversation(), loadGoals(), loadTasks(), loadNotifications(), loadNotificationPreferences(), loadLongTasks(), loadApprovals(), loadAudit(), loadFiles(), loadFollowUp(), loadBriefSchedule()]);
 }
 
 function appendMessage(text, role) {
@@ -735,6 +755,42 @@ function bindForms() {
       await loadAudit();
       toast("تم إنشاء ملخصك الشخصي المحلي");
     } catch (error) { toast(error.message, true); } finally { button.disabled = false; }
+  });
+
+  $("#brief-schedule-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    try {
+      await api("/api/briefs/schedule", { method: "PATCH", body: {
+        enabled: form.elements.enabled.checked,
+        interval_minutes: Number(form.elements.interval_minutes.value),
+        next_at: null,
+      } });
+      await loadBriefSchedule();
+      toast("تم حفظ الجدولة المحلية");
+    } catch (error) { toast(error.message, true); }
+  });
+  $("#claim-briefs-button").addEventListener("click", async () => {
+    try {
+      const data = await api("/api/briefs/claim", { method: "POST", body: {} });
+      if (data.items.length) {
+        renderBriefing(data.items[0].brief);
+        toast(`تم طلب ${data.items.length} ملخص محلي`);
+      } else if (data.deferred.length) {
+        toast(`تم تأجيل الملخص حتى ${formatDate(data.deferred[0].deliver_at)}`);
+      } else {
+        toast("لا توجد ملخصات مستحقة");
+      }
+      await Promise.all([loadBriefSchedule(), loadAudit()]);
+    } catch (error) { toast(error.message, true); }
+  });
+  $("#clear-brief-outbox-button").addEventListener("click", async () => {
+    if (!window.confirm("هل تريد حذف سجل الملخصات المحلية؟")) return;
+    try {
+      await api("/api/briefs/outbox", { method: "DELETE" });
+      await loadBriefSchedule();
+      toast("تم حذف سجل الملخصات");
+    } catch (error) { toast(error.message, true); }
   });
 
   $("#claim-button").addEventListener("click", async () => {

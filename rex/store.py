@@ -44,6 +44,8 @@ MAX_GOALS_PER_USER = 1000
 MAX_TOOL_RESULT_BYTES = 100_000
 MAX_CONVERSATION_TURNS = 100
 MAX_CONVERSATION_HISTORY = 1000
+MAX_BRIEF_OUTBOX = 200
+DEFAULT_BRIEF_INTERVAL = 1440
 
 
 class StoreError(ValueError):
@@ -387,6 +389,24 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS conversation_turns_user
                     ON conversation_turns(user_id, id);
+                CREATE TABLE IF NOT EXISTS brief_schedules(
+                    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    interval_minutes INTEGER NOT NULL DEFAULT 1440,
+                    next_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS brief_outbox(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    due_at REAL NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at REAL NOT NULL,
+                    claimed_at REAL,
+                    UNIQUE(user_id, due_at)
+                );
+                CREATE INDEX IF NOT EXISTS brief_outbox_user
+                    ON brief_outbox(user_id, status, due_at);
                 CREATE TABLE IF NOT EXISTS task_metadata(
                     task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -3447,6 +3467,220 @@ class Store:
                 self._audit_locked(user_id, "goal.deleted", {"goal_id": goal_id}, now)
             return bool(cur.rowcount)
 
+    # ---- scheduled local personal briefs -----------------------------------
+    @staticmethod
+    def _brief_schedule_dict(row: sqlite3.Row | None) -> dict[str, Any]:
+        if row is None:
+            return {
+                "enabled": False, "interval_minutes": DEFAULT_BRIEF_INTERVAL,
+                "next_at": None, "updated_at": None,
+            }
+        return {
+            "enabled": bool(row["enabled"]), "interval_minutes": row["interval_minutes"],
+            "next_at": row["next_at"], "updated_at": row["updated_at"],
+        }
+
+    def get_brief_schedule(self, user_id: str) -> dict[str, Any]:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM brief_schedules WHERE user_id=?", (user_id,)
+            ).fetchone()
+        return self._brief_schedule_dict(row)
+
+    def set_brief_schedule(
+        self, user_id: str, enabled: bool, interval_minutes: int = DEFAULT_BRIEF_INTERVAL,
+        next_at: float | None = None, now: float | None = None,
+    ) -> dict[str, Any]:
+        now = float(time.time() if now is None else now)
+        if not isinstance(enabled, bool) or isinstance(interval_minutes, bool) or not isinstance(interval_minutes, int) or not 1 <= interval_minutes <= MAX_REPEAT_MINUTES:
+            raise StoreError("invalid brief schedule")
+        with self.lock:
+            existing = self.db.execute(
+                "SELECT * FROM brief_schedules WHERE user_id=?", (user_id,)
+            ).fetchone()
+        if next_at is None:
+            next_at = existing["next_at"] if existing is not None else now
+        if isinstance(next_at, bool) or not isinstance(next_at, (int, float)) or not math.isfinite(next_at):
+            raise StoreError("invalid brief schedule time")
+        next_at = float(next_at)
+        with self.lock, self.db:
+            self.db.execute(
+                """
+                INSERT INTO brief_schedules(user_id,enabled,interval_minutes,next_at,updated_at)
+                VALUES(?,?,?,?,?)
+                ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled,
+                    interval_minutes=excluded.interval_minutes,next_at=excluded.next_at,
+                    updated_at=excluded.updated_at
+                """,
+                (user_id, int(enabled), interval_minutes, next_at, now),
+            )
+            self._audit_locked(
+                user_id, "brief.schedule_updated",
+                {"enabled": enabled, "interval_minutes": interval_minutes}, now,
+            )
+            row = self.db.execute(
+                "SELECT * FROM brief_schedules WHERE user_id=?", (user_id,)
+            ).fetchone()
+        return self._brief_schedule_dict(row)
+
+    @staticmethod
+    def _brief_outbox_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return dict(row)
+
+    def list_brief_outbox(self, user_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise StoreError("invalid brief outbox limit")
+        with self.lock:
+            rows = self.db.execute(
+                """
+                SELECT * FROM brief_outbox WHERE user_id=?
+                ORDER BY due_at DESC,created_at DESC LIMIT ?
+                """,
+                (user_id, limit),
+            ).fetchall()
+        return [self._brief_outbox_dict(row) for row in rows]
+
+    def clear_brief_outbox(self, user_id: str, now: float | None = None) -> int:
+        now = time.time() if now is None else now
+        with self.lock, self.db:
+            count = self.db.execute(
+                "DELETE FROM brief_outbox WHERE user_id=?", (user_id,)
+            ).rowcount
+            self._audit_locked(user_id, "brief.outbox_cleared", {"cleared": count}, now)
+            return count
+
+    def claim_due_briefs(self, user_id: str, now: float | None = None) -> dict[str, Any]:
+        """Claim due local briefs once and return fresh read-only snapshots.
+
+        The outbox is a delivery ledger, not a content archive. Missed schedule
+        intervals coalesce into one current brief; quiet hours defer the slot.
+        """
+        from .personal import build_local_brief
+
+        now = float(time.time() if now is None else now)
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                schedule = self.db.execute(
+                    "SELECT * FROM brief_schedules WHERE user_id=?", (user_id,)
+                ).fetchone()
+                if schedule is None or not schedule["enabled"]:
+                    self.db.commit()
+                    return {
+                        "items": [], "deferred": [], "next_at": None,
+                        "quiet_hours": False, "delivery": "local_outbox",
+                        "external_delivery": False, "live": False,
+                    }
+                pending = self.db.execute(
+                    """
+                    SELECT * FROM brief_outbox WHERE user_id=? AND status='pending'
+                    ORDER BY due_at,created_at LIMIT 20
+                    """,
+                    (user_id,),
+                ).fetchall()
+                quiet = self.notification_quiet_status(user_id, now)
+                if quiet["quiet"] and (schedule["next_at"] <= now or pending):
+                    deferred_at = float(quiet["deliver_at"])
+                    if schedule["next_at"] <= now:
+                        self.db.execute(
+                            "UPDATE brief_schedules SET next_at=?,updated_at=? WHERE user_id=?",
+                            (deferred_at, now, user_id),
+                        )
+                        self._audit_locked(
+                            user_id, "brief.deferred",
+                            {"reason": "quiet_hours", "deliver_at": deferred_at}, now,
+                        )
+                    self.db.commit()
+                    return {
+                        "items": [], "deferred": [{
+                            "kind": "brief", "deliver_at": deferred_at,
+                            "reason": "quiet_hours",
+                        }],
+                        "next_at": deferred_at if schedule["next_at"] <= now else schedule["next_at"],
+                        "quiet_hours": True, "delivery": "local_outbox",
+                        "external_delivery": False, "live": False,
+                    }
+
+                if schedule["next_at"] <= now:
+                    due_at = float(schedule["next_at"])
+                    existing = self.db.execute(
+                        "SELECT id FROM brief_outbox WHERE user_id=? AND due_at=?",
+                        (user_id, due_at),
+                    ).fetchone()
+                    count = self.db.execute(
+                        "SELECT count(*) AS count FROM brief_outbox WHERE user_id=?", (user_id,)
+                    ).fetchone()["count"]
+                    if existing is None and count >= MAX_BRIEF_OUTBOX:
+                        raise StoreError("brief outbox storage limit reached")
+                    if existing is None:
+                        outbox_id = _new_id()
+                        self.db.execute(
+                            """
+                            INSERT INTO brief_outbox(id,user_id,due_at,status,created_at,claimed_at)
+                            VALUES(?,? ,?,'pending',?,NULL)
+                            """,
+                            (outbox_id, user_id, due_at, now),
+                        )
+                        self._audit_locked(
+                            user_id, "brief.scheduled",
+                            {"outbox_id": outbox_id, "due_at": due_at}, now,
+                        )
+                    interval = int(schedule["interval_minutes"]) * 60
+                    next_due = due_at + interval
+                    # Coalesce missed intervals rather than creating a burst of briefs.
+                    for _ in range(10_000):
+                        if next_due > now:
+                            break
+                        next_due += interval
+                    else:
+                        raise StoreError("cannot advance brief schedule")
+                    self.db.execute(
+                        "UPDATE brief_schedules SET next_at=?,updated_at=? WHERE user_id=?",
+                        (next_due, now, user_id),
+                    )
+
+                rows = self.db.execute(
+                    """
+                    SELECT * FROM brief_outbox WHERE user_id=? AND status='pending'
+                    ORDER BY due_at,created_at LIMIT 20
+                    """,
+                    (user_id,),
+                ).fetchall()
+                items: list[dict[str, Any]] = []
+                for row in rows:
+                    brief = build_local_brief(self, user_id, now)
+                    if len(canonical_json(brief).encode("utf-8")) > MAX_TOOL_RESULT_BYTES:
+                        raise StoreError("local brief exceeds the safety bound")
+                    claimed = self.db.execute(
+                        """
+                        UPDATE brief_outbox SET status='claimed',claimed_at=?
+                        WHERE id=? AND user_id=? AND status='pending'
+                        """,
+                        (now, row["id"], user_id),
+                    )
+                    if claimed.rowcount != 1:
+                        continue
+                    self._audit_locked(
+                        user_id, "brief.claimed",
+                        {"outbox_id": row["id"], "due_at": row["due_at"]}, now,
+                    )
+                    items.append({
+                        "id": row["id"], "due_at": row["due_at"],
+                        "claimed_at": now, "brief": brief,
+                    })
+                next_at = self.db.execute(
+                    "SELECT next_at FROM brief_schedules WHERE user_id=?", (user_id,)
+                ).fetchone()["next_at"]
+                self.db.commit()
+                return {
+                    "items": items, "deferred": [], "next_at": next_at,
+                    "quiet_hours": False, "delivery": "local_outbox",
+                    "external_delivery": False, "live": False,
+                }
+            except Exception:
+                self.db.rollback()
+                raise
+
     # ---- user-owned inert files --------------------------------------------
     def add_file(
         self, user_id: str, name: str, mime: str, content: str, now: float | None = None,
@@ -3776,6 +4010,12 @@ class Store:
         preferences = self.get_notification_preferences(user_id)
         conversation_preferences = self.get_conversation_preferences(user_id)
         conversation_turns = self.list_conversation(user_id, MAX_CONVERSATION_HISTORY)
+        with self.lock:
+            brief_schedule_row = self.db.execute(
+                "SELECT * FROM brief_schedules WHERE user_id=?", (user_id,)
+            ).fetchone()
+        brief_schedule = self._brief_schedule_dict(brief_schedule_row) if brief_schedule_row else None
+        brief_outbox = self.list_brief_outbox(user_id, MAX_BRIEF_OUTBOX)
         return {
             "format": "rex-v1-backup",
             "version": 1,
@@ -3808,6 +4048,14 @@ class Store:
                 }
                 for row in conversation_turns
             ],
+            "brief_schedule": brief_schedule,
+            "brief_outbox": [
+                {
+                    "id": row["id"], "due_at": row["due_at"], "status": row["status"],
+                    "created_at": row["created_at"], "claimed_at": row["claimed_at"],
+                }
+                for row in brief_outbox
+            ],
         }
 
     def restore_data(self, user_id: str, data: dict[str, Any], now: float | None = None) -> dict[str, int]:
@@ -3822,7 +4070,7 @@ class Store:
             for name in (
                 "memories", "memory_history", "memory_derivatives", "tasks", "task_history",
                 "approvals", "long_tasks", "notifications", "files", "goals",
-                "conversation_turns"
+                "conversation_turns", "brief_outbox"
             )
         }
         if any(not isinstance(items, list) or len(items) > 1000 for items in sections.values()):
@@ -3855,6 +4103,16 @@ class Store:
         )
         if conversation_preferences is not None and len(conversation_turns) > conversation_preferences["max_turns"]:
             raise StoreError("conversation backup exceeds its retention bound")
+        brief_outbox = [self._validate_backup_brief_outbox(item) for item in sections["brief_outbox"]]
+        brief_schedule = (
+            self._validate_backup_brief_schedule(data["brief_schedule"])
+            if data.get("brief_schedule") is not None else None
+        )
+        if len(brief_outbox) > MAX_BRIEF_OUTBOX:
+            raise StoreError("brief outbox backup exceeds its storage bound")
+        brief_due_times = [item["due_at"] for item in brief_outbox]
+        if len(brief_due_times) != len(set(brief_due_times)):
+            raise StoreError("duplicate brief due time in backup")
         if sum(item["size_bytes"] for item in files) > MAX_USER_FILE_BYTES:
             raise StoreError("backup file content exceeds the restore limit")
         preferences = (
@@ -3878,6 +4136,8 @@ class Store:
             self.db.execute("DELETE FROM goals WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM conversation_turns WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM conversation_preferences WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM brief_outbox WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM brief_schedules WHERE user_id=?", (user_id,))
             for item in memories:
                 self.db.execute(
                     """
@@ -4227,6 +4487,28 @@ class Store:
                         item["created_at"],
                     ),
                 )
+            if brief_schedule is not None:
+                self.db.execute(
+                    """
+                    INSERT INTO brief_schedules(user_id,enabled,interval_minutes,next_at,updated_at)
+                    VALUES(?,?,?,?,?)
+                    """,
+                    (
+                        user_id, int(brief_schedule["enabled"]), brief_schedule["interval_minutes"],
+                        brief_schedule["next_at"], brief_schedule["updated_at"],
+                    ),
+                )
+            for item in brief_outbox:
+                self.db.execute(
+                    """
+                    INSERT INTO brief_outbox(id,user_id,due_at,status,created_at,claimed_at)
+                    VALUES(?,?,?,?,?,?)
+                    """,
+                    (
+                        _new_id(), user_id, item["due_at"], item["status"],
+                        item["created_at"], item["claimed_at"],
+                    ),
+                )
             for file_index, item in enumerate(files):
                 file_id = restored_file_ids[file_index]
                 self.db.execute(
@@ -4267,6 +4549,7 @@ class Store:
                 "files": len(files),
                 "goals": len(goals),
                 "conversation_turns": len(conversation_turns),
+                "brief_outbox": len(brief_outbox),
             }
             self._audit_locked(user_id, "backup.restored", counts, now)
         return counts
@@ -4614,6 +4897,45 @@ class Store:
             **values,
             "created_at": cls._number(item, "created_at"),
             "updated_at": cls._number(item, "updated_at"),
+        }
+
+    @classmethod
+    def _validate_backup_brief_schedule(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid brief schedule backup")
+        enabled = item.get("enabled")
+        interval = item.get("interval_minutes")
+        if not isinstance(enabled, bool) or isinstance(interval, bool) or not isinstance(interval, int) or not 1 <= interval <= MAX_REPEAT_MINUTES:
+            raise StoreError("invalid brief schedule backup")
+        return {
+            "enabled": enabled,
+            "interval_minutes": interval,
+            "next_at": cls._number(item, "next_at"),
+            "updated_at": cls._number(item, "updated_at"),
+        }
+
+    @classmethod
+    def _validate_backup_brief_outbox(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid brief outbox backup")
+        status = item.get("status")
+        if status not in {"pending", "claimed"}:
+            raise StoreError("invalid brief outbox status")
+        claimed_at = cls._number(item, "claimed_at", optional=True)
+        if status == "claimed" and claimed_at is None:
+            raise StoreError("claimed brief backup needs a claim time")
+        if status == "pending" and claimed_at is not None:
+            raise StoreError("pending brief backup cannot have a claim time")
+        item_id = item.get("id")
+        if item_id is not None and (
+            not isinstance(item_id, str) or not item_id or len(item_id) > 180
+        ):
+            raise StoreError("invalid brief outbox id")
+        return {
+            "due_at": cls._number(item, "due_at"),
+            "status": status,
+            "created_at": cls._number(item, "created_at"),
+            "claimed_at": claimed_at,
         }
 
     @classmethod

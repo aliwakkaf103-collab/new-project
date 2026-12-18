@@ -91,6 +91,21 @@
             <button id="proactive-brief-button" class="text-button" type="button">ملخص شخصي استباقي</button>
           </div>
           <div id="briefing-output" class="briefing-output" aria-live="polite"></div>
+          <details class="audit-details">
+            <summary>جدولة الملخص المحلي</summary>
+            <p class="hint">الجدولة تعمل عند التحقق من الاستحقاق فقط؛ لا يوجد إرسال خارجي أو إشعار push.</p>
+            <form id="brief-schedule-form" class="stack compact">
+              <label class="checkbox"><input name="enabled" type="checkbox"> تفعيل الجدولة المحلية</label>
+              <label>الفاصل بين الملخصات (دقائق) <input name="interval_minutes" type="number" min="1" max="10080" value="1440" required></label>
+              <button type="submit" class="secondary">حفظ الجدولة</button>
+            </form>
+            <div class="button-row">
+              <button id="claim-briefs-button" class="text-button" type="button">تحقق من الملخصات المستحقة</button>
+              <button id="clear-brief-outbox-button" class="text-button danger-text" type="button">حذف سجل الملخصات</button>
+            </div>
+            <p id="brief-schedule-status" class="hint" aria-live="polite"></p>
+            <div id="brief-outbox-list" class="item-list small"></div>
+          </details>
         </section>
 
         <section class="card" aria-labelledby="memory-title">

@@ -203,6 +203,12 @@ class BriefingIn(BaseModel):
     scenario: str = Field(default="complete", max_length=30)
 
 
+class BriefScheduleIn(BaseModel):
+    enabled: bool
+    interval_minutes: int = Field(default=1440, ge=1, le=MAX_REPEAT_MINUTES)
+    next_at: str | float | None = None
+
+
 @dataclass(frozen=True)
 class AuthContext:
     user_id: str
@@ -934,6 +940,42 @@ def create_app(
     @router.get("/api/briefs/proactive")
     def current_proactive_brief(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
         return build_local_brief(store, context.user_id, clock())
+
+    @router.get("/api/briefs/schedule")
+    def brief_schedule(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {
+            "item": store.get_brief_schedule(context.user_id),
+            "quiet": store.notification_quiet_status(context.user_id, clock()),
+            "live": False,
+        }
+
+    @router.patch("/api/briefs/schedule")
+    def update_brief_schedule(
+        payload: BriefScheduleIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        now = clock()
+        next_at = (
+            parse_datetime(payload.next_at, now)
+            if isinstance(payload.next_at, str) else payload.next_at
+        )
+        return {
+            "item": store.set_brief_schedule(
+                context.user_id, payload.enabled, payload.interval_minutes, next_at, now
+            ),
+            "live": False,
+        }
+
+    @router.post("/api/briefs/claim")
+    def claim_briefs(context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        return store.claim_due_briefs(context.user_id, clock())
+
+    @router.get("/api/briefs/outbox")
+    def brief_outbox(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {"items": store.list_brief_outbox(context.user_id), "live": False}
+
+    @router.delete("/api/briefs/outbox")
+    def clear_brief_outbox(context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        return {"ok": True, "cleared": store.clear_brief_outbox(context.user_id, clock())}
 
     @router.get("/api/approvals")
     def approvals(context: AuthContext = Depends(current_user)) -> dict[str, Any]:

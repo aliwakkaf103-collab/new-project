@@ -100,7 +100,8 @@ Evidence: the complete Rex suite passed **100 tests in 16.54s**; Ruff, Bandit, P
 - Consent-based tone/preference proposals and rollback; no silent durable learning.
 - Open conversation export is implemented without system prompts or cross-user data; conversation branching and inherited external approvals remain unimplemented.
 - Live free-model routing remains declared degradation. The environment probe found no local `transformers`/`torch`/`ollama` runtime, LiteLLM could not reach its model-cost endpoint, and no authorized free provider credential is available; no paid fallback or real account connection is enabled.
-- Proactive briefs are on-demand, read-only snapshots of local state; background scheduling, push delivery, channels, and specialist-agent orchestration remain later batches.
+- Proactive briefs are on-demand, read-only snapshots of local state. An opt-in local schedule can claim fresh briefs with quiet-hour deferral, coalesced missed slots, and a bounded metadata-only outbox ledger; it requires an explicit claim and does not provide background push, external delivery, channels, or specialist-agent orchestration.
+- Evidence: the scheduled-brief batch passed **105 Rex tests in 15.87s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The final full repository run reached **1487 passed, 10 skipped, 16 deselected, 3 failed in 169.04s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-brief-schedule-final.log`. This is a partial V1-A milestone; the outbox is a local metadata ledger, not external delivery or a brief-content archive.
 
 ### E — Calendar, follow-up, and notification control
 
