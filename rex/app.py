@@ -139,18 +139,6 @@ class PersonalPromiseIn(BaseModel):
     title: str = Field(min_length=1, max_length=500)
     consent: bool = False
     confirmed_at: float | None = None
-    due_at: str | float | None = None
-    model_config = {"extra": "forbid"}
-
-
-class PromiseRescheduleIn(BaseModel):
-    due_at: str | float
-    confirm: bool = False
-    model_config = {"extra": "forbid"}
-
-
-class PromiseActionIn(BaseModel):
-    confirm: bool = False
     model_config = {"extra": "forbid"}
 
 
@@ -769,12 +757,10 @@ def create_app(
     def create_personal_promise(
         payload: PersonalPromiseIn, context: AuthContext = Depends(write_user)
     ) -> dict[str, Any]:
-        now = clock()
-        due = parse_datetime(payload.due_at, now) if payload.due_at is not None else None
         return {
             "item": store.create_promise(
                 context.user_id, payload.category, payload.title,
-                payload.consent, payload.confirmed_at, now, due_at=due,
+                payload.consent, payload.confirmed_at, clock(),
             ),
             "mode": "local_mock", "live": False, "external_action": False,
         }
@@ -787,56 +773,6 @@ def create_app(
         return {
             "item": store.set_promise_status(
                 context.user_id, promise_id, payload.status, clock(), confirm=payload.confirm
-            ),
-            "mode": "local_mock", "live": False, "external_action": False,
-        }
-
-    @router.post("/api/promises/{promise_id}/reschedule")
-    def reschedule_personal_promise(
-        promise_id: str, payload: PromiseRescheduleIn,
-        context: AuthContext = Depends(write_user),
-    ) -> dict[str, Any]:
-        now = clock()
-        due = parse_datetime(payload.due_at, now)
-        return {
-            "item": store.reschedule_promise(
-                context.user_id, promise_id, due, now, confirm=payload.confirm
-            ),
-            "mode": "local_mock", "live": False, "external_action": False,
-        }
-
-    @router.post("/api/promises/{promise_id}/complete")
-    def complete_personal_promise(
-        promise_id: str, payload: PromiseActionIn,
-        context: AuthContext = Depends(write_user),
-    ) -> dict[str, Any]:
-        return {
-            "item": store.set_promise_status(
-                context.user_id, promise_id, "completed", clock(), confirm=payload.confirm
-            ),
-            "mode": "local_mock", "live": False, "external_action": False,
-        }
-
-    @router.post("/api/promises/{promise_id}/drop")
-    def drop_personal_promise(
-        promise_id: str, payload: PromiseActionIn,
-        context: AuthContext = Depends(write_user),
-    ) -> dict[str, Any]:
-        return {
-            "item": store.set_promise_status(
-                context.user_id, promise_id, "cancelled", clock(), confirm=payload.confirm
-            ),
-            "mode": "local_mock", "live": False, "external_action": False,
-        }
-
-    @router.post("/api/promises/{promise_id}/remind")
-    def remind_personal_promise(
-        promise_id: str, payload: PromiseActionIn,
-        context: AuthContext = Depends(write_user),
-    ) -> dict[str, Any]:
-        return {
-            "item": store.mark_promise_reminded(
-                context.user_id, promise_id, clock(), confirm=payload.confirm
             ),
             "mode": "local_mock", "live": False, "external_action": False,
         }

@@ -545,9 +545,7 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                     confirmed_at REAL,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
-                    completed_at REAL,
-                    due_at REAL,
-                    reminded_at REAL
+                    completed_at REAL
                 );
                 CREATE INDEX IF NOT EXISTS personal_promises_user
                     ON personal_promises(user_id,category,status);
@@ -586,13 +584,6 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                 );
                 """
             )
-            promise_columns = {
-                row["name"] for row in self.db.execute("PRAGMA table_info(personal_promises)").fetchall()
-            }
-            if "due_at" not in promise_columns:
-                self.db.execute("ALTER TABLE personal_promises ADD COLUMN due_at REAL")
-            if "reminded_at" not in promise_columns:
-                self.db.execute("ALTER TABLE personal_promises ADD COLUMN reminded_at REAL")
             file_metadata_columns = {
                 row["name"] for row in self.db.execute("PRAGMA table_info(file_metadata)").fetchall()
             }
@@ -2875,28 +2866,14 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                 """,
                 (user_id, start, now),
             ).fetchall()
-            promise_rows = self.db.execute(
-                """
-                SELECT * FROM personal_promises
-                WHERE user_id=? AND status='pending' AND due_at>=? AND due_at<?
-                ORDER BY due_at,created_at
-                """,
-                (user_id, start, now),
-            ).fetchall()
         tasks = [dict(row) for row in task_rows]
         reminders = [dict(row) for row in reminder_rows]
-        promises = []
-        for row in promise_rows:
-            item = dict(row)
-            item["consent"] = bool(item["consent"])
-            item["overdue"] = True
-            promises.append(item)
         return {
             "window": {"start": start, "end": now, "days": days},
             "tasks": tasks,
             "reminders": reminders,
-            "promises": promises,
-            "counts": {"tasks": len(tasks), "reminders": len(reminders), "promises": len(promises)},
+            "promises": [],
+            "counts": {"tasks": len(tasks), "reminders": len(reminders), "promises": 0},
             "live": False,
         }
 

@@ -125,20 +125,7 @@ Implemented and tested together:
 
 Evidence: the focused delivery/control/notification/scheduling set passed **18 tests**; the complete Rex suite passed **208 tests**; the full repository run passed **1595 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
 
-Limits: digest grouping is per notification and in-app only; no external channel is sent. Brief outbox digest-delay/frequency-cap scheduling is not yet enforced; missed-promise tracking is completed in E3 below.
-
-## Completed batch E3: dated missed-promise tracking and neutral actions
-
-Implemented and tested together:
-
-1. Added nullable `due_at` and `reminded_at` fields to existing promises with an additive migration; undated legacy promises remain valid and are excluded from dated follow-up tracking.
-2. The existing past-window follow-up view now returns overdue pending promises with consent and overdue metadata, scoped to the owner.
-3. Added confirmed reschedule, complete, drop, and local reminder-timestamp actions. Rescheduling requires a non-past date and only pending promises can be changed; no external reminder is sent.
-4. Included due/reminder timestamps in portable backup/restore, with legacy backups lacking those fields restoring as null.
-
-Evidence: the focused promise/provenance/lifecycle/portability/security set passed **27 tests**; the complete Rex suite passed **211 tests**; the full repository run passed **1598 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
-
-Limits: this is local promise tracking, not an external calendar/reminder integration. Brief outbox digest-delay/frequency-cap scheduling remains the only identified E scheduling follow-up.
+Limits: digest grouping is per notification and in-app only; no external channel is sent. Brief outbox digest-delay/frequency-cap scheduling is not yet enforced, and missed-promise tracking remains later E work.
 
 ## Completed batch: task and reminder lifecycle (schema v6)
 
@@ -267,7 +254,7 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 - Evidence: the complete Rex suite passed **115 tests in 17.22s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1497 passed, 10 skipped, 16 deselected, 3 failed in 168.61s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-channels.log`. This is disabled-preparation evidence only, not an activated channel or delivery test.
 - Local day/week/agenda calendar, event creation/editing, conflict/buffer analysis, and invitation drafts without sending (E1 is complete above; live calendar sync remains disabled).
 - Grouped notification center, per-type disable controls, task digest timing/frequency caps, and consented in-app channel preferences (E2a/E2b complete; brief digest/cap scheduling and E3 missed-promise actions remain).
-- Complete missed-promise tracking and neutral reschedule/complete/drop actions (E3 complete above). Brief outbox digest-delay/frequency-cap scheduling remains an E follow-up.
+- Complete missed-promise tracking and neutral reschedule/complete/drop actions.
 
 ### F — Security, PWA, portability, and acceptance evidence
 
