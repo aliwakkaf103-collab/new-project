@@ -50,6 +50,7 @@ WRITE_TOOLS = {
     "occurrence.complete", "occurrence.cancel",
     "occurrence.reschedule", "notification.preferences.set",
     "conversation.preferences.set", "brief.outbox.clear",
+    "conversation.clear",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -328,6 +329,11 @@ TOOL_DEFINITIONS = {
         "title": "مسح سجل الموجزات المحلية",
         "kind": "write",
         "description": "مسح سجل الموجزات المحلية المملوك فقط بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت عدد السجلات قبل البطاقة، فإذا وصل موجز جديد بعدها يفشل مغلقًا، وجدولة الموجز نفسها لا تتغير ولا يُرسل شي خارجيًا.",
+    },
+    "conversation.clear": {
+        "title": "مسح تاريخ المحادثة المحفوظ محليًا",
+        "kind": "write",
+        "description": "مسح رسائل المحادثة المحفوظة محليًا باختيار المستخدم فقط بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت عدد الرسائل قبل البطاقة، فإذا انحفظت رسالة جديدة بعدها يفشل مغلقًا، وتفضيلات الحفظ نفسها لا تتغير ولا يُرسل شي خارجيًا.",
     },
     "conversation.preferences.set": {
         "title": "ضبط تفضيلات سياق المحادثة المحلية", "kind": "write",
@@ -1267,6 +1273,18 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
                 1, 100000)}
         if arguments:
             raise ToolError("brief.outbox.clear needs no arguments")
+        return {}
+    if tool == "conversation.clear":
+        # Proposal form is empty: the model never names a count.
+        # Local review pins the exact stored-turn count into the
+        # approval payload; that normalized form is re-validated
+        # here at execution. Preferences are never touched.
+        if set(arguments) == {"expected_count"}:
+            return {"expected_count": _integer(
+                arguments.get("expected_count"), "expected_count",
+                1, 100000)}
+        if arguments:
+            raise ToolError("conversation.clear needs no arguments")
         return {}
     raise ToolError("unknown local tool", "unknown_tool")
 
@@ -2726,6 +2744,24 @@ def execute_local_tool(
             _manage_transaction=manage_transaction)
         result = {
             "cleared": cleared, "remaining": 0,
+            "live": False, "external_delivery": False,
+        }
+    elif tool == "conversation.clear":
+        # Execution requires the review-pinned count: a bare proposal
+        # never wipes a history whose size the user did not approve.
+        # The store re-checks the count under its lock inside the
+        # approval transaction, so a turn saved after the card fails
+        # closed instead of being silently deleted. The opt-in
+        # preferences themselves stay exactly as they were.
+        if "expected_count" not in args:
+            raise ToolError(
+                "conversation.clear needs review-pinned arguments",
+                "not_reviewed")
+        cleared = store.clear_conversation(
+            user_id, now, expected_count=args["expected_count"],
+            _manage_transaction=manage_transaction)
+        result = {
+            "cleared_turns": cleared, "stored_turns": 0,
             "live": False, "external_delivery": False,
         }
     elif tool in {"notification.snooze", "notification.read"}:
