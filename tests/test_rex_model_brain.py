@@ -142,3 +142,10 @@ def test_system_prompt_is_syrian_and_forbids_payment():
     from rex.model_brain import SYRIAN_SYSTEM_PROMPT
     assert "سوري" in SYRIAN_SYSTEM_PROMPT
     assert "الدفع" in SYRIAN_SYSTEM_PROMPT and "ممنوعة" in SYRIAN_SYSTEM_PROMPT
+
+
+def test_system_prompt_forbids_invented_ids_dates_and_proposes_by_title():
+    from rex.model_brain import SYRIAN_SYSTEM_PROMPT
+    assert "لا تخترع معرّفات" in SYRIAN_SYSTEM_PROMPT
+    assert "تواريخ تقويمية" in SYRIAN_SYSTEM_PROMPT
+    assert "اقترح الأداة بعنوان" in SYRIAN_SYSTEM_PROMPT
