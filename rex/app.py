@@ -338,6 +338,7 @@ class DocumentCreateIn(BaseModel):
     retention_seconds: int | None = Field(
         default=DEFAULT_FILE_RETENTION_SECONDS, ge=1, le=MAX_FILE_RETENTION_SECONDS
     )
+    confirm: bool = False
     model_config = {"extra": "forbid"}
 
 
@@ -349,6 +350,7 @@ class DocumentConvertIn(BaseModel):
     retention_seconds: int | None = Field(
         default=DEFAULT_FILE_RETENTION_SECONDS, ge=1, le=MAX_FILE_RETENTION_SECONDS
     )
+    confirm: bool = False
     model_config = {"extra": "forbid"}
 
 
@@ -391,6 +393,7 @@ class BriefScheduleIn(BaseModel):
 def _save_inert_document(
     store: Store, user_id: str, name: str, mime: str, prepared: dict[str, Any],
     now: float, retain_extracted_text: bool, retention_seconds: int | None,
+    confirm_retention: bool = False,
 ) -> dict[str, Any]:
     """Persist only validated inert content and bounded retention metadata."""
     return store.add_file(
@@ -402,6 +405,7 @@ def _save_inert_document(
             "retain_extracted_text": retain_extracted_text,
             "retention_seconds": retention_seconds,
         },
+        confirm_retention=confirm_retention,
     )
 
 
@@ -1684,6 +1688,8 @@ def create_app(
     def convert_stored_document(
         payload: DocumentConvertIn, context: AuthContext = Depends(write_user)
     ) -> dict[str, Any]:
+        if payload.retain_extracted_text and not payload.confirm:
+            raise HTTPException(status_code=409, detail="explicit retention confirmation is required")
         source = store.get_file(context.user_id, payload.file_id, clock())
         if source is None:
             raise HTTPException(status_code=404, detail="source file not found")
@@ -1695,6 +1701,7 @@ def create_app(
         row = _save_inert_document(
             store, context.user_id, converted["name"], converted["mime"], converted,
             clock(), payload.retain_extracted_text, payload.retention_seconds,
+            payload.confirm,
         )
         store.record_event(
             context.user_id, "document.converted",
@@ -1719,6 +1726,8 @@ def create_app(
     def create_inert_document(
         payload: DocumentCreateIn, context: AuthContext = Depends(write_user)
     ) -> dict[str, Any]:
+        if payload.retain_extracted_text and not payload.confirm:
+            raise HTTPException(status_code=409, detail="explicit retention confirmation is required")
         try:
             prepared = build_document(
                 payload.name, payload.content, format_name=payload.format,
@@ -1734,6 +1743,7 @@ def create_app(
         row = _save_inert_document(
             store, context.user_id, payload.name, prepared["mime"],
             prepared, clock(), payload.retain_extracted_text, payload.retention_seconds,
+            payload.confirm,
         )
         store.record_event(
             context.user_id, "document.created",
