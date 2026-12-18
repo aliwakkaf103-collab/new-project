@@ -533,6 +533,33 @@ class RexService:
             reviewed = {k: normalized[k] for k in ("minutes",)
                         if k in normalized}
             normalized = {"notification_id": row["id"], **reviewed}
+        if tool in {"longtask.pause", "longtask.resume", "longtask.cancel"}:
+            # Same gate as task/goal/notification lifecycle: resolve
+            # title/query (or verify the id) against this user's long
+            # tasks in the status the transition requires, so the
+            # approval payload carries the exact longtask_id and an
+            # ambiguous, missing, or wrong-status selector is rejected
+            # visibly instead of becoming a dead or wrong card.
+            try:
+                from .tools import (
+                    resolve_cancellable_longtask,
+                    resolve_pausable_longtask,
+                    resolve_resumable_longtask,
+                )
+
+                resolver = {
+                    "longtask.pause": resolve_pausable_longtask,
+                    "longtask.resume": resolve_resumable_longtask,
+                }.get(tool, resolve_cancellable_longtask)
+                row = resolver(self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                f"{tool} current status={row.get('status')} "
+                f"step={row.get('current_step', 0)}/"
+                f"{row.get('total_steps', 0)}"]
+            normalized = {"longtask_id": row["id"]}
         requires_approval = tool in WRITE_TOOLS
         item.update({
             "arguments": normalized,

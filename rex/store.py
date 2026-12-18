@@ -2854,9 +2854,14 @@ class Store:
         return [self._long_task_dict(row) for row in rows]
 
     def _change_long_task_status(
-        self, user_id: str, task_id: str, target: str, now: float
+        self, user_id: str, task_id: str, target: str, now: float,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor change the
+        # status inside the approval-consumption transaction, so the
+        # card and the change commit or roll back together.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
             ).fetchone()
@@ -2890,24 +2895,30 @@ class Store:
         return self._long_task_dict(updated)
 
     def start_long_task(
-        self, user_id: str, task_id: str, now: float | None = None
+        self, user_id: str, task_id: str, now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         return self._change_long_task_status(
-            user_id, task_id, "running", time.time() if now is None else now
+            user_id, task_id, "running", time.time() if now is None else now,
+            _manage_transaction=_manage_transaction,
         )
 
     def pause_long_task(
-        self, user_id: str, task_id: str, now: float | None = None
+        self, user_id: str, task_id: str, now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         return self._change_long_task_status(
-            user_id, task_id, "paused", time.time() if now is None else now
+            user_id, task_id, "paused", time.time() if now is None else now,
+            _manage_transaction=_manage_transaction,
         )
 
     def cancel_long_task(
-        self, user_id: str, task_id: str, now: float | None = None
+        self, user_id: str, task_id: str, now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         return self._change_long_task_status(
-            user_id, task_id, "cancelled", time.time() if now is None else now
+            user_id, task_id, "cancelled", time.time() if now is None else now,
+            _manage_transaction=_manage_transaction,
         )
 
     def recover_interrupted(self, now: float | None = None) -> int:

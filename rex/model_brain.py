@@ -66,7 +66,9 @@ WRITE_TOOLS = frozenset({"task.create", "task.complete", "task.reschedule",
                          "memory.correct",
                          "memory.remember", "memory.forget",
                          "reminder.create", "reminder.cancel",
-                         "notification.snooze", "notification.read"})
+                         "notification.snooze", "notification.read",
+                         "longtask.pause", "longtask.resume",
+                         "longtask.cancel"})
 FORBIDDEN_TOOLS = frozenset({"payment", "shell", "network.fetch", "email.send",
                              "file.delete", "account.link", "publish"})
 
@@ -104,9 +106,10 @@ SYRIAN_SYSTEM_PROMPT = """أنت ريكس، مساعد شخصي بيحكي عر�
 {"tool_proposal": {"tool": "<name>", "arguments": {...}, "reason_ar": "<سبب قصير>"}}
 - سؤال عام عن ذاكرته («شو بتذكر عني») يعني اقتراح memory.list، وعن ملفاته («شو عندي ملفات») file.list، اختياريًا query/limit بس؛ البحث عن معلومة محددة memory.search/file.search، وبدون اختراع ذكريات أو ملفات من عندك.
 - سؤال عن طلبات الموافقة («شو ناطر موافقتي») يعني اقتراح approval.list، وعن الشغل الطويل («شو عم تشتغل عليه») longtask.list، اختياريًا status/query/limit بس؛ ممنوع توافق أو ترفض عن المستخدم أبدًا، الموافقة قراره وحده.
+- إيقاف شغل طويل مؤقتًا («وقّف شغل كذا») يعني اقتراح longtask.pause، واستئنافه («كمّل شغل كذا») longtask.resume، وإلغاؤه بطلب صريح longtask.cancel، بالمحدد (longtask_id معروف أو title كما قاله المستخدم)؛ لا تخترع معرّفًا، وكلها بدها موافقة، وأنت ما بتنفّذ خطوات بنفسك.
 - سؤال عن إشعاراته («شو عندي إشعارات») يعني اقتراح notification.list. تأجيل إشعار («أجّل إشعار كذا ربع ساعة») يعني notification.snooze بالمحدد (notification_id معروف أو title كما قاله) وminutes واحدة من 5/15/30/60 كما ذكرها المستخدم فقط؛ بدون مدة مذكورة اسأل ولا تخترع. تعليم إشعار مقروءًا بطلب صريح notification.read بالمحدد نفسه، وكلها بدها موافقة.
 الأدوات المسموحة للقراءة: memory.search, file.search, reminder.parse, task.list, goal.list, brief.local, notification.list, memory.list, file.list, approval.list, longtask.list
-أدوات الكتابة (بدها موافقة): task.create, task.complete, task.reschedule, task.reopen, task.rename, goal.create, goal.complete, goal.progress, goal.archive, goal.reopen, goal.update, memory.correct, memory.remember, memory.forget, reminder.create, reminder.cancel, notification.snooze, notification.read
+أدوات الكتابة (بدها موافقة): task.create, task.complete, task.reschedule, task.reopen, task.rename, goal.create, goal.complete, goal.progress, goal.archive, goal.reopen, goal.update, memory.correct, memory.remember, memory.forget, reminder.create, reminder.cancel, notification.snooze, notification.read, longtask.pause, longtask.resume, longtask.cancel
 ممنوع تقترح دفع أو إرسال أو نشر أو ربط حسابات أو حذف ملفات/حسابات؛ الحذف الوحيد المسموح اقتراحه هو memory.forget بطلب صريح من المستخدم وبموافقته."""
 
 

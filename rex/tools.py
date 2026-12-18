@@ -34,6 +34,7 @@ WRITE_TOOLS = {
     "goal.reopen", "goal.update", "memory.correct",
     "memory.remember", "memory.forget",
     "notification.snooze", "notification.read",
+    "longtask.pause", "longtask.resume", "longtask.cancel",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -152,6 +153,18 @@ TOOL_DEFINITIONS = {
         "title": "تعليم إشعار مقروءًا", "kind": "write",
         "description": "تعليم إشعار غير مقروء ومملوك مقروءًا بعد موافقة تطابق الحمولة تماماً؛ لا حذف.",
     },
+    "longtask.pause": {
+        "title": "إيقاف مهمة طويلة مؤقتًا", "kind": "write",
+        "description": "إيقاف مهمة طويلة جارية ومملوكة مؤقتًا بعد موافقة تطابق الحمولة تماماً؛ لا حذف ولا تنفيذ خطوات.",
+    },
+    "longtask.resume": {
+        "title": "استئناف مهمة طويلة", "kind": "write",
+        "description": "استئناف مهمة طويلة معلّقة أو موقوفة أو منقطعة ومملوكة بعد موافقة تطابق الحمولة تماماً؛ الحالة فقط، لا تنفيذ خطوات من النموذج.",
+    },
+    "longtask.cancel": {
+        "title": "إلغاء مهمة طويلة", "kind": "write",
+        "description": "إلغاء مهمة طويلة غير منجزة ومملوكة بعد موافقة تطابق الحمولة تماماً؛ لا حذف.",
+    },
 }
 
 
@@ -226,6 +239,24 @@ def _notification_selector(tool: str, arguments: dict[str, Any]) -> dict[str, An
     if keys == {"query"}:
         return {"query": _string(arguments.get("query"), "query", 500)}
     raise ToolError(f"{tool} needs exactly one of notification_id, title, query")
+
+
+def _longtask_selector(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one selector: known longtask_id, or title/query.
+
+    Same discipline as task/goal/notification selectors: never an
+    invented id; the title as the user said it resolves locally to one
+    owned long task in an eligible status before any approval card.
+    """
+    keys = set(arguments)
+    if keys == {"longtask_id"}:
+        return {"longtask_id": _string(
+            arguments.get("longtask_id"), "longtask_id", 180)}
+    if keys == {"title"}:
+        return {"title": _string(arguments.get("title"), "title", 500)}
+    if keys == {"query"}:
+        return {"query": _string(arguments.get("query"), "query", 500)}
+    raise ToolError(f"{tool} needs exactly one of longtask_id, title, query")
 
 
 def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
@@ -550,6 +581,8 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         return {**selector, "minutes": minutes}
     if tool == "notification.read":
         return _notification_selector(tool, arguments)
+    if tool in {"longtask.pause", "longtask.resume", "longtask.cancel"}:
+        return _longtask_selector(tool, arguments)
     raise ToolError("unknown local tool", "unknown_tool")
 
 
@@ -714,6 +747,58 @@ def resolve_unread_notification(store: Store, user_id: str,
                                 selector: dict[str, Any]) -> dict[str, Any]:
     """Exactly one unread owned notification (read), fail closed."""
     return _resolve_notification(store, user_id, selector, {"unread"}, "unread")
+
+
+def _resolve_longtask(store: Store, user_id: str,
+                      selector: dict[str, Any], statuses: set[str],
+                      label: str) -> dict[str, Any]:
+    """Exactly one owned long task in ``statuses``, fail closed."""
+    longtask_id = selector.get("longtask_id")
+    if longtask_id:
+        row = store.get_long_task(user_id, longtask_id)
+        if row is None:
+            raise ToolError("long task not found for this user", "not_found")
+        if row.get("status") not in statuses:
+            raise ToolError(f"long task is not {label}", "invalid_state")
+        return row
+    wanted = normalise_text(selector.get("title") or selector.get("query") or "")
+    if not wanted:
+        raise ToolError("long task selector is empty")
+    rows = [r for r in store.list_long_tasks(user_id)
+            if r.get("status") in statuses]
+    exact = [r for r in rows if normalise_text(r.get("title", "")) == wanted]
+    matches = exact or [
+        r for r in rows if wanted in normalise_text(r.get("title", ""))]
+    if len(matches) != 1:
+        raise ToolError(
+            f"long task selector matched {len(matches)} {label} long tasks",
+            "ambiguous_longtask" if matches else "not_found",
+        )
+    return matches[0]
+
+
+def resolve_pausable_longtask(store: Store, user_id: str,
+                              selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one running owned long task (pause), fail closed."""
+    return _resolve_longtask(store, user_id, selector, {"running"}, "running")
+
+
+def resolve_resumable_longtask(store: Store, user_id: str,
+                               selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one pending/paused/interrupted owned long task (resume)."""
+    return _resolve_longtask(
+        store, user_id, selector,
+        {"pending", "paused", "interrupted"},
+        "pending, paused or interrupted")
+
+
+def resolve_cancellable_longtask(store: Store, user_id: str,
+                                 selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one not-completed/cancelled owned long task (cancel)."""
+    return _resolve_longtask(
+        store, user_id, selector,
+        {"pending", "running", "paused", "interrupted"},
+        "cancellable")
 
 
 def execute_local_tool(
@@ -1097,6 +1182,35 @@ def execute_local_tool(
             "status": updated["status"], "due_at": updated["due_at"],
             "snoozed_until": updated.get("snoozed_until"),
         }
+    elif tool in {"longtask.pause", "longtask.resume", "longtask.cancel"}:
+        # Re-resolve at execution: state may have changed after the
+        # approval card, and a stale transition must fail closed.
+        # Status only -- the model never advances or runs steps here.
+        if tool == "longtask.pause":
+            row = resolve_pausable_longtask(store, user_id, args)
+            updated = store.pause_long_task(
+                user_id, row["id"], now=now,
+                _manage_transaction=manage_transaction,
+            )
+        elif tool == "longtask.resume":
+            row = resolve_resumable_longtask(store, user_id, args)
+            updated = store.start_long_task(
+                user_id, row["id"], now=now,
+                _manage_transaction=manage_transaction,
+            )
+        else:
+            row = resolve_cancellable_longtask(store, user_id, args)
+            updated = store.cancel_long_task(
+                user_id, row["id"], now=now,
+                _manage_transaction=manage_transaction,
+            )
+        result = {
+            "id": updated["id"], "title": updated["title"],
+            "status": updated["status"],
+            "current_step": updated.get("current_step", 0),
+            "total_steps": updated.get("total_steps", 0),
+            "progress": updated.get("progress", 0),
+        }
     elif tool == "memory.correct":
         # patch_memory fails closed when the key does not exist, so a
         # correction can never silently create a new memory; prior value
@@ -1124,7 +1238,9 @@ __all__ = [
     "OPEN_TASK_STATUSES", "READ_ONLY_TOOLS", "TOOL_DEFINITIONS",
     "WRITE_TOOLS", "ToolError", "execute_local_tool", "normalize_tool_call",
     "resolve_active_goal", "resolve_archivable_goal",
-    "resolve_open_task", "resolve_reopenable_goal",
+    "resolve_cancellable_longtask", "resolve_open_task",
+    "resolve_pausable_longtask", "resolve_reopenable_goal",
+    "resolve_resumable_longtask",
     "resolve_reopenable_task", "resolve_snoozable_notification",
     "resolve_unread_notification", "tool_catalog",
 ]
