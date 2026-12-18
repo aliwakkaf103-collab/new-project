@@ -1,0 +1,216 @@
+"""Allowlisted, owner-scoped local tools for Rex V1.
+
+The tool boundary deliberately excludes shell commands, network clients, arbitrary
+paths, and provider calls. Read-only tools may be used by durable long-task steps;
+write tools require an exact-payload approval before they can mutate local state.
+"""
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from .scheduling import DEFAULT_TIMEZONE
+from .service import RexService, parse_datetime, parse_reminder
+from .store import (
+    MAX_REPEAT_MINUTES,
+    MAX_TOOL_RESULT_BYTES,
+    Store,
+    StoreError,
+    canonical_json,
+    sha256,
+)
+
+READ_ONLY_TOOLS = {"memory.search", "file.search", "reminder.parse"}
+WRITE_TOOLS = {"task.create", "goal.complete"}
+TOOL_DEFINITIONS = {
+    "memory.search": {
+        "title": "البحث في الذاكرة", "kind": "read",
+        "description": "قراءة نتائج الذاكرة المملوكة للمستخدم فقط.",
+    },
+    "file.search": {
+        "title": "البحث في الملفات", "kind": "read",
+        "description": "بحث موثق داخل ملفات المستخدم المملوكة فقط.",
+    },
+    "reminder.parse": {
+        "title": "قراءة وقت تذكير", "kind": "read",
+        "description": "تحليل محلي محدد لوقت التذكير دون إنشاء مهمة.",
+    },
+    "task.create": {
+        "title": "إنشاء مهمة محلية", "kind": "write",
+        "description": "إنشاء مهمة SQLite بعد موافقة تطابق الحمولة تماماً.",
+    },
+    "goal.complete": {
+        "title": "إكمال هدف محلي", "kind": "write",
+        "description": "إكمال هدف مملوك بعد موافقة تطابق الحمولة تماماً.",
+    },
+}
+
+
+class ToolError(StoreError):
+    def __init__(self, message: str, code: str = "invalid_tool"):
+        super().__init__(message)
+        self.code = code
+
+
+def _string(value: Any, key: str, maximum: int, *, required: bool = True) -> str | None:
+    if value is None and not required:
+        return None
+    if not isinstance(value, str) or (required and not value.strip()) or len(value) > maximum:
+        raise ToolError(f"invalid tool field: {key}")
+    return value.strip() if required else value
+
+
+def _integer(value: Any, key: str, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+        raise ToolError(f"invalid tool field: {key}")
+    return value
+
+
+def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
+    if not isinstance(arguments, dict):
+        raise ToolError("tool arguments must be an object")
+    if tool == "memory.search":
+        allowed = {"query"}
+        if set(arguments) != allowed:
+            raise ToolError("memory.search needs only query")
+        return {"query": _string(arguments.get("query"), "query", 200)}
+    if tool == "file.search":
+        allowed = {"query", "file_id"}
+        if not set(arguments) <= allowed or "query" not in arguments:
+            raise ToolError("invalid file.search arguments")
+        return {
+            "query": _string(arguments.get("query"), "query", 200),
+            "file_id": _string(arguments.get("file_id"), "file_id", 180, required=False),
+        }
+    if tool == "reminder.parse":
+        if set(arguments) != {"text"}:
+            raise ToolError("reminder.parse needs only text")
+        return {"text": _string(arguments.get("text"), "text", 4000)}
+    if tool == "task.create":
+        allowed = {
+            "title", "due_at", "repeat_minutes", "recurrence", "timezone",
+            "list_name", "priority", "position", "idempotency_key",
+        }
+        if not set(arguments) <= allowed or not {"title", "due_at"} <= set(arguments):
+            raise ToolError("invalid task.create arguments")
+        due_at = arguments.get("due_at")
+        if isinstance(due_at, bool) or not isinstance(due_at, (str, int, float)):
+            raise ToolError("invalid task due_at")
+        parsed_due = parse_datetime(due_at, now)
+        if not math.isfinite(parsed_due):
+            raise ToolError("invalid task due_at")
+        repeat = _integer(arguments.get("repeat_minutes", 0), "repeat_minutes", 0, MAX_REPEAT_MINUTES)
+        recurrence = arguments.get("recurrence")
+        if recurrence is not None and (not isinstance(recurrence, str) or len(recurrence) > 30):
+            raise ToolError("invalid recurrence")
+        timezone_name = _string(arguments.get("timezone", DEFAULT_TIMEZONE), "timezone", 100)
+        list_name = _string(arguments.get("list_name", "personal"), "list_name", 80)
+        priority = _integer(arguments.get("priority", 0), "priority", -100, 100)
+        position = arguments.get("position")
+        if position is not None:
+            position = _integer(position, "position", 0, 1_000_000)
+        idempotency_key = arguments.get("idempotency_key")
+        if idempotency_key is not None:
+            idempotency_key = _string(idempotency_key, "idempotency_key", 200)
+        return {
+            "title": _string(arguments.get("title"), "title", 500),
+            "due_at": parsed_due,
+            "repeat_minutes": repeat,
+            "recurrence": recurrence,
+            "timezone": timezone_name,
+            "list_name": list_name,
+            "priority": priority,
+            "position": position,
+            "idempotency_key": idempotency_key,
+        }
+    if tool == "goal.complete":
+        if set(arguments) != {"goal_id"}:
+            raise ToolError("goal.complete needs only goal_id")
+        return {"goal_id": _string(arguments.get("goal_id"), "goal_id", 180)}
+    raise ToolError("unknown local tool", "unknown_tool")
+
+
+def normalize_tool_call(tool: Any, arguments: Any, now: float) -> tuple[str, dict[str, Any]]:
+    if not isinstance(tool, str) or tool not in TOOL_DEFINITIONS:
+        raise ToolError("unknown local tool", "unknown_tool")
+    return tool, _arguments(tool, arguments, now)
+
+
+def tool_catalog() -> list[dict[str, Any]]:
+    return [
+        {"id": key, **value, "live": False, "external_action": False}
+        for key, value in TOOL_DEFINITIONS.items()
+    ]
+
+
+def execute_local_tool(
+    store: Store,
+    user_id: str,
+    tool: str,
+    arguments: dict[str, Any],
+    now: float,
+    *,
+    manage_transaction: bool = True,
+) -> dict[str, Any]:
+    """Execute one validated local tool; write callers control the outer transaction."""
+    tool, args = normalize_tool_call(tool, arguments, now)
+    if tool == "memory.search":
+        rows = store.list_memories(user_id, query=args["query"])[:20]
+        result: Any = {
+            "items": [
+                {
+                    "memory_key": row["memory_key"], "value": row["value"],
+                    "category": row["category"], "updated_at": row["updated_at"],
+                }
+                for row in rows
+            ],
+            "citation_scope": "owner_only",
+        }
+    elif tool == "file.search":
+        rows = RexService(store, clock=lambda: now).search(
+            user_id, args["query"], file_id=args["file_id"]
+        )[:20]
+        result = {"items": rows, "citation_scope": "owner_only"}
+    elif tool == "reminder.parse":
+        result = {"reminder": parse_reminder(args["text"], now)}
+    elif tool == "task.create":
+        idempotency_key = args["idempotency_key"] or "tool-" + sha256(
+            canonical_json({"user_id": user_id, "tool": tool, "arguments": args})
+        )[:40]
+        result = store.create_task(
+            user_id,
+            args["title"],
+            args["due_at"],
+            args["repeat_minutes"],
+            now=now,
+            recurrence=args["recurrence"],
+            timezone_name=args["timezone"],
+            list_name=args["list_name"],
+            priority=args["priority"],
+            position=args["position"],
+            idempotency_key=idempotency_key,
+            _manage_transaction=manage_transaction,
+        )
+    elif tool == "goal.complete":
+        result = store.complete_goal(
+            user_id, args["goal_id"], now, _manage_transaction=manage_transaction
+        )
+    else:  # pragma: no cover - normalized catalog prevents this branch
+        raise ToolError("unknown local tool", "unknown_tool")
+    envelope = {
+        "tool": tool,
+        "mode": "local",
+        "live": False,
+        "data_only": True,
+        "external_action": False,
+        "result": result,
+    }
+    if len(canonical_json(envelope).encode("utf-8")) > MAX_TOOL_RESULT_BYTES:
+        raise ToolError("local tool result exceeds the safety bound", "result_too_large")
+    return envelope
+
+
+__all__ = [
+    "READ_ONLY_TOOLS", "TOOL_DEFINITIONS", "WRITE_TOOLS", "ToolError",
+    "execute_local_tool", "normalize_tool_call", "tool_catalog",
+]

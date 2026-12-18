@@ -54,6 +54,19 @@ Acceptance focus: an integrated personal workflow rather than isolated goal stor
 
 Evidence: the complete Rex suite passed **91 tests in 13.72s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed. The full repository run reached **1473 passed, 10 skipped, 16 deselected, 3 failed in 167.97s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-goals-final.log`. This is a partial V1-A milestone, not a claim of complete product parity.
 
+## Completed batch: safe local tools and durable read-only tool steps
+
+Implemented and tested together:
+
+1. An allowlisted tool catalog with bounded owner-scoped memory search, cited file search, reminder parsing, and approval-gated local task/goal writes. No shell, network, arbitrary-path, or provider tool is exposed.
+2. Exact-payload tool approvals with expiry, single-use consumption, payload-change invalidation, transactional rollback on failure, and idempotent pending-card reuse. Existing non-tool approval cards remain simulations.
+3. Optional read-only tool attachments on long-task steps. Tool results and progress commit with the existing effect ledger, preserving pause/resume, restart recovery, and no-duplicate behavior.
+4. Tool attachments/results in validated backup/restore, including file-ID and citation remapping, non-read-only tool rejection, and a 100 KB result bound. The RTL UI includes a tool console and optional read-only tool attachment controls.
+
+Acceptance focus: safe local tools are integrated with the existing personal data, approvals, audit, long-running tasks, and backup rather than presented as an isolated demo.
+
+Evidence: the complete Rex suite passed **97 tests in 14.59s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1479 passed, 10 skipped, 16 deselected, 3 failed in 166.86s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-tools-final.log`. This remains a partial V1-A milestone, not a claim of complete product parity or a live model/integration.
+
 ## Remaining V1-A batches
 
 ### B — Memory, provenance, and deletion (partial)

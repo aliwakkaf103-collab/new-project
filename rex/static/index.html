@@ -176,15 +176,35 @@
 
         <section class="card long-task-card" aria-labelledby="long-task-title">
           <div class="card-heading"><h3 id="long-task-title">المهام الطويلة</h3><span class="tag">persistent simulation</span></div>
-          <p class="hint">خطوات نصية محلية فقط. تبقى الحالة بعد إعادة التشغيل، ولا تتكرر الخطوة المقيدة.</p>
+          <p class="hint">الخطوات النصية محاكاة صراحة. أدوات القراءة المسموحة تنفذ محلياً، وتبقى الحالة والنتائج بعد إعادة التشغيل دون تكرار الخطوة المقيدة.</p>
           <form id="long-task-form" class="stack compact">
             <label>عنوان المهمة <input name="title" required maxlength="200" placeholder="تجهيز تقرير تجريبي"></label>
             <label>الخطوات (سطر لكل خطوة) <textarea name="steps" rows="4" required>تحضير البيانات
 تنفيذ خطوة محاكاة
 مراجعة النتيجة</textarea></label>
+            <details class="audit-details">
+              <summary>إضافة أداة قراءة لخطوة (اختياري)</summary>
+              <div class="stack compact tool-step-fields">
+                <label>رقم الخطوة (يبدأ من 0) <input name="tool_step" type="number" min="0" value="0"></label>
+                <label>الأداة <select name="tool_name"><option value="">بدون أداة</option><option value="memory.search">البحث في الذاكرة</option><option value="file.search">البحث في الملفات</option><option value="reminder.parse">قراءة وقت تذكير</option></select></label>
+                <label>معاملات الأداة JSON <textarea name="tool_arguments" rows="3">{&quot;query&quot;:&quot;اللغة&quot;}</textarea></label>
+              </div>
+            </details>
             <button type="submit" class="secondary">إنشاء المهمة الطويلة</button>
           </form>
           <div id="long-task-list" class="item-list"></div>
+        </section>
+
+        <section class="card" aria-labelledby="tools-title">
+          <div class="card-heading"><h3 id="tools-title">أدوات محلية محدودة</h3><span class="tag">allowlist</span></div>
+          <p class="hint">القراءة محلية فورية. إنشاء مهمة أو إكمال هدف يحتاج موافقة تطابق الحمولة؛ لا توجد أوامر shell أو شبكة.</p>
+          <form id="tool-form" class="stack compact">
+            <label>الأداة <select name="tool"><option value="memory.search">البحث في الذاكرة</option><option value="file.search">البحث في الملفات</option><option value="reminder.parse">قراءة وقت تذكير</option><option value="task.create">إنشاء مهمة محلية</option><option value="goal.complete">إكمال هدف محلي</option></select></label>
+            <label>المعاملات JSON <textarea name="arguments" rows="4" required>{&quot;query&quot;:&quot;اللغة&quot;}</textarea></label>
+            <input id="tool-approval-id" name="approval_id" type="hidden">
+            <button type="submit" class="secondary">تنفيذ الأداة</button>
+          </form>
+          <div id="tool-output" class="briefing-output" aria-live="polite"></div>
         </section>
 
         <section class="card" aria-labelledby="approval-title">
@@ -223,7 +243,7 @@
 
         <section class="card" aria-labelledby="backup-title">
           <div class="card-heading"><h3 id="backup-title">النسخ الاحتياطي والاستعادة</h3><span class="tag">open JSON</span></div>
-          <p class="hint">التصدير يشمل الذاكرة والمهام والإشعارات وسجل التأجيل وبطاقات الموافقة، ولا يشمل كلمة المرور أو جلسات الدخول.</p>
+          <p class="hint">التصدير يشمل الذاكرة والأهداف والمهام والأدوات المحلية والملفات والإشعارات والموافقات، ولا يشمل كلمة المرور أو جلسات الدخول. النسخة JSON غير مشفرة.</p>
           <div class="button-row">
             <a class="button secondary" href="./api/export" download>تصدير JSON</a>
             <button id="refresh-button" class="text-button" type="button">تحديث البيانات</button>

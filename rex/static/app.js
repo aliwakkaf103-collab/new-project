@@ -452,7 +452,10 @@ async function loadLongTasks() {
   const data = await api("/api/long-tasks");
   const list = $("#long-task-list");
   if (!data.items.length) return emptyList(list, "لا توجد مهام طويلة.");
-  list.replaceChildren(...data.items.map((row) => {
+  const toolResponses = await Promise.all(data.items.map((row) =>
+    api(`/api/long-tasks/${encodeURIComponent(row.id)}/tools`)
+  ));
+  list.replaceChildren(...data.items.map((row, index) => {
     const card = element("div", "item");
     const top = element("div", "item-top");
     top.append(element("span", "item-title", row.title));
@@ -462,7 +465,7 @@ async function loadLongTasks() {
         method: "POST", body: {},
       });
       if (action === "advance") {
-        toast(result.applied ? "تمت خطوة محاكاة واحدة" : "تمت استعادة خطوة مسجلة مسبقاً");
+        toast(result.tool ? "تم تنفيذ أداة قراءة محلية" : result.applied ? "تمت خطوة محاكاة واحدة" : "تمت استعادة خطوة مسجلة مسبقاً");
       }
       await Promise.all([loadLongTasks(), loadAudit()]);
     };
@@ -483,6 +486,20 @@ async function loadLongTasks() {
     card.append(element("div", "item-meta", `الحالة: ${row.status} · التقدم: ${row.current_step}/${row.total_steps}`));
     const nextStep = row.steps[row.current_step];
     if (nextStep) card.append(element("div", "item-meta", `الخطوة التالية: ${nextStep}`));
+    const tools = toolResponses[index].items;
+    if (tools.length) {
+      const details = element("details", "occurrence-details");
+      details.append(element("summary", "", `أدوات القراءة (${tools.length})`));
+      tools.forEach((tool) => {
+        details.append(element("div", "item-meta", `الخطوة ${tool.step_index + 1}: ${tool.tool} · ${tool.status}`));
+        if (tool.result) {
+          const output = element("pre", "item-meta", JSON.stringify(tool.result, null, 2));
+          output.style.whiteSpace = "pre-wrap";
+          details.append(output);
+        }
+      });
+      card.append(details);
+    }
     return card;
   }));
 }
@@ -727,12 +744,53 @@ function bindForms() {
     const form = event.currentTarget;
     const values = formValues(form);
     const steps = values.steps.split("\n").map((step) => step.trim()).filter(Boolean);
+    let toolArguments = null;
+    const toolStep = Number(values.tool_step || 0);
+    if (values.tool_name) {
+      try { toolArguments = JSON.parse(values.tool_arguments || "{}"); } catch { return toast("معاملات الأداة JSON غير صحيحة", true); }
+      if (!toolArguments || Array.isArray(toolArguments) || typeof toolArguments !== "object") return toast("معاملات الأداة يجب أن تكون كائناً", true);
+      if (!Number.isInteger(toolStep) || toolStep < 0 || toolStep >= steps.length) return toast("رقم خطوة الأداة غير صحيح", true);
+    }
     try {
-      await api("/api/long-tasks", { method: "POST", body: { title: values.title, steps } });
+      const created = await api("/api/long-tasks", { method: "POST", body: { title: values.title, steps } });
+      if (values.tool_name) {
+        await api(`/api/long-tasks/${encodeURIComponent(created.item.id)}/tools`, { method: "POST", body: {
+          step_index: toolStep, tool: values.tool_name, arguments: toolArguments,
+        } });
+      }
       form.reset();
       $("#long-task-form [name=steps]").value = "تحضير البيانات\nتنفيذ خطوة محاكاة\nمراجعة النتيجة";
+      $("#long-task-form [name=tool_step]").value = "0";
+      $("#long-task-form [name=tool_name]").value = "";
+      $("#long-task-form [name=tool_arguments]").value = '{"query":"اللغة"}';
       await Promise.all([loadLongTasks(), loadAudit()]);
-      toast("تمت إضافة المهمة الطويلة");
+      toast("تمت إضافة المهمة الطويلة" + (values.tool_name ? " وأداة القراءة" : ""));
+    } catch (error) { toast(error.message, true); }
+  });
+
+  $("#tool-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const values = formValues(form);
+    let args;
+    try { args = JSON.parse(values.arguments); } catch { return toast("معاملات الأداة JSON غير صحيحة", true); }
+    if (!args || Array.isArray(args) || typeof args !== "object") return toast("معاملات الأداة يجب أن تكون كائناً", true);
+    try {
+      const data = await api("/api/tools/execute", { method: "POST", body: {
+        tool: values.tool, arguments: args, approval_id: values.approval_id || null,
+      } });
+      const output = $("#tool-output");
+      output.replaceChildren(element("pre", "item", JSON.stringify(data, null, 2)));
+      $("#tool-output pre").style.whiteSpace = "pre-wrap";
+      if (data.approval_required) {
+        $("#tool-approval-id").value = data.approval.id;
+        await loadApprovals();
+        toast("تم إنشاء بطاقة موافقة؛ اعتمدها ثم أعد تنفيذ الأداة");
+      } else {
+        $("#tool-approval-id").value = "";
+        await Promise.all([loadTasks(), loadGoals(), loadApprovals(), loadAudit()]);
+        toast("تم تنفيذ الأداة محلياً");
+      }
     } catch (error) { toast(error.message, true); }
   });
 

@@ -47,6 +47,13 @@ from .store import (
     StoreError,
     TaskError,
 )
+from .tools import (
+    READ_ONLY_TOOLS,
+    ToolError,
+    execute_local_tool,
+    normalize_tool_call,
+    tool_catalog,
+)
 
 COOKIE = "rex_session"
 STATIC_DIR = Path(__file__).parent / "static"
@@ -135,6 +142,18 @@ class GoalPatch(BaseModel):
 class LongTaskIn(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     steps: list[str]
+
+
+class LongTaskToolIn(BaseModel):
+    step_index: int = Field(ge=0)
+    tool: str = Field(min_length=1, max_length=60)
+    arguments: dict[str, Any]
+
+
+class ToolExecuteIn(BaseModel):
+    tool: str = Field(min_length=1, max_length=60)
+    arguments: dict[str, Any]
+    approval_id: str | None = Field(default=None, min_length=1, max_length=180)
 
 
 class SnoozeIn(BaseModel):
@@ -257,6 +276,11 @@ def create_app(
     @app.exception_handler(ApprovalError)
     async def approval_error(_request: Request, exc: ApprovalError) -> JSONResponse:
         return _json_error(409, str(exc), exc.code)
+
+    @app.exception_handler(ToolError)
+    async def tool_error(_request: Request, exc: ToolError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else 400
+        return _json_error(status, str(exc), exc.code)
 
     @app.exception_handler(LongTaskError)
     async def long_task_error(_request: Request, exc: LongTaskError) -> JSONResponse:
@@ -719,6 +743,74 @@ def create_app(
         if not store.delete_goal(context.user_id, goal_id, clock()):
             raise HTTPException(status_code=404, detail="goal not found")
         return {"ok": True, "deleted": True}
+
+    @router.get("/api/tools")
+    def tools(_context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {"items": tool_catalog(), "live": False, "external_action": False}
+
+    @router.post("/api/tools/execute")
+    def execute_tool(
+        payload: ToolExecuteIn, context: AuthContext = Depends(write_user)
+    ) -> Response:
+        now = clock()
+        tool, arguments = normalize_tool_call(payload.tool, payload.arguments, now)
+        approval_payload = {"tool": tool, "arguments": arguments}
+        if tool in READ_ONLY_TOOLS:
+            result = execute_local_tool(store, context.user_id, tool, arguments, now)
+            store.record_event(context.user_id, "tool.executed", {"tool": tool}, now)
+            return JSONResponse(result)
+        if payload.approval_id is None:
+            action = f"local_tool:{tool}"
+            approval = next(
+                (
+                    row for row in store.list_approvals(context.user_id)
+                    if row["action"] == action and row["payload"] == approval_payload
+                    and row["status"] == "pending" and row["expires_at"] > now
+                ),
+                None,
+            )
+            if approval is None:
+                approval = store.create_approval(context.user_id, action, approval_payload, now)
+            return JSONResponse(
+                status_code=202,
+                content={
+                    "approval_required": True,
+                    "approval": approval,
+                    "live": False,
+                    "external_action": False,
+                },
+            )
+
+        def run_tool(action: str, approved_payload: dict[str, Any]) -> dict[str, Any]:
+            del action
+            return execute_local_tool(
+                store, context.user_id, tool, approved_payload["arguments"], now,
+                manage_transaction=False,
+            )
+
+        result = store.execute_approval(
+            context.user_id, payload.approval_id, approval_payload, now, executor=run_tool
+        )
+        store.record_event(context.user_id, "tool.executed", {"tool": tool}, now)
+        return JSONResponse(result)
+
+    @router.get("/api/long-tasks/{task_id}/tools")
+    def long_task_tools(
+        task_id: str, context: AuthContext = Depends(current_user)
+    ) -> dict[str, Any]:
+        return {"items": store.list_long_task_tools(context.user_id, task_id), "live": False}
+
+    @router.post("/api/long-tasks/{task_id}/tools", status_code=201)
+    def attach_long_task_tool(
+        task_id: str, payload: LongTaskToolIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            "item": store.attach_long_task_tool(
+                context.user_id, task_id, payload.step_index, payload.tool,
+                payload.arguments, clock(),
+            ),
+            "live": False,
+        }
 
     @router.get("/api/long-tasks")
     def long_tasks(context: AuthContext = Depends(current_user)) -> dict[str, Any]:

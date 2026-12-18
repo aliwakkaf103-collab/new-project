@@ -16,8 +16,9 @@ import sqlite3
 import threading
 import time
 import unicodedata
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .scheduling import (
     DEFAULT_TIMEZONE,
@@ -40,6 +41,7 @@ SNOOZE_OPTIONS = (5, 15, 30, 60)
 MAX_FILES_PER_USER = 1000
 MAX_USER_FILE_BYTES = 50 * 1024 * 1024
 MAX_GOALS_PER_USER = 1000
+MAX_TOOL_RESULT_BYTES = 100_000
 
 
 class StoreError(ValueError):
@@ -318,6 +320,20 @@ class Store:
                     created_at REAL NOT NULL,
                     PRIMARY KEY(task_id, step_index)
                 );
+                CREATE TABLE IF NOT EXISTS long_task_tools(
+                    task_id TEXT NOT NULL REFERENCES long_tasks(id) ON DELETE CASCADE,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    step_index INTEGER NOT NULL,
+                    tool TEXT NOT NULL,
+                    arguments TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    result TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY(task_id, step_index)
+                );
+                CREATE INDEX IF NOT EXISTS long_task_tools_user
+                    ON long_task_tools(user_id, task_id, step_index);
                 CREATE TABLE IF NOT EXISTS notifications(
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1145,6 +1161,7 @@ class Store:
         priority: int = 0,
         position: int | None = None,
         idempotency_key: str | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
         title = title.strip()
@@ -1166,7 +1183,8 @@ class Store:
         repeat, recurrence, timezone_name, anchor = self._recurrence_values(
             due_at, repeat_minutes, recurrence, timezone_name
         )
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             if idempotency_key:
                 existing_meta = self.db.execute(
                     """
@@ -1509,6 +1527,24 @@ class Store:
         if not separator:
             return key
         return f"{task_id_map.get(prefix, prefix)}:{suffix}"
+
+    @classmethod
+    def _remap_file_tool_value(cls, value: Any, file_id_map: dict[str, str]) -> Any:
+        """Remap file references embedded in read-only tool arguments/results."""
+        if isinstance(value, list):
+            return [cls._remap_file_tool_value(item, file_id_map) for item in value]
+        if not isinstance(value, dict):
+            return value
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            if key == "file_id" and isinstance(item, str):
+                item = file_id_map.get(item, item)
+            elif key == "id" and value.get("source") == "file" and isinstance(item, str):
+                item = file_id_map.get(item, item)
+            else:
+                item = cls._remap_file_tool_value(item, file_id_map)
+            result[key] = item
+        return result
 
     @classmethod
     def _remap_snapshot(
@@ -2674,6 +2710,78 @@ class Store:
                 )
             return len(rows)
 
+    @staticmethod
+    def _long_task_tool_dict(row: sqlite3.Row) -> dict[str, Any]:
+        result = dict(row)
+        result["arguments"] = json.loads(result["arguments"])
+        result["result"] = json.loads(result["result"]) if result["result"] else None
+        return result
+
+    def list_long_task_tools(self, user_id: str, task_id: str) -> list[dict[str, Any]]:
+        with self.lock:
+            if self.get_long_task(user_id, task_id) is None:
+                raise LongTaskError("long task not found", "not_found")
+            rows = self.db.execute(
+                "SELECT * FROM long_task_tools WHERE user_id=? AND task_id=? ORDER BY step_index",
+                (user_id, task_id),
+            ).fetchall()
+        return [self._long_task_tool_dict(row) for row in rows]
+
+    def attach_long_task_tool(
+        self, user_id: str, task_id: str, step_index: int, tool: str,
+        arguments: dict[str, Any], now: float | None = None,
+    ) -> dict[str, Any]:
+        """Attach a read-only tool to one not-yet-run long-task step."""
+        from .tools import READ_ONLY_TOOLS, normalize_tool_call
+
+        now = time.time() if now is None else now
+        if isinstance(step_index, bool) or not isinstance(step_index, int):
+            raise LongTaskError("invalid long-task step")
+        if tool not in READ_ONLY_TOOLS:
+            raise LongTaskError("long tasks allow read-only tools only", "approval_required")
+        tool, arguments = normalize_tool_call(tool, arguments, now)
+        with self.lock, self.db:
+            row = self.db.execute(
+                "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
+            ).fetchone()
+            if row is None:
+                raise LongTaskError("long task not found", "not_found")
+            steps = json.loads(row["steps"])
+            if not 0 <= step_index < len(steps) or row["status"] in {"completed", "cancelled"}:
+                raise LongTaskError("invalid long-task step", "invalid_state")
+            if step_index < int(row["current_step"]):
+                raise LongTaskError("step already ran", "invalid_state")
+            if step_index >= int(row["current_step"]):
+                effect = self.db.execute(
+                    "SELECT 1 FROM long_task_effects WHERE task_id=? AND step_index=?",
+                    (task_id, step_index),
+                ).fetchone()
+                if effect is not None:
+                    raise LongTaskError("step already has an effect", "invalid_state")
+            existing = self.db.execute(
+                "SELECT 1 FROM long_task_tools WHERE task_id=? AND step_index=?",
+                (task_id, step_index),
+            ).fetchone()
+            if existing is not None:
+                raise LongTaskError("step already has a tool", "invalid_state")
+            self.db.execute(
+                """
+                INSERT INTO long_task_tools(
+                    task_id,user_id,step_index,tool,arguments,status,result,created_at,updated_at
+                ) VALUES(?,?,?,?,?,'pending',NULL,?,?)
+                """,
+                (task_id, user_id, step_index, tool, canonical_json(arguments), now, now),
+            )
+            self._audit_locked(
+                user_id, "long_task.tool_attached",
+                {"long_task_id": task_id, "step_index": step_index, "tool": tool}, now,
+            )
+            attached = self.db.execute(
+                "SELECT * FROM long_task_tools WHERE task_id=? AND step_index=?",
+                (task_id, step_index),
+            ).fetchone()
+        return self._long_task_tool_dict(attached)
+
     def advance_long_task(
         self, user_id: str, task_id: str, now: float | None = None
     ) -> dict[str, Any]:
@@ -2717,6 +2825,30 @@ class Store:
                         "live": False,
                         "executed": False,
                     }
+                tool_row = self.db.execute(
+                    "SELECT * FROM long_task_tools WHERE task_id=? AND step_index=?",
+                    (task_id, index),
+                ).fetchone()
+                tool_result: dict[str, Any] | None = None
+                if tool_row is not None:
+                    from .tools import READ_ONLY_TOOLS, execute_local_tool
+
+                    if tool_row["tool"] not in READ_ONLY_TOOLS:
+                        raise LongTaskError(
+                            "write tools require the explicit approval endpoint", "approval_required"
+                        )
+                    tool_result = execute_local_tool(
+                        self, user_id, tool_row["tool"], json.loads(tool_row["arguments"]), now
+                    )
+                    self.db.execute(
+                        """
+                        UPDATE long_task_tools SET status='completed',result=?,updated_at=?
+                        WHERE task_id=? AND step_index=? AND user_id=?
+                        """,
+                        (
+                            canonical_json(tool_result), now, task_id, index, user_id,
+                        ),
+                    )
                 effect_id = f"{task_id}:{index}"
                 cursor = self.db.execute(
                     """
@@ -2758,9 +2890,12 @@ class Store:
                     "applied": applied,
                     "step_index": index,
                     "step_title": steps[index],
-                    "simulation": True,
+                    "tool": tool_row["tool"] if tool_row is not None else None,
+                    "tool_result": tool_result,
+                    "simulation": tool_row is None,
                     "live": False,
-                    "executed": False,
+                    "external_action": False,
+                    "executed": tool_row is not None,
                 }
             except Exception:
                 self.db.rollback()
@@ -2831,12 +2966,14 @@ class Store:
         return self._approval_dict(updated)
 
     def execute_approval(
-        self, user_id: str, approval_id: str, payload: dict[str, Any], now: float | None = None
+        self, user_id: str, approval_id: str, payload: dict[str, Any], now: float | None = None,
+        executor: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Consume an approval only for the exact approved payload.
+        """Consume an exact approval, optionally running an allowlisted local executor.
 
-        A changed payload invalidates the card.  A successful result is explicitly a
-        local simulation; this method never performs an external action.
+        Existing non-tool cards remain explicit simulations. Tool cards require the
+        caller to supply the local tool runner; the callback executes inside this
+        transaction so a failed write does not consume the approval.
         """
         now = time.time() if now is None else now
         payload_hash = sha256(canonical_json(payload))
@@ -2875,14 +3012,43 @@ class Store:
                     )
                     self.db.commit()
                     raise ApprovalError("payload changed; request a fresh approval", "payload_changed")
+
+                is_tool = row["action"].startswith("local_tool:")
+                result: dict[str, Any] | None = None
+                if is_tool:
+                    tool = row["action"][len("local_tool:"):]
+                    if (
+                        executor is None
+                        or not isinstance(payload, dict)
+                        or set(payload) != {"tool", "arguments"}
+                        or payload.get("tool") != tool
+                    ):
+                        self.db.execute(
+                            "UPDATE approvals SET status='invalidated' WHERE id=? AND user_id=?",
+                            (approval_id, user_id),
+                        )
+                        self._audit_locked(
+                            user_id, "approval.blocked",
+                            {"approval_id": approval_id, "reason": "invalid_tool_payload"}, now,
+                        )
+                        self.db.commit()
+                        raise ApprovalError(
+                            "tool approval requires the exact local tool payload", "invalid_tool_payload"
+                        )
+                    # The executor uses _manage_transaction=False for local writes.
+                    # Any exception rolls back both the mutation and approval use.
+                    result = executor(row["action"], payload)
                 self.db.execute(
                     "UPDATE approvals SET status='used',used_at=? WHERE id=? AND user_id=?",
                     (now, approval_id, user_id),
                 )
                 self._audit_locked(
                     user_id,
-                    "approval.executed_simulation",
-                    {"approval_id": approval_id, "payload_hash": payload_hash},
+                    "approval.executed_local" if is_tool else "approval.executed_simulation",
+                    {
+                        "approval_id": approval_id, "payload_hash": payload_hash,
+                        **({"tool": row["action"][len("local_tool:"):]} if is_tool else {}),
+                    },
                     now,
                 )
                 self.db.commit()
@@ -2890,8 +3056,10 @@ class Store:
                     "id": approval_id,
                     "action": row["action"],
                     "status": "used",
-                    "simulation": True,
-                    "executed": False,
+                    "simulation": not is_tool,
+                    "executed": is_tool,
+                    "external_action": False,
+                    "result": result,
                 }
             except ApprovalError:
                 if self.db.in_transaction:
@@ -3075,7 +3243,8 @@ class Store:
         return [self._goal_dict(row) or {} for row in rows]
 
     def update_goal(
-        self, user_id: str, goal_id: str, changes: dict[str, Any], now: float | None = None
+        self, user_id: str, goal_id: str, changes: dict[str, Any], now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         now = time.time() if now is None else now
         current = self.get_goal(user_id, goal_id)
@@ -3103,7 +3272,8 @@ class Store:
         elif status == "active":
             completed_at = None
         values = self._goal_values(title, description, target_at, status, progress, completed_at)
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             self.db.execute(
                 """
                 UPDATE goals SET title=?,description=?,target_at=?,status=?,progress=?,
@@ -3121,8 +3291,13 @@ class Store:
             ).fetchone()
         return self._goal_dict(row) or {}
 
-    def complete_goal(self, user_id: str, goal_id: str, now: float | None = None) -> dict[str, Any]:
-        return self.update_goal(user_id, goal_id, {"status": "completed"}, now)
+    def complete_goal(
+        self, user_id: str, goal_id: str, now: float | None = None,
+        _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        return self.update_goal(
+            user_id, goal_id, {"status": "completed"}, now, _manage_transaction
+        )
 
     def delete_goal(self, user_id: str, goal_id: str, now: float | None = None) -> bool:
         now = time.time() if now is None else now
@@ -3379,6 +3554,13 @@ class Store:
                     "SELECT step_index FROM long_task_effects WHERE task_id=? ORDER BY step_index",
                     (row["id"],),
                 ).fetchall()
+                tool_rows = self.db.execute(
+                    """
+                    SELECT step_index,tool,arguments,status,result,created_at,updated_at
+                    FROM long_task_tools WHERE task_id=? ORDER BY step_index
+                    """,
+                    (row["id"],),
+                ).fetchall()
                 long_tasks.append(
                     {
                         "title": row["title"],
@@ -3390,6 +3572,16 @@ class Store:
                         "started_at": row["started_at"],
                         "completed_at": row["completed_at"],
                         "effects": [effect["step_index"] for effect in effects],
+                        "tools": [
+                            {
+                                "step_index": tool["step_index"], "tool": tool["tool"],
+                                "arguments": json.loads(tool["arguments"]),
+                                "status": tool["status"],
+                                "result": json.loads(tool["result"]) if tool["result"] else None,
+                                "created_at": tool["created_at"], "updated_at": tool["updated_at"],
+                            }
+                            for tool in tool_rows
+                        ],
                     }
                 )
         notification_fields = (
@@ -3668,6 +3860,13 @@ class Store:
                         item["used_at"],
                     ),
                 )
+            restored_file_ids = [_new_id() for _ in files]
+            file_id_map = {
+                item["id"]: restored_file_ids[index]
+                for index, item in enumerate(files) if item.get("id")
+            }
+            if len(file_id_map) != sum(1 for item in files if item.get("id")):
+                raise StoreError("duplicate file id in backup")
             for item in long_tasks:
                 task_id = _new_id()
                 self.db.execute(
@@ -3696,6 +3895,23 @@ class Store:
                         VALUES(?,?,?,?)
                         """,
                         (task_id, step_index, f"{task_id}:{step_index}", now),
+                    )
+                for tool in item["tools"]:
+                    self.db.execute(
+                        """
+                        INSERT INTO long_task_tools(
+                            task_id,user_id,step_index,tool,arguments,status,result,created_at,updated_at
+                        ) VALUES(?,?,?,?,?,?,?,?,?)
+                        """,
+                        (
+                            task_id, user_id, tool["step_index"], tool["tool"],
+                            canonical_json(self._remap_file_tool_value(tool["arguments"], file_id_map)),
+                            tool["status"],
+                            canonical_json(
+                                self._remap_file_tool_value(tool["result"], file_id_map)
+                            ) if tool["result"] is not None else None,
+                            tool["created_at"], tool["updated_at"],
+                        ),
                     )
             for item in notifications:
                 old_notification_id = item.get("id")
@@ -3826,8 +4042,8 @@ class Store:
                         preferences["updated_at"] if preferences["updated_at"] is not None else now,
                     ),
                 )
-            for item in files:
-                file_id = _new_id()
+            for file_index, item in enumerate(files):
+                file_id = restored_file_ids[file_index]
                 self.db.execute(
                     "INSERT INTO files(id,user_id,name,mime,content,created_at) VALUES(?,?,?,?,?,?)",
                     (file_id, user_id, item["name"], item["mime"], item["content"], item["created_at"]),
@@ -4343,16 +4559,63 @@ class Store:
             or set(effects) != set(range(current_step))
         ):
             raise StoreError("invalid long-task effect ledger")
+        created_at = cls._number(item, "created_at")
+        updated_at = cls._number(item, "updated_at")
+        tools = item.get("tools", [])
+        if not isinstance(tools, list) or len(tools) > len(steps):
+            raise StoreError("invalid long-task tool backup")
+        from .tools import READ_ONLY_TOOLS, normalize_tool_call
+
+        validated_tools = []
+        seen_steps: set[int] = set()
+        for tool in tools:
+            if not isinstance(tool, dict):
+                raise StoreError("invalid long-task tool backup")
+            step_index = tool.get("step_index")
+            if (
+                isinstance(step_index, bool) or not isinstance(step_index, int)
+                or not 0 <= step_index < len(steps) or step_index in seen_steps
+            ):
+                raise StoreError("invalid long-task tool step")
+            seen_steps.add(step_index)
+            tool_name = tool.get("tool")
+            if tool_name not in READ_ONLY_TOOLS:
+                raise StoreError("long-task backup contains a non-read-only tool")
+            tool_name, arguments = normalize_tool_call(
+                tool_name, tool.get("arguments"), created_at
+            )
+            tool_status = tool.get("status")
+            if tool_status not in {"pending", "completed"}:
+                raise StoreError("invalid long-task tool status")
+            result = tool.get("result")
+            if tool_status == "completed" and not isinstance(result, dict):
+                raise StoreError("completed tool backup needs a result")
+            if tool_status == "pending" and result is not None:
+                raise StoreError("pending tool backup cannot contain a result")
+            if tool_status == "completed" and step_index not in effects:
+                raise StoreError("completed tool backup is missing its effect")
+            if result is not None and len(canonical_json(result).encode("utf-8")) > MAX_TOOL_RESULT_BYTES:
+                raise StoreError("tool result exceeds the backup safety bound")
+            validated_tools.append({
+                "step_index": step_index,
+                "tool": tool_name,
+                "arguments": arguments,
+                "status": tool_status,
+                "result": result,
+                "created_at": cls._number(tool, "created_at"),
+                "updated_at": cls._number(tool, "updated_at"),
+            })
         return {
             "title": cls._text(item, "title", 200),
             "steps": steps,
             "current_step": current_step,
             "status": status,
-            "created_at": cls._number(item, "created_at"),
-            "updated_at": cls._number(item, "updated_at"),
+            "created_at": created_at,
+            "updated_at": updated_at,
             "started_at": cls._number(item, "started_at", optional=True),
             "completed_at": cls._number(item, "completed_at", optional=True),
             "effects": effects,
+            "tools": validated_tools,
         }
 
     @classmethod
