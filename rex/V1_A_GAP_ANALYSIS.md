@@ -444,3 +444,60 @@ Not done here (honest limits): the D1 correction-pattern detector stays
 documented as not implemented; no durable consent store, no label format
 enforcement, and no activation of any channel — activation and merge remain
 explicitly gated on approval and on the coordinating merge owner.
+
+## Completed batch: deepened disabled Syrian voice preparation (STT/TTS boundaries, transcript correction, text fallback, retention, ar-SY evidence plan)
+
+Extends the disabled `ar-SY` voice surface with explicit per-modality
+boundaries and a bounded correction flow. Simulation only: no audio is
+generated or processed, no engine or credential is read, and no network call
+is made anywhere in this batch.
+
+- **STT readiness boundary** (`GET /api/voice/syrian/stt-readiness`): disabled
+  manifest with `audio_input_accepted: false`, `engine: null`,
+  `engine_lookup/credential_lookup: false`, blocked capabilities
+  (`audio_upload`, `microphone_capture`, `cloud_stt`, `voice_biometrics`,
+  `speaker_identification`), and non-actions stating no audio is captured and
+  a simulated transcript is never presented as recognised speech.
+- **TTS readiness boundary** (`GET /api/voice/syrian/tts-readiness`): disabled
+  manifest with `audio_generated: false`, `engine: null`, no credential read,
+  and `external_tts`/`voice_cloning`/`audio_delivery` blocked.
+- **Transcript correction flow** (`POST /api/voice/syrian/transcript/simulate`
+  and `/correct`): owner-bound (like consent records — another owner's
+  transcript cannot be corrected), two honest sources only
+  (`simulated_stt` stand-in text, `typed_fallback`), bounds at 4000
+  characters with control-character/empty/Unicode rejection, before/after
+  sha256 audit with a `changed` flag, and `audio_processed: false` on every
+  record. The correction endpoint re-derives the transcript inside a single
+  request: stateless by design, consistent with no storage.
+- **Text fallback**: `text_fallback_status()` is embedded in the STT manifest —
+  while STT is disabled, input falls back to the existing bounded typed-text
+  preview route (`/api/voice/syrian/text-preview`); `audio_required: false`.
+- **Retention policy** (`GET /api/voice/syrian/retention` +
+  `TRANSCRIPT_RETENTION_POLICY`): `storage: none`, text lives only inside a
+  single request/response, zero durable copies, persistent audit keeps sha256
+  hashes only (never raw text), `audio_retained: false`,
+  `network_retention: never`; the policy states explicitly that no deletion
+  endpoint exists because no durable copy exists — and that LONG-B08's live
+  retention/deletion/approval-confirmation review still blocks any hands-free
+  or live claim.
+- **Measured ar-SY evidence plan** (`syrian_dialect_evidence_plan`, surfaced in
+  the readiness manifest): `status: planned_not_run`, `measured: false`, four
+  planned stages (corpus assembly → STT WER/CER → TTS human intelligibility →
+  report), 200-utterance corpus target with named coverage buckets, metrics
+  and thresholds fixed before any run, free-only with no paid fallback, and a
+  claim rule that no dialect/pronunciation/quality claim may be made until raw
+  counts — including failures — are recorded in this document (VOI-B02).
+
+Evidence (local Python 3.11 venv, `tests/test_rex_*.py` glob):
+- targeted `tests/test_rex_voice.py`: **14 passed / 1.16s** (8 existing + 6 new regression tests covering STT/TTS boundaries, owner-bound correction, zero-copy retention, the unmeasured evidence plan, and the authenticated stateless API flow);
+- Rex suite `tests/test_rex_*.py`: **255 passed / 31.80s** (246 at the previous batch + 6 new + 3 from merged PR #12);
+- full repository `pytest -q`: **1642 passed, 10 skipped, 16 deselected, 0 failed / 118.52s** (1633 at the previous batch + 9);
+- ruff check clean, bandit on `rex/voice.py` clean, `py_compile` clean, `git diff --check` clean.
+
+Not done here (honest limits): no audio capture, generation, or processing of
+any kind; no STT/TTS engine is selected, installed, or contacted; the ar-SY
+plan is a plan — nothing was measured and no dialect claim is made; no
+durable transcript store exists (so no deletion flow is needed or faked); the
+D1 correction-pattern detector stays documented as not implemented. Channel
+and voice activation remain gated on Ali's explicit approval; Instinct
+coordinates merges.

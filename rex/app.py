@@ -72,9 +72,15 @@ from .tools import (
 )
 from .voice import (
     MAX_SPEECH_TEXT_CHARACTERS,
+    MAX_TRANSCRIPT_CHARACTERS,
+    TRANSCRIPT_RETENTION_POLICY,
     VoicePreparationError,
+    correct_transcript,
     prepare_syrian_speech,
+    simulate_transcript,
+    speech_to_text_readiness,
     syrian_voice_readiness,
+    text_to_speech_readiness,
 )
 from .whatsapp import (
     WhatsAppPreparationError,
@@ -405,6 +411,18 @@ class BriefingIn(BaseModel):
 
 class SyrianSpeechPreviewIn(BaseModel):
     text: str = Field(max_length=MAX_SPEECH_TEXT_CHARACTERS)
+    model_config = {"extra": "forbid"}
+
+
+class SyrianTranscriptIn(BaseModel):
+    text: str = Field(max_length=MAX_TRANSCRIPT_CHARACTERS)
+    source: str = "simulated_stt"
+    model_config = {"extra": "forbid"}
+
+
+class SyrianTranscriptCorrectIn(BaseModel):
+    text: str = Field(max_length=MAX_TRANSCRIPT_CHARACTERS)
+    corrected_text: str = Field(max_length=MAX_TRANSCRIPT_CHARACTERS)
     model_config = {"extra": "forbid"}
 
 
@@ -1648,6 +1666,65 @@ def create_app(
     ) -> dict[str, Any]:
         try:
             return prepare_syrian_speech(payload.text)
+        except VoicePreparationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/api/voice/syrian/stt-readiness")
+    def voice_syrian_stt_readiness(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Disabled STT boundary: no audio path, text fallback stated."""
+        return speech_to_text_readiness()
+
+    @router.get("/api/voice/syrian/tts-readiness")
+    def voice_syrian_tts_readiness(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Disabled TTS boundary: no audio generated, no engine read."""
+        return text_to_speech_readiness()
+
+    @router.get("/api/voice/syrian/retention")
+    def voice_syrian_retention(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Transcript retention policy: nothing durable exists to retain."""
+        return {
+            "policy": dict(TRANSCRIPT_RETENTION_POLICY),
+            "audio_retained": False,
+            "live": False,
+        }
+
+    @router.post("/api/voice/syrian/transcript/simulate")
+    def voice_syrian_transcript_simulate(
+        payload: SyrianTranscriptIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Owner-bound simulated transcript intake; no audio is processed."""
+        try:
+            return simulate_transcript(
+                payload.text, owner_user_id=context.user_id, source=payload.source,
+            )
+        except VoicePreparationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/voice/syrian/transcript/correct")
+    def voice_syrian_transcript_correct(
+        payload: SyrianTranscriptCorrectIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Owner-bound correction of a simulated transcript; stateless.
+
+        The transcript is re-derived from the supplied text inside this single
+        request (nothing is stored between calls), then corrected — consistent
+        with the no-storage retention policy.
+        """
+        try:
+            transcript = simulate_transcript(
+                payload.text, owner_user_id=context.user_id,
+            )
+            return correct_transcript(
+                transcript, payload.corrected_text, owner_user_id=context.user_id,
+            )
         except VoicePreparationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
