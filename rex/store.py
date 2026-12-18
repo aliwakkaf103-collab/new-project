@@ -4143,6 +4143,103 @@ class Store(
             )
         return self._long_task_dict(updated)
 
+    def remove_long_task_step(
+        self, user_id: str, task_id: str, step_index: int, step: str,
+        now: float | None = None, *, expected_total_steps: int | None = None,
+        _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        """Remove one not-yet-run step from a long task.
+
+        _manage_transaction=False lets an approval executor remove
+        inside the approval-consumption transaction. The pinned
+        index, exact step text and expected total are re-checked
+        under the lock, so any plan change after the card fails
+        closed. Completed steps (index < current_step), the last
+        remaining step, and a step carrying an attached tool are
+        refused; attached tools on later steps shift down one index
+        with their steps. Status and current_step stay untouched.
+        """
+        now = time.time() if now is None else now
+        if isinstance(step_index, bool) or not isinstance(step_index, int) \
+                or not isinstance(step, str) or not step.strip() \
+                or len(step.strip()) > 200:
+            raise LongTaskError("invalid long-task step")
+        text = step.strip()
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            row = self.db.execute(
+                "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
+                (task_id, user_id),
+            ).fetchone()
+            if row is None:
+                raise LongTaskError("long task not found", "not_found")
+            if row["status"] in {"completed", "cancelled"}:
+                raise LongTaskError(
+                    "cannot remove a step from a completed or "
+                    "cancelled long task", "invalid_state")
+            try:
+                steps = json.loads(row["steps"])
+            except (ValueError, TypeError):
+                steps = None
+            if not isinstance(steps, list) or not all(
+                    isinstance(s, str) for s in steps):
+                raise LongTaskError(
+                    "long task steps are unreadable", "invalid_state")
+            if expected_total_steps is not None \
+                    and len(steps) != expected_total_steps:
+                raise LongTaskError(
+                    "long task changed; step count differs", "conflict")
+            if len(steps) <= 1:
+                raise LongTaskError(
+                    "a long task keeps at least one step",
+                    "invalid_state")
+            if not int(row["current_step"]) <= step_index < len(steps) \
+                    or steps[step_index] != text:
+                raise LongTaskError(
+                    "long-task step changed after approval",
+                    "invalid_state")
+            attached = self.db.execute(
+                "SELECT 1 FROM long_task_tools "
+                "WHERE task_id=? AND step_index=?",
+                (task_id, step_index),
+            ).fetchone()
+            if attached is not None:
+                raise LongTaskError(
+                    "step carries an attached tool", "invalid_state")
+            # Shift later attached tools down with their steps; the
+            # descending order avoids primary-key collisions.
+            later = self.db.execute(
+                "SELECT step_index FROM long_task_tools "
+                "WHERE task_id=? AND step_index>? ORDER BY step_index DESC",
+                (task_id, step_index),
+            ).fetchall()
+            for tool_row in later:
+                self.db.execute(
+                    "UPDATE long_task_tools SET step_index=step_index-1 "
+                    "WHERE task_id=? AND step_index=?",
+                    (task_id, tool_row["step_index"]),
+                )
+            self.db.execute(
+                "UPDATE long_tasks SET steps=?,updated_at=? "
+                "WHERE id=? AND user_id=?",
+                (canonical_json(
+                    steps[:step_index] + steps[step_index + 1:]),
+                 now, task_id, user_id),
+            )
+            self._audit_locked(
+                user_id, "long_task.step_removed",
+                {"long_task_id": task_id, "step_index": step_index}, now)
+            updated = self.db.execute(
+                "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
+                (task_id, user_id),
+            ).fetchone()
+            self._record_long_task_history(
+                user_id, task_id, "step_removed",
+                self._long_task_snapshot(row),
+                self._long_task_snapshot(updated), now,
+            )
+        return self._long_task_dict(updated)
+
     def _long_task_undo_candidate(self, user_id: str, task_id: str):
         """(history_row, before, after) for the latest long-task change.
 
@@ -7003,7 +7100,7 @@ class Store(
         if action not in {
             "created", "running", "paused", "cancelled",
             "interrupted", "step_completed", "completed",
-            "renamed", "deleted", "undone", "step_added",
+            "renamed", "deleted", "undone", "step_added", "step_removed",
         }:
             raise StoreError("invalid long-task history action")
         return {

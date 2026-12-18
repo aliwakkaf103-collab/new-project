@@ -47,6 +47,7 @@ WRITE_TOOLS = {
     "notification.snooze", "notification.read",
     "longtask.create", "longtask.pause", "longtask.resume",
     "longtask.rename", "longtask.undo", "longtask.step_add",
+    "longtask.step_remove",
     "longtask.cancel", "longtask.advance", "longtask.attach",
     "brief.schedule.set",
     "occurrence.complete", "occurrence.cancel",
@@ -308,6 +309,10 @@ TOOL_DEFINITIONS = {
     "longtask.step_add": {
         "title": "إضافة خطوة لمهمة طويلة محلية", "kind": "write",
         "description": "إضافة خطوة نصية واحدة لنهاية مهمة طويلة غير منجزة/ملغاة ومملوكة (بحد أقصى 20 خطوة) بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت عدد الخطوات الحالي قبل البطاقة فأي إضافة أحدث تفشل مغلقًا، ولا بدء ولا تنفيذ للخطوة الجديدة ولا تغيير حالة أو تقدّم.",
+    },
+    "longtask.step_remove": {
+        "title": "حذف خطوة من مهمة طويلة محلية", "kind": "write",
+        "description": "حذف خطوة نصية واحدة لم تُنفّذ بعد من مهمة طويلة غير منجزة/ملغاة ومملوكة بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت رقم الخطوة ونصها وعدد الخطوات قبل البطاقة فأي تغيير أحدث يفشل مغلقًا، ولا تُحذف خطوة منجزة أو أخيرة متبقية أو تحمل أداة مرفقة، والأدوات المرفقة بخطوات لاحقة تنزاح مع خطواتها.",
     },
     "longtask.pause": {
         "title": "إيقاف مهمة طويلة مؤقتًا", "kind": "write",
@@ -1396,6 +1401,30 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             tool, {k: v for k, v in arguments.items() if k != "step"})
         return {**selector, "step": _string(
             arguments.get("step"), "step", 200)}
+    if tool == "longtask.step_remove":
+        # Proposal form: one selector + the stated step text; the
+        # model never names an index or count. Local review resolves
+        # exactly one not-yet-run matching step and pins longtask_id
+        # + step_index + step + expected_total_steps; that pinned
+        # form is re-validated here at execution.
+        if set(arguments) == {"longtask_id", "step_index", "step",
+                              "expected_total_steps"}:
+            return {
+                "longtask_id": _string(
+                    arguments.get("longtask_id"), "longtask_id", 180),
+                "step_index": _integer(
+                    arguments.get("step_index"), "step_index", 0, 19),
+                "step": _string(arguments.get("step"), "step", 200),
+                "expected_total_steps": _integer(
+                    arguments.get("expected_total_steps"),
+                    "expected_total_steps", 2, 20),
+            }
+        if "step" not in arguments:
+            raise ToolError("longtask.step_remove needs step")
+        selector = _longtask_selector(
+            tool, {k: v for k, v in arguments.items() if k != "step"})
+        return {**selector, "step": _string(
+            arguments.get("step"), "step", 200)}
     if tool in {"longtask.pause", "longtask.resume", "longtask.cancel"}:
         return _longtask_selector(tool, arguments)
     if tool == "longtask.undo":
@@ -1867,6 +1896,36 @@ def resolve_step_addable_longtask(store: Store, user_id: str,
             "longtask.step_add task already has 20 steps",
             "invalid_state")
     return row
+
+
+def resolve_step_removable_longtask(
+        store: Store, user_id: str, selector: dict[str, Any],
+        step: str) -> tuple[dict[str, Any], int]:
+    """(row, step_index) for exactly one removable step.
+
+    The stated step text must match exactly one not-yet-run step
+    (index >= current_step) of a not-completed/cancelled owned long
+    task with at least two steps; a completed, missing, or
+    duplicated match fails closed so review never makes a dead or
+    ambiguous card. Attached-tool refusal stays in the store.
+    """
+    row = _resolve_longtask(
+        store, user_id, selector,
+        {"pending", "running", "paused", "interrupted"},
+        "step-removable")
+    steps = row.get("steps")
+    if not isinstance(steps, list) or len(steps) <= 1:
+        raise ToolError(
+            "longtask.step_remove task keeps at least one step",
+            "invalid_state")
+    current = int(row.get("current_step", 0))
+    matches = [i for i in range(current, len(steps))
+               if steps[i] == step]
+    if len(matches) != 1:
+        raise ToolError(
+            "longtask.step_remove step is missing, already run, "
+            "or ambiguous", "invalid_state")
+    return row, matches[0]
 
 
 def resolve_advanceable_longtask(store: Store, user_id: str,
@@ -3232,6 +3291,40 @@ def execute_local_tool(
             "progress": updated.get("progress", 0),
             "added_step": args["step"],
             "step_index": args["expected_total_steps"],
+        }
+    elif tool == "longtask.step_remove":
+        # Execution requires the review-pinned form: a bare selector
+        # has no pinned index/count, so it can never remove a step
+        # from a plan that changed after the card. Re-resolving
+        # fails a stale card closed; the store re-checks index,
+        # text, count and attached tools under its lock.
+        if "longtask_id" not in args or "step_index" not in args \
+                or "expected_total_steps" not in args:
+            raise ToolError(
+                "longtask.step_remove needs a review-pinned "
+                "longtask_id, step_index and expected_total_steps",
+                "invalid_state")
+        row, index = resolve_step_removable_longtask(
+            store, user_id, args, args["step"])
+        if index != args["step_index"] \
+                or len(row.get("steps") or []) \
+                != args["expected_total_steps"]:
+            raise ToolError(
+                "longtask.step_remove plan changed after approval",
+                "conflict")
+        updated = store.remove_long_task_step(
+            user_id, row["id"], args["step_index"], args["step"],
+            now=now, expected_total_steps=args["expected_total_steps"],
+            _manage_transaction=manage_transaction,
+        )
+        result = {
+            "id": updated["id"], "title": updated["title"],
+            "status": updated["status"],
+            "current_step": updated.get("current_step", 0),
+            "total_steps": updated.get("total_steps", 0),
+            "progress": updated.get("progress", 0),
+            "removed_step": args["step"],
+            "step_index": args["step_index"],
         }
     elif tool in {"longtask.pause", "longtask.resume", "longtask.cancel"}:
         # Re-resolve at execution: state may have changed after the

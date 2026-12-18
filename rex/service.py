@@ -733,6 +733,30 @@ class RexService:
             normalized = {"longtask_id": row["id"],
                           "step": normalized["step"],
                           "expected_total_steps": total}
+        if tool == "longtask.step_remove":
+            # Resolve to exactly one removable step before any card,
+            # pin id + index + text + total so a plan change after
+            # the card fails closed; completed/missing/ambiguous
+            # steps are rejected visibly, never a dead card.
+            try:
+                from .tools import resolve_step_removable_longtask
+
+                row, index = resolve_step_removable_longtask(
+                    self.store, user_id, normalized,
+                    normalized["step"])
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            total = len(row.get("steps") or [])
+            findings = findings + [
+                f"longtask.step_remove title={row.get('title')} "
+                f"status={row.get('status')} steps={total}->"
+                f"{total - 1} step_index={index} "
+                f"step={normalized.get('step')}"]
+            normalized = {"longtask_id": row["id"],
+                          "step_index": index,
+                          "step": normalized["step"],
+                          "expected_total_steps": total}
         if tool in {"longtask.pause", "longtask.resume", "longtask.cancel"}:
             # Same gate as task/goal/notification lifecycle: resolve
             # title/query (or verify the id) against this user's long
