@@ -52,6 +52,7 @@ WRITE_TOOLS = {
     "conversation.preferences.set", "brief.outbox.clear",
     "conversation.clear", "task.delete", "goal.delete",
     "longtask.delete", "notification.read_all", "notification.unsnooze",
+    "notification.unread",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -356,6 +357,10 @@ TOOL_DEFINITIONS = {
     "notification.unsnooze": {
         "title": "إلغاء تأجيل إشعار محلي", "kind": "write",
         "description": "إعادة إشعار مؤجّل ومملوك إلى غير مقروء فورًا بموعدِه الأصلي بعد موافقة تطابق الحمولة تماماً؛ لا حذف ولا إرسال خارجي، والمقروء أو غير المؤجّل يُرفض.",
+    },
+    "notification.unread": {
+        "title": "تعليم إشعار غير مقروء", "kind": "write",
+        "description": "إعادة إشعار مقروء ومملوك واحد إلى غير مقروء بعد موافقة تطابق الحمولة تماماً؛ لا حذف ولا إرسال خارجي، وغير المقروء أو المؤجّل يُرفض.",
     },
     "conversation.preferences.set": {
         "title": "ضبط تفضيلات سياق المحادثة المحلية", "kind": "write",
@@ -1273,7 +1278,8 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
                 or minutes not in SNOOZE_OPTIONS:
             raise ToolError("notification.snooze minutes must be 5, 15, 30 or 60")
         return {**selector, "minutes": minutes}
-    if tool in {"notification.read", "notification.unsnooze"}:
+    if tool in {"notification.read", "notification.unsnooze",
+                "notification.unread"}:
         return _notification_selector(tool, arguments)
     if tool == "longtask.create":
         # Exactly a title and the step texts the user stated: 1-20
@@ -1658,6 +1664,13 @@ def resolve_snoozed_notification(store: Store, user_id: str,
     """Exactly one snoozed owned notification (unsnooze), fail closed."""
     return _resolve_notification(
         store, user_id, selector, {"snoozed"}, "snoozed")
+
+
+def resolve_read_notification(store: Store, user_id: str,
+                              selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one read owned notification (unread), fail closed."""
+    return _resolve_notification(
+        store, user_id, selector, {"read"}, "read")
 
 
 def _resolve_longtask(store: Store, user_id: str,
@@ -2928,7 +2941,7 @@ def execute_local_tool(
             "live": False, "external_delivery": False,
         }
     elif tool in {"notification.snooze", "notification.read",
-                  "notification.unsnooze"}:
+                  "notification.unsnooze", "notification.unread"}:
         # Re-resolve at execution: state may have changed after the
         # approval card, and a stale transition must fail closed.
         if tool == "notification.snooze":
@@ -2940,6 +2953,12 @@ def execute_local_tool(
         elif tool == "notification.unsnooze":
             row = resolve_snoozed_notification(store, user_id, args)
             updated = store.unsnooze_notification(
+                user_id, row["id"], now=now,
+                _manage_transaction=manage_transaction,
+            )
+        elif tool == "notification.unread":
+            row = resolve_read_notification(store, user_id, args)
+            updated = store.mark_notification_unread(
                 user_id, row["id"], now=now,
                 _manage_transaction=manage_transaction,
             )
@@ -3304,5 +3323,5 @@ __all__ = [
     "resolve_reopenable_task", "resolve_snoozable_notification",
     "resolve_undoable_goal", "resolve_undoable_memory",
     "resolve_undoable_task",
-    "resolve_unread_notification", "resolve_snoozed_notification", "tool_catalog",
+    "resolve_unread_notification", "resolve_snoozed_notification", "resolve_read_notification", "tool_catalog",
 ]

@@ -614,7 +614,7 @@ class RexService:
                                   "target_at") if k in normalized}
             normalized = {"goal_id": row["id"], **reviewed}
         if tool in {"notification.snooze", "notification.read",
-                    "notification.unsnooze"}:
+                    "notification.unsnooze", "notification.unread"}:
             # Same gate as task/goal lifecycle: resolve title/query (or
             # verify the id) against this user's notifications in the
             # status the transition requires, so the approval payload
@@ -622,6 +622,7 @@ class RexService:
             # missing, or wrong-status selector is rejected visibly.
             try:
                 from .tools import (
+                    resolve_read_notification,
                     resolve_snoozable_notification,
                     resolve_snoozed_notification,
                     resolve_unread_notification,
@@ -630,6 +631,7 @@ class RexService:
                 resolver = {
                     "notification.snooze": resolve_snoozable_notification,
                     "notification.unsnooze": resolve_snoozed_notification,
+                    "notification.unread": resolve_read_notification,
                 }.get(tool, resolve_unread_notification)
                 row = resolver(self.store, user_id, normalized)
             except Exception as exc:
