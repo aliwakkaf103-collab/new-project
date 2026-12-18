@@ -28,7 +28,7 @@ READ_ONLY_TOOLS = {
     "memory.list", "file.list", "approval.list", "longtask.list",
     "brief.schedule", "occurrence.list", "notification.preferences",
     "conversation.preferences", "memory.history", "task.history",
-    "goal.history",
+    "goal.history", "longtask.detail", "audit.list",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -116,6 +116,14 @@ TOOL_DEFINITIONS = {
     "goal.history": {
         "title": "عرض تاريخ هدف محلي", "kind": "read",
         "description": "عرض أحدث أحداث هدف مملوك واحد (إنشاء/تقدّم/إكمال/أرشفة/إعادة فتح) مع العنوان والحالة والتقدّم قبل/بعد، بحد أقصى محدود ودون معرّفات داخلية؛ قراءة فقط لا تعدّل ولا تحذف.",
+    },
+    "longtask.detail": {
+        "title": "عرض تفاصيل مهمة طويلة محلية", "kind": "read",
+        "description": "عرض مهمة طويلة مملوكة واحدة بخطواتها وحالتها وتقدّمها؛ قراءة فقط لا تبدأ ولا تنفّذ أي خطوة.",
+    },
+    "audit.list": {
+        "title": "عرض سجل التدقيق المحلي", "kind": "read",
+        "description": "عرض أحدث أحداث تدقيق مملوكة (اسم الحدث ووقته) مع حالة سلامة السلسلة، بحد أقصى محدود ودون بصمات أو بيانات خام؛ قراءة فقط.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -466,6 +474,21 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
                    if k in {"goal_id", "title", "query"}})
         limit = _integer(arguments.get("limit", 20), "limit", 1, 20)
         return {**selector, "limit": limit}
+    if tool == "longtask.detail":
+        # Read-only detail: one owned long-task selector only. The
+        # model can never name another user or turn a detail read
+        # into starting/advancing steps.
+        return _longtask_selector(tool, arguments)
+    if tool == "audit.list":
+        # Read-only audit slice: optional event query + bounded limit
+        # only. Hashes and raw event data never leave the store.
+        if not set(arguments) <= {"query", "limit"}:
+            raise ToolError("invalid audit.list arguments")
+        query = arguments.get("query")
+        if query is not None:
+            query = _string(query, "query", 200)
+        limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
+        return {"query": query, "limit": limit}
     if tool in {"brief.local", "brief.schedule", "notification.preferences",
                 "conversation.preferences"}:
         if arguments:
@@ -1245,6 +1268,16 @@ def resolve_cancellable_longtask(store: Store, user_id: str,
         "cancellable")
 
 
+def resolve_any_longtask(store: Store, user_id: str,
+                         selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one owned long task in any status (detail), fail closed."""
+    return _resolve_longtask(
+        store, user_id, selector,
+        {"pending", "running", "paused", "interrupted",
+         "completed", "cancelled"},
+        "known")
+
+
 def execute_local_tool(
     store: Store,
     user_id: str,
@@ -1617,6 +1650,48 @@ def execute_local_tool(
             ],
             "total": len(rows),
             "truncated": len(rows) > args["limit"],
+            "citation_scope": "owner_only",
+        }
+    elif tool == "longtask.detail":
+        row = resolve_any_longtask(store, user_id, args)
+        steps = row.get("steps") or []
+        current = row.get("current_step", 0)
+        result = {
+            "id": row["id"], "title": row["title"],
+            "status": row["status"],
+            "current_step": current,
+            "total_steps": row.get("total_steps", len(steps)),
+            "progress": row.get("progress", 0),
+            "steps": [
+                {"index": i, "text": str(step)[:200],
+                 "state": ("done" if i < current else
+                           "current" if i == current and
+                           row["status"] not in {"completed", "cancelled"}
+                           else "pending")}
+                for i, step in enumerate(steps[:20])
+            ],
+            "created_at": row.get("created_at"),
+            "updated_at": row.get("updated_at"),
+            "citation_scope": "owner_only",
+        }
+    elif tool == "audit.list":
+        # Latest bounded slice chronologically; only event name and
+        # time are projected. A broken hash chain is reported as
+        # chain_ok false, never presented as trustworthy.
+        rows = store.list_audit(user_id)
+        if args["query"]:
+            wanted = normalise_text(args["query"])
+            rows = [r for r in rows
+                    if wanted in normalise_text(r.get("event", ""))]
+        result = {
+            "items": [
+                {"event": r.get("event"),
+                 "created_at": r.get("created_at")}
+                for r in rows[-args["limit"]:]
+            ],
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
+            "chain_ok": bool(store.verify_audit(user_id)),
             "citation_scope": "owner_only",
         }
     elif tool == "task.create":
@@ -2061,7 +2136,8 @@ __all__ = [
     "TOOL_DEFINITIONS",
     "WRITE_TOOLS", "ToolError", "execute_local_tool", "normalize_tool_call",
     "resolve_active_goal", "resolve_archivable_goal",
-    "resolve_cancellable_longtask", "resolve_open_task",
+    "resolve_any_longtask", "resolve_cancellable_longtask",
+    "resolve_open_task",
     "resolve_pausable_longtask", "resolve_reopenable_goal",
     "resolve_resumable_longtask",
     "resolve_reopenable_task", "resolve_snoozable_notification",
