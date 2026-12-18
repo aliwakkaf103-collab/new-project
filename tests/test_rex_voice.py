@@ -84,3 +84,17 @@ def test_syrian_voice_api_never_generates_audio_or_delivery(monkeypatch):
             client.post("/api/voice/syrian/speak", headers=headers, json={}).status_code
             in {404, 405}
         )
+
+
+def test_voice_readiness_states_activation_blockers_and_future_scope():
+    readiness = syrian_voice_readiness()
+    assert readiness["enabled"] is False and readiness["activation_approved"] is False
+    blockers = readiness["activation_blockers"]
+    assert any("owner explicit approval" in item for item in blockers)
+    assert any("zero spend" in item or "free-only" in item for item in blockers)
+    assert any("Syrian dialect evidence" in item for item in blockers)
+    future = readiness["future_capabilities"]
+    assert "speech_to_text" in future and "text_fallback" in future
+    # Preparation never claims dialect quality or audio from text handling alone.
+    assert readiness["audio_generated"] is False
+    assert any("pronunciation accuracy" in item for item in readiness["non_actions"])

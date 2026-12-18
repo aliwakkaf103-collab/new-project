@@ -1,12 +1,15 @@
 """Disabled channel preparation for Rex V1.
 
-Telegram is a policy placeholder only.  This module does not read bot tokens,
-create authorization URLs, open network connections, or implement delivery.
-Activation requires a separate explicit user approval and a later tested batch.
+Telegram and WhatsApp are policy placeholders only.  This module does not
+read bot tokens or business credentials, create authorization URLs, open
+network connections, or implement delivery.  Activation requires a separate
+explicit owner approval and a later tested batch.
 """
 from __future__ import annotations
 
 from typing import Any
+
+from .whatsapp import whatsapp_readiness
 
 # This is an environment variable name, not credential material.
 TELEGRAM_BOT_TOKEN_ENV = "TELEGRAM_BOT_TOKEN"  # nosec B105
@@ -33,6 +36,11 @@ def telegram_readiness() -> dict[str, Any]:
             "publish",
             "account_link",
         ],
+        "activation_blockers": [
+            "owner explicit activation approval",
+            "official bot registration with test-bot evidence before any tester live level",
+            "identity and group isolation proven before production live (CHAN-Z02)",
+        ],
         "non_actions": [
             "Telegram is disabled until explicit activation approval.",
             "No bot token is read, stored, logged, or sent to a browser.",
@@ -43,7 +51,7 @@ def telegram_readiness() -> dict[str, Any]:
 
 def channels_catalog() -> list[dict[str, Any]]:
     """List currently prepared channels; none are active."""
-    return [telegram_readiness()]
+    return [telegram_readiness(), whatsapp_readiness()]
 
 
 __all__ = ["TELEGRAM_BOT_TOKEN_ENV", "channels_catalog", "telegram_readiness"]

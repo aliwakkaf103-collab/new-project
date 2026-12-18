@@ -345,3 +345,15 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 - Ambiguity responses expose a reason and at most five candidate summaries. No candidate
   means no first-row fallback. This is not general NLP, unrestricted negation, or a claim
   of complete ambiguous task-title resolution; no external action was added.
+
+## Completed batch: disabled channel and voice preparation boundaries (WhatsApp, Telegram, voice)
+
+Implemented and tested together:
+
+1. WhatsApp preparation (`rex/whatsapp.py`): a disabled readiness manifest with explicit activation blockers (owner approval, official verification, zero-spend cost review, durable consent store, privacy/support readiness, synthetic-number end-to-end tests), the official-route label, forbidden unofficial-automation list, and plain-Arabic alternative channels; a five-template Arabic registry covering reminder, approval request, task completion, delivery update, and support reply, each with variables, 24-hour expiry, and opt-out wording; deterministic template validation that rejects missing/extra/overlong variables, control and bidi-override characters, and credential-shaped content instead of rendering it; process-local opt-in/opt-out records with synthetic letter-led contact labels (a phone number cannot be recorded), purpose/surface allowlists, and withdrawal propagation that suppresses that contact's queued messages; an explicit 24-hour conversation-window model; and a deterministic delivery simulator whose five states (accepted, read, failed, blocked, template-rejected) stay separate, with consent and window as hard gates.
+2. Telegram preparation: the existing disabled manifest gained explicit activation blockers (owner approval, official bot registration with test-bot evidence, identity/group isolation before production live).
+3. Voice preparation: the existing `ar-SY` readiness manifest gained future capabilities (speech-to-text, transcript correction, text fallback, TTS only after approval) and activation blockers (owner approval, free-only zero-spend route, measured Syrian dialect evidence before any dialect claim, retention/deletion policy), without adding any audio, credential, or network path.
+
+Acceptance focus: no real sending, no token or credential lookup, no external delivery, no real phone number or message body in code, and honest `prepared` / `simulated` / `live: false` labelling (CAP-B-122, CHAN-A01..A15, CHAN-X07, CHAN-Z03, VOI-B02, LONG-B08).
+
+Evidence: the complete Rex suite passed **245 tests in 38.24s** (237 before this batch plus 8 new); Ruff reported all checks passed; the full repository run reached **1623 passed, 10 skipped, 16 deselected, 0 failed in 121.60s**. This is disabled-preparation and simulation evidence only: no WhatsApp or Telegram message, no audio, no credential, and no external delivery was exercised, and the batch makes no activation, dialect-quality, or delivery claim.
