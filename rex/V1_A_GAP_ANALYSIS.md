@@ -117,6 +117,8 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 
 ### E — Calendar, follow-up, and notification control
 
+- Read-only Google preparation is limited to a disabled manifest of proposed `.readonly` scopes and GET-only Calendar/Gmail/Drive operations. `GET /api/integrations/google/readiness` performs no OAuth, credential lookup, network request, real account linking, or write/send/delete/publish action; a live Google integration requires separate explicit approval.
+- Evidence: the complete Rex suite passed **113 tests in 16.90s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1495 passed, 10 skipped, 16 deselected, 3 failed in 170.04s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-google-readonly.log`. This is preparation evidence only, not a measured live Google integration or quality claim.
 - Local day/week/agenda calendar, event creation/editing, conflict/buffer analysis, and invitation drafts without sending.
 - Grouped notification center, per-type disable controls, digest timing, frequency caps, and consented channel preferences.
 - Complete missed-promise tracking and neutral reschedule/complete/drop actions.

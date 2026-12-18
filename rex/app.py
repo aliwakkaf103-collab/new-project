@@ -24,6 +24,7 @@ from .documents import (
     structural_overview,
     summarise_document,
 )
+from .google_readonly import google_readonly_plan
 from .integrations import (
     PROVIDER_LABELS,
     SCENARIOS,
@@ -924,6 +925,13 @@ def create_app(
             "live": False,
             "real_account_connections": False,
         }
+
+    @router.get("/api/integrations/google/readiness")
+    def google_readiness(
+        operation: str | None = Query(default=None, max_length=80),
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return google_readonly_plan(operation)
 
     @router.get("/api/integrations/{provider}")
     def simulated_provider(
