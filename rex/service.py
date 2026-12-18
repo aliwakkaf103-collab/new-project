@@ -613,7 +613,8 @@ class RexService:
                         for k in ("progress", "new_title", "description",
                                   "target_at") if k in normalized}
             normalized = {"goal_id": row["id"], **reviewed}
-        if tool in {"notification.snooze", "notification.read"}:
+        if tool in {"notification.snooze", "notification.read",
+                    "notification.unsnooze"}:
             # Same gate as task/goal lifecycle: resolve title/query (or
             # verify the id) against this user's notifications in the
             # status the transition requires, so the approval payload
@@ -622,12 +623,14 @@ class RexService:
             try:
                 from .tools import (
                     resolve_snoozable_notification,
+                    resolve_snoozed_notification,
                     resolve_unread_notification,
                 )
 
-                resolver = (resolve_snoozable_notification
-                            if tool == "notification.snooze"
-                            else resolve_unread_notification)
+                resolver = {
+                    "notification.snooze": resolve_snoozable_notification,
+                    "notification.unsnooze": resolve_snoozed_notification,
+                }.get(tool, resolve_unread_notification)
                 row = resolver(self.store, user_id, normalized)
             except Exception as exc:
                 item["review"]["findings"] = findings + [str(exc)[:200]]

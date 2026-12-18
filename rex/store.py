@@ -3267,6 +3267,65 @@ class Store:
             ).fetchone()
         return self._notification_dict(updated, include_history=True)
 
+    def unsnooze_notification(
+        self, user_id: str, notification_id: str,
+        now: float | None = None, _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        # Inverse of snooze_notification: a snoozed reminder returns
+        # to unread immediately, due back at its original time, so
+        # the user can act on it now instead of waiting out the
+        # snooze. Only 'snoozed' rows transition; unread/read rows
+        # fail closed. _manage_transaction=False keeps an approval
+        # executor atomic with the approval consumption.
+        now = time.time() if now is None else float(now)
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            row = self.db.execute(
+                "SELECT * FROM notifications WHERE id=? AND user_id=?",
+                (notification_id, user_id),
+            ).fetchone()
+            if row is None:
+                raise NotificationError("notification not found", "not_found")
+            if row["status"] != "snoozed":
+                raise NotificationError(
+                    "notification is not snoozed", "invalid_state")
+            self.db.execute(
+                """
+                UPDATE notifications
+                SET status='unread',due_at=?,snoozed_until=NULL,
+                    read_at=NULL
+                WHERE id=? AND user_id=? AND status='snoozed'
+                """,
+                (row["original_due_at"], notification_id, user_id),
+            )
+            self.db.execute(
+                """
+                INSERT INTO notification_history(
+                    notification_id,user_id,action,original_due_at,due_at,created_at
+                ) VALUES(?,?,?,?,?,?)
+                """,
+                (
+                    notification_id,
+                    user_id,
+                    "unsnoozed",
+                    row["original_due_at"],
+                    row["original_due_at"],
+                    now,
+                ),
+            )
+            self._audit_locked(
+                user_id,
+                "reminder.unsnoozed",
+                {"notification_id": notification_id,
+                 "task_id": row["task_id"]},
+                now,
+            )
+            updated = self.db.execute(
+                "SELECT * FROM notifications WHERE id=? AND user_id=?",
+                (notification_id, user_id),
+            ).fetchone()
+        return self._notification_dict(updated, include_history=True)
+
     def mark_notification_read(
         self, user_id: str, notification_id: str, now: float | None = None,
         _manage_transaction: bool = True,
