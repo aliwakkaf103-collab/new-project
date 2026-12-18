@@ -36,6 +36,7 @@ from .integrations import (
 from .personal import build_local_brief
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, parse_clock
 from .service import RexService, local_label, parse_datetime, parse_reminder
+from .specialists import review_local_proposal, specialist_catalog
 from .storage_crypto import ENCRYPTED_BACKUP_FORMAT
 from .store import (
     APPROVAL_TTL,
@@ -163,6 +164,12 @@ class ToolExecuteIn(BaseModel):
     tool: str = Field(min_length=1, max_length=60)
     arguments: dict[str, Any]
     approval_id: str | None = Field(default=None, min_length=1, max_length=180)
+
+
+class SpecialistReviewIn(BaseModel):
+    tool: str = Field(min_length=1, max_length=60)
+    arguments: dict[str, Any]
+    model_config = {"extra": "forbid"}
 
 
 class SnoozeIn(BaseModel):
@@ -824,6 +831,21 @@ def create_app(
     @router.get("/api/tools")
     def tools(_context: AuthContext = Depends(current_user)) -> dict[str, Any]:
         return {"items": tool_catalog(), "live": False, "external_action": False}
+
+    @router.get("/api/specialists")
+    def specialists(_context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {
+            "items": specialist_catalog(),
+            "live": False,
+            "external_action": False,
+        }
+
+    @router.post("/api/specialists/review")
+    def review_specialists(
+        payload: SpecialistReviewIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        return review_local_proposal(payload.tool, payload.arguments, clock())
 
     @router.post("/api/tools/execute")
     def execute_tool(
