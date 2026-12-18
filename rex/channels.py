@@ -1,6 +1,6 @@
 """Disabled channel preparation for Rex V1.
 
-Telegram and WhatsApp are policy placeholders only.  This module does not
+Telegram is a policy placeholder only. WhatsApp was removed from the Rex scope by owner decision (2026-12-18) and has no preparation surface.  This module does not
 read bot tokens or business credentials, create authorization URLs, open
 network connections, or implement delivery.  Activation requires a separate
 explicit owner approval and a later tested batch.
@@ -10,7 +10,6 @@ from __future__ import annotations
 from typing import Any
 
 from .telegram import telegram_command_catalog, telegram_mention_rules
-from .whatsapp import whatsapp_readiness
 
 # This is an environment variable name, not credential material.
 TELEGRAM_BOT_TOKEN_ENV = "TELEGRAM_BOT_TOKEN"  # nosec B105
@@ -71,7 +70,7 @@ def telegram_readiness() -> dict[str, Any]:
 
 def channels_catalog() -> list[dict[str, Any]]:
     """List currently prepared channels; none are active."""
-    return [telegram_readiness(), whatsapp_readiness()]
+    return [telegram_readiness()]
 
 
 __all__ = [
