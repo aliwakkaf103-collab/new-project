@@ -862,3 +862,44 @@ code, not a Google-side configuration claim. Synthetic evidence shows local
 fixture targets only, not account state. Live Google writes remain a future
 explicitly approved batch (CHAN-A12/CHAN-A13). Instinct coordinates merges;
 activation remains gated on Ali's explicit approval.
+
+## Completed batch: local security acceptance evidence (threat model, session/CSRF matrix, encrypted-backup failure drills)
+
+This increment adds documentation and regression tests only; it does not change
+authentication, CSRF, storage, provider, OCR, semantic, office, search, or
+conversion behavior. The canonical index is
+[`docs/SECURITY_ACCEPTANCE.md`](../docs/SECURITY_ACCEPTANCE.md).
+
+- **Threat-model evidence** maps session theft/fixation, CSRF, cross-owner
+  access, backup tampering/wrong keys, authenticated-but-invalid backups,
+  partial-restore faults, SQLCipher fallback, and authentication abuse to
+  executable controls and residual deployment limits.
+- **Session/CSRF matrix** (`SC-01`–`SC-08`) covers cookie attributes and hashed
+  tokens, HTTPS Secure cookies, anonymous/unknown/expired sessions, logout,
+  missing/empty/wrong/cross-origin/valid CSRF cases, owner isolation, fresh
+  login tokens, security headers, and disabled cross-origin CORS.
+- **Encrypted-backup drills** (`BD-01`–`BD-08`) cover strict envelopes and
+  plaintext/key non-disclosure, ciphertext/nonce/field/encoding failures, wrong
+  keys, post-decryption validation, confirmation and CSRF gates, portable but
+  owner-scoped restore, transaction rollback after an injected local extraction
+  fault, and SQLCipher wrong/missing-key fail-closed behavior.
+- All drills use fixed synthetic identities/data and in-memory or pytest
+  temporary stores. No provider writes, OAuth, credential lookup, network
+  synchronization, external document/OCR/search/conversion service, or durable
+  sync state is used.
+
+Focused evidence: **20 passed in 6.88s**. Full repository evidence:
+**1746 passed, 10 skipped, 16 deselected, 30 warnings in 158.70s**. Ruff on the
+new tests and `git diff --check` passed. The full pytest log is local only at
+`/tmp/security-acceptance-full.log`.
+
+Not done here (honest limits): this is local regression evidence, not a
+penetration test, real-browser security audit, production key-management or
+disaster-recovery certification, or live integration test. Valid bearer sessions
+remain usable until expiry/revocation; login does not globally revoke other
+sessions. Legacy open JSON restore remains an existing contract and requires
+separate secure handling. SQLCipher remains an optional native dependency, and
+its drills skip explicitly when that module is unavailable. Key rotation,
+production recovery, CSP/HSTS, and distributed identity/abuse controls remain
+outside this batch. Instinct alone coordinates the merge after checks pass on
+the merge result.
