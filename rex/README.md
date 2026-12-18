@@ -63,7 +63,7 @@ node --check rex/static/sw.js
 
 This is a **local foundation**, not a claim of complete V1-A, V1-B, or V1-C readiness. In particular, it does not provide or claim:
 
-- a live free model, live web search, live voice, or a real provider integration. The model probe found no local runtime or authorized free provider/credential in this environment; no paid fallback is used;
+- live web search, live voice, or a real provider integration. Chat is wired to the free-model brain (`rex/model_brain.py`) only as a fallback after deterministic local commands, and only when a credential is injected via the `REX_GROQ_API_KEY` environment variable together with `REX_GROQ_ZERO_RETENTION_CONFIRMED=true` and `REX_MODEL_PRIVATE_OPT_IN=true`; without them, or on provider error/429, chat degrades honestly to `local_mock` / `live: false`. The model only proposes tools; every proposal passes local review first (the specialist mutual veto when `rex/specialists.py` is present, otherwise the same argument normalization the tool endpoint uses), the local catalog — not the model — decides whether approval is required, and approval payloads carry the normalized arguments so an approved card can actually match and execute. Proposals for tools with no local executor yet (for example `goal.create` or `memory.correct`) or with invalid arguments are returned as `rejected_local_review` with findings and create no approval; write proposals that pass become approval cards and never execute directly. No paid fallback is used, and no superiority over other assistants is claimed without measured blind comparison;
 - autonomous specialist-agent orchestration or measured specialist quality; the implemented specialists are deterministic local review helpers with mutual veto, not independent model agents;
 - OCR for image-only PDFs, semantic/vector indexing, document translation, editable document creation, or file conversion; uploaded code and macros are rejected rather than executed. Long-task text steps remain simulations; only the declared read-only local tools execute there, and write tools require explicit approval;
 - automatic encryption migration without the documented offline procedure, production key rotation/recovery, retroactive encryption of legacy plaintext backups, user-selectable extracted-text retention, multipart upload endpoints, folder sharing, or production-grade malware scanning;
@@ -73,7 +73,7 @@ This is a **local foundation**, not a claim of complete V1-A, V1-B, or V1-C read
 - production-grade identity proofing, a completed WCAG audit, or a public-launch gate;
 - monitoring, rollback, domain migration, or tester measurement.
 
-The UI labels the mode `local_mock` and `live: false`. No network client is included in this package, so external egress is disabled by design. All acceptance tests use synthetic identities and data.
+The UI labels local answers `local_mock` / `live: false`; a live free-model answer is labelled `live_free` / `live: true` with provider and model named. The only network egress in this package is the allowlisted free-model endpoint, reached solely when the environment credential above is present. All acceptance tests use synthetic identities and data.
 
 ## Main API routes
 
