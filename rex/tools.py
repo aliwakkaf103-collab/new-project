@@ -31,7 +31,7 @@ READ_ONLY_TOOLS = {
     "goal.history", "longtask.detail", "audit.list",
     "task.detail", "goal.detail", "memory.detail", "file.detail",
     "notification.detail", "approval.detail", "brief.outbox",
-    "longtask.history",
+    "longtask.history", "memory.derivatives",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -160,6 +160,10 @@ TOOL_DEFINITIONS = {
     "longtask.history": {
         "title": "عرض تاريخ مهمة طويلة محلية", "kind": "read",
         "description": "عرض أحدث أحداث مهمة طويلة مملوكة واحدة (إنشاء/بدء/إيقاف/خطوة/إكمال/إلغاء) مع الحالة والتقدّم قبل/بعد، بحد أقصى محدود ودون نص الخطوات أو معرّفات داخلية؛ قراءة فقط لا تبدأ ولا تنفّذ خطوات.",
+    },
+    "memory.derivatives": {
+        "title": "عرض مشتقات ذاكرة محلية", "kind": "read",
+        "description": "عرض ما ارتبط بذاكرة مملوكة واحدة بمفتاحها الدقيق (مهام/إشعارات/موجزات مرتبطة وحالتها) بحد أقصى محدود ودون معرّفات داخلية؛ قراءة فقط لا تحذف ولا تلغي شيئًا.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -580,6 +584,25 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         if set(arguments) != {"key"}:
             raise ToolError("memory.detail needs key only")
         return {"key": _string(arguments.get("key"), "key", 120)}
+    if tool == "memory.derivatives":
+        # Read-only provenance: exact owned key + bounded limit +
+        # optional include_inactive flag only. The model can never
+        # name another user, a derivative/reference id, or turn this
+        # read into a deletion/invalidation.
+        if not set(arguments) <= {"key", "limit", "include_inactive"} \
+                or "key" not in arguments:
+            raise ToolError(
+                "memory.derivatives needs key and optional "
+                "limit/include_inactive only")
+        include_inactive = arguments.get("include_inactive", False)
+        if not isinstance(include_inactive, bool):
+            raise ToolError(
+                "memory.derivatives include_inactive must be a boolean")
+        return {
+            "key": _string(arguments.get("key"), "key", 120),
+            "limit": _integer(arguments.get("limit", 20), "limit", 1, 50),
+            "include_inactive": include_inactive,
+        }
     if tool == "file.detail":
         # Read-only detail: one owned file selector only; content,
         # hashes, and overviews never leave through a detail read.
@@ -2063,6 +2086,47 @@ def execute_local_tool(
             "confirmed_at": row.get("confirmed_at"),
             "created_at": row.get("created_at"),
             "updated_at": row.get("updated_at"),
+            "citation_scope": "owner_only",
+        }
+    elif tool == "memory.derivatives":
+        # Exact owned key only; linked local derivatives (tasks /
+        # notifications / brief registrations) as kind/title/status
+        # only -- no derivative ids, reference ids, or user ids.
+        # Missing or foreign keys fail closed instead of returning
+        # an empty list that could be mistaken for "nothing linked".
+        # Read-only: nothing is invalidated, cancelled, or deleted.
+        rows = [r for r in store.list_memories(user_id, query=args["key"])
+                if r.get("memory_key") == args["key"]]
+        if len(rows) != 1:
+            raise ToolError("memory not found for this user", "not_found")
+        derivatives = store.memory_derivatives(
+            user_id, args["key"],
+            include_inactive=args["include_inactive"])
+        counts: dict[str, int] = {}
+        for r in derivatives:
+            status = r.get("status")
+            if isinstance(status, str):
+                counts[status] = counts.get(status, 0) + 1
+        result = {
+            "key": args["key"],
+            "include_inactive": args["include_inactive"],
+            "items": [
+                {
+                    "kind": r.get("kind"),
+                    "title": (r["title"][:200]
+                              if isinstance(r.get("title"), str) else None),
+                    "title_truncated": (
+                        isinstance(r.get("title"), str)
+                        and len(r["title"]) > 200),
+                    "status": r.get("status"),
+                    "created_at": r.get("created_at"),
+                    "updated_at": r.get("updated_at"),
+                }
+                for r in derivatives[:args["limit"]]
+            ],
+            "total": len(derivatives),
+            "status_counts": counts,
+            "truncated": len(derivatives) > args["limit"],
             "citation_scope": "owner_only",
         }
     elif tool == "file.detail":
