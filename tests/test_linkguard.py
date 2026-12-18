@@ -114,12 +114,13 @@ async def test_health_blocklist_freshness_check(tmp_path):
     from app.ops import TZ, Health
     from tests.test_ops import FakeRouter, mkdata
     d = mkdata(tmp_path)
-    h = Health(FakeRouter(), str(d), [1], clock=lambda: datetime(2026, 12, 9, 12, tzinfo=TZ), disk_fn=lambda p: 50)
+    now = datetime(2026, 12, 9, 12, tzinfo=TZ)
+    h = Health(FakeRouter(), str(d), [1], clock=lambda: now, disk_fn=lambda p: 50)
     names = {n for n, ok, _ in h.checks()}
     assert "قائمة التصيّد" in names  # missing file: ok (first run pending)
     (d / "link_blocklist.txt").write_text("x.example\n")
     import os
-    old = time.time() - (BLOCKLIST_MAX_AGE_DAYS + 2) * 86400
+    old = now.timestamp() - (BLOCKLIST_MAX_AGE_DAYS + 2) * 86400
     os.utime(d / "link_blocklist.txt", (old, old))
     bad = {n: ok for n, ok, _ in h.checks()}
     assert bad["قائمة التصيّد"] is False  # stale list is a real check failure
