@@ -32,7 +32,8 @@ READ_ONLY_TOOLS = {
     "task.detail", "goal.detail", "memory.detail", "file.detail",
     "notification.detail", "approval.detail", "brief.outbox",
     "longtask.history", "memory.derivatives", "followup.local",
-    "upcoming.local",
+    "upcoming.local", "conversation.history",
+    "conversation.search",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -173,6 +174,14 @@ TOOL_DEFINITIONS = {
     "upcoming.local": {
         "title": "عرض القادم المحلي", "kind": "read",
         "description": "عرض المهام والتذكيرات المحلية المملوكة القادمة وأهداف نشطة موعدها ضمن نافذة أيام محدودة (عنوان وحالة وموعد) دون معرّفات داخلية؛ قراءة فقط لا تنفّذ ولا ترسل شيئًا.",
+    },
+    "conversation.history": {
+        "title": "عرض تاريخ المحادثة المحفوظ", "kind": "read",
+        "description": "عرض أحدث رسائل المحادثة المحفوظة محليًا باختيار المستخدم (دور ونص مقصوص ووقت) بحد أقصى محدود ودون معرّفات أو سياق خام؛ قراءة فقط لا تحفظ ولا تمسح شيئًا.",
+    },
+    "conversation.search": {
+        "title": "البحث في تاريخ المحادثة المحفوظ", "kind": "read",
+        "description": "بحث نصي محدود داخل رسائل المحادثة المحفوظة محليًا باختيار المستخدم فقط (دور ونص مقصوص ووقت) دون معرّفات أو سياق خام؛ قراءة فقط لا تحفظ ولا تمسح شيئًا.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -651,6 +660,25 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         return {
             "days": _integer(arguments.get("days", 7), "days", 1, 90),
             "limit": _integer(arguments.get("limit", 20), "limit", 1, 50),
+        }
+    if tool == "conversation.history":
+        # Read-only slice of the opt-in stored turns: bounded limit
+        # only. The model can never name a user or widen into the
+        # raw context stored beside a turn.
+        if not set(arguments) <= {"limit"}:
+            raise ToolError("invalid conversation.history arguments")
+        return {"limit": _integer(arguments.get("limit", 10),
+                                   "limit", 1, 20)}
+    if tool == "conversation.search":
+        # Read-only text search over the opt-in stored turns: one
+        # bounded query + limit only, never a user selector.
+        if not set(arguments) <= {"query", "limit"} \
+                or "query" not in arguments:
+            raise ToolError("conversation.search needs query only")
+        return {
+            "query": _string(arguments.get("query"), "query", 200),
+            "limit": _integer(arguments.get("limit", 10),
+                              "limit", 1, 20),
         }
     if tool == "audit.list":
         # Read-only audit slice: optional event query + bounded limit
@@ -2302,6 +2330,46 @@ def execute_local_tool(
             "truncated": (len(tasks) > args["limit"]
                           or len(reminders) > args["limit"]
                           or len(goals) > args["limit"]),
+            "live": False,
+            "external_delivery": False,
+            "citation_scope": "owner_only",
+        }
+    elif tool in {"conversation.history", "conversation.search"}:
+        # Opt-in stored turns only, owner-scoped by the store.
+        # Project role/truncated content/time -- raw rows carry ids,
+        # user_id and a context blob that never leave through here.
+        # Search scans at most the 100 turns the preferences cap
+        # allows storing, newest matches first, then chronological.
+        prefs = store.get_conversation_preferences(user_id)
+        stored = store.count_conversation_turns(user_id)
+        if tool == "conversation.history":
+            rows = store.list_conversation(user_id, args["limit"])
+            matched = stored
+        else:
+            wanted = normalise_text(args["query"])
+            pool = store.list_conversation(user_id, 100) if stored else []
+            hits = [r for r in pool
+                    if wanted and wanted in normalise_text(
+                        r.get("content") or "")]
+            matched = len(hits)
+            rows = hits[-args["limit"]:]
+        def _turn(r):
+            content = r.get("content")
+            return {
+                "role": r.get("role") if r.get("role") in
+                        {"user", "assistant"} else None,
+                "content": content[:1000]
+                           if isinstance(content, str) else None,
+                "content_truncated": isinstance(content, str)
+                                     and len(content) > 1000,
+                "created_at": r.get("created_at"),
+            }
+        result = {
+            "enabled": bool(prefs.get("enabled")),
+            "stored_turns": stored,
+            "matched": matched,
+            "items": [_turn(r) for r in rows],
+            "truncated": matched > len(rows),
             "live": False,
             "external_delivery": False,
             "citation_scope": "owner_only",
