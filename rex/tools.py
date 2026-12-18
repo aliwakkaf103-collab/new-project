@@ -27,7 +27,8 @@ READ_ONLY_TOOLS = {
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
     "reminder.create", "reminder.cancel",
-    "goal.create", "goal.complete", "memory.correct",
+    "goal.create", "goal.complete", "goal.progress", "goal.archive",
+    "goal.reopen", "memory.correct",
     "memory.remember", "memory.forget",
 }
 TOOL_DEFINITIONS = {
@@ -83,6 +84,18 @@ TOOL_DEFINITIONS = {
         "title": "إكمال هدف محلي", "kind": "write",
         "description": "إكمال هدف نشط ومملوك بعد موافقة تطابق الحمولة تماماً.",
     },
+    "goal.progress": {
+        "title": "تحديث تقدّم هدف محلي", "kind": "write",
+        "description": "تعيين نسبة تقدّم هدف نشط ومملوك (0-99) بعد موافقة تطابق الحمولة تماماً؛ الإنجاز الكامل عبر goal.complete.",
+    },
+    "goal.archive": {
+        "title": "أرشفة هدف محلي", "kind": "write",
+        "description": "أرشفة هدف نشط أو مكتمل ومملوك بعد موافقة تطابق الحمولة تماماً؛ لا حذف.",
+    },
+    "goal.reopen": {
+        "title": "إعادة فتح هدف محلي", "kind": "write",
+        "description": "إعادة هدف مكتمل أو مؤرشف ومملوك إلى نشط بعد موافقة تطابق الحمولة تماماً.",
+    },
     "memory.correct": {
         "title": "تصحيح ذاكرة محلية", "kind": "write",
         "description": "تصحيح قيمة ذاكرة موجودة ومملوكة بعد موافقة تطابق الحمولة تماماً؛ لا ينشئ ذاكرة جديدة.",
@@ -135,7 +148,7 @@ def _task_selector(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
     raise ToolError(f"{tool} needs exactly one of task_id, title, query")
 
 
-def _goal_selector(arguments: dict[str, Any]) -> dict[str, Any]:
+def _goal_selector(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
     """Exactly one selector: a known goal_id, or a title/query to resolve.
 
     Same discipline as task selectors: the model must never invent an id;
@@ -150,7 +163,7 @@ def _goal_selector(arguments: dict[str, Any]) -> dict[str, Any]:
         return {"title": _string(arguments.get("title"), "title", 500)}
     if keys == {"query"}:
         return {"query": _string(arguments.get("query"), "query", 500)}
-    raise ToolError("goal.complete needs exactly one of goal_id, title, query")
+    raise ToolError(f"{tool} needs exactly one of goal_id, title, query")
 
 
 def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
@@ -327,8 +340,19 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "description": description,
             "target_at": target_at,
         }
-    if tool == "goal.complete":
-        return _goal_selector(arguments)
+    if tool in {"goal.complete", "goal.archive", "goal.reopen"}:
+        return _goal_selector(tool, arguments)
+    if tool == "goal.progress":
+        # Selector plus the exact percentage the user stated. 100 is
+        # completion (goal.complete), never a progress value, so a
+        # progress write cannot silently mark a goal done.
+        if "progress" not in arguments:
+            raise ToolError("goal.progress needs progress")
+        selector = _goal_selector(
+            tool, {k: v for k, v in arguments.items() if k != "progress"})
+        return {**selector,
+                "progress": _integer(arguments.get("progress"),
+                                     "progress", 0, 99)}
     if tool in {"memory.correct", "memory.remember"}:
         # Only the key and the value: the model must never set
         # provenance/consent/confidence metadata for a memory write.
@@ -398,39 +422,61 @@ def resolve_open_task(store: Store, user_id: str,
     return matches[0]
 
 
-def resolve_active_goal(store: Store, user_id: str,
-                        selector: dict[str, Any]) -> dict[str, Any]:
-    """Resolve a selector to exactly one active owned goal, fail closed.
+def _resolve_goal(store: Store, user_id: str, selector: dict[str, Any],
+                  statuses: set[str], label: str) -> dict[str, Any]:
+    """Resolve a selector to exactly one owned goal in ``statuses``.
 
-    Missing, foreign, already-completed/archived, or ambiguous (zero or
-    several title matches) selectors raise instead of guessing, so an
-    approval card can never point at the wrong goal or re-complete one.
+    Missing, foreign, wrong-status, or ambiguous (zero or several title
+    matches) selectors raise instead of guessing, so an approval card
+    can never point at the wrong goal or repeat a finished transition.
     """
     goal_id = selector.get("goal_id")
     if goal_id:
         row = store.get_goal(user_id, goal_id)
         if row is None:
             raise ToolError("goal not found for this user", "not_found")
-        if row.get("status") != "active":
-            raise ToolError("goal is not active", "not_active")
+        if row.get("status") not in statuses:
+            raise ToolError(f"goal is not {label}", "not_active")
         return row
     wanted = normalise_text(selector.get("title") or selector.get("query") or "")
     if not wanted:
         raise ToolError("goal selector is empty")
-    active_rows = [
+    rows = [
         row for row in store.list_goals(user_id)
-        if row.get("status") == "active"
+        if row.get("status") in statuses
     ]
-    exact = [r for r in active_rows if normalise_text(r.get("title", "")) == wanted]
+    exact = [r for r in rows if normalise_text(r.get("title", "")) == wanted]
     matches = exact or [
-        r for r in active_rows if wanted in normalise_text(r.get("title", ""))
+        r for r in rows if wanted in normalise_text(r.get("title", ""))
     ]
     if len(matches) != 1:
         raise ToolError(
-            f"goal selector matched {len(matches)} active goals",
+            f"goal selector matched {len(matches)} {label} goals",
             "ambiguous_goal" if matches else "not_found",
         )
     return matches[0]
+
+
+def resolve_active_goal(store: Store, user_id: str,
+                        selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one active owned goal (complete/progress), fail closed."""
+    return _resolve_goal(store, user_id, selector, {"active"}, "active")
+
+
+def resolve_archivable_goal(store: Store, user_id: str,
+                            selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one active/completed owned goal (archive), fail closed."""
+    return _resolve_goal(
+        store, user_id, selector, {"active", "completed"},
+        "active or completed")
+
+
+def resolve_reopenable_goal(store: Store, user_id: str,
+                            selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one completed/archived owned goal (reopen), fail closed."""
+    return _resolve_goal(
+        store, user_id, selector, {"completed", "archived"},
+        "completed or archived")
 
 
 def execute_local_tool(
@@ -590,6 +636,27 @@ def execute_local_tool(
         result = store.complete_goal(
             user_id, row["id"], now, _manage_transaction=manage_transaction
         )
+    elif tool in {"goal.progress", "goal.archive", "goal.reopen"}:
+        # Re-resolve at execution: state may have changed after the
+        # approval card, and a stale transition must fail closed
+        # instead of mutating a goal in the wrong status.
+        if tool == "goal.progress":
+            row = resolve_active_goal(store, user_id, args)
+            changes = {"progress": args["progress"]}
+        elif tool == "goal.archive":
+            row = resolve_archivable_goal(store, user_id, args)
+            changes = {"status": "archived"}
+        else:
+            row = resolve_reopenable_goal(store, user_id, args)
+            changes = {"status": "active"}
+            if row.get("status") == "completed":
+                # A reopened completed goal starts again from zero;
+                # an archived goal keeps the progress it had.
+                changes["progress"] = 0
+        result = store.update_goal(
+            user_id, row["id"], changes, now,
+            _manage_transaction=manage_transaction,
+        )
     elif tool == "memory.remember":
         # A remember must never silently overwrite: an existing key is
         # a correction (memory.correct), so fail closed here too, not
@@ -650,5 +717,6 @@ def execute_local_tool(
 __all__ = [
     "OPEN_TASK_STATUSES", "READ_ONLY_TOOLS", "TOOL_DEFINITIONS",
     "WRITE_TOOLS", "ToolError", "execute_local_tool", "normalize_tool_call",
-    "resolve_active_goal", "resolve_open_task", "tool_catalog",
+    "resolve_active_goal", "resolve_archivable_goal",
+    "resolve_open_task", "resolve_reopenable_goal", "tool_catalog",
 ]

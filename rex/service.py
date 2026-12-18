@@ -456,20 +456,37 @@ class RexService:
             normalized = {"task_id": row["id"]}
             if tool == "task.reschedule":
                 normalized["due_at"] = reviewed_due_at
-        if tool == "goal.complete":
+        if tool in {"goal.complete", "goal.progress", "goal.archive",
+                    "goal.reopen"}:
             # Same gate as task lifecycle tools: resolve title/query (or
-            # verify the id) against this user's active goals now, so the
-            # approval payload carries the exact goal_id and an ambiguous,
-            # missing, or already-completed goal is rejected visibly
-            # instead of becoming a dead or wrong approval card.
+            # verify the id) against this user's goals in the status the
+            # transition requires, so the approval payload carries the
+            # exact goal_id and an ambiguous, missing, or wrong-status
+            # goal is rejected visibly instead of becoming a dead or
+            # wrong approval card. Current status/progress go into the
+            # findings so the card shows what will actually change.
             try:
-                from .tools import resolve_active_goal
+                from .tools import (
+                    resolve_active_goal,
+                    resolve_archivable_goal,
+                    resolve_reopenable_goal,
+                )
 
-                row = resolve_active_goal(self.store, user_id, normalized)
+                resolver = {
+                    "goal.archive": resolve_archivable_goal,
+                    "goal.reopen": resolve_reopenable_goal,
+                }.get(tool, resolve_active_goal)
+                row = resolver(self.store, user_id, normalized)
             except Exception as exc:
                 item["review"]["findings"] = findings + [str(exc)[:200]]
                 return item, None
+            findings = findings + [
+                f"{tool} current status={row.get('status')} "
+                f"progress={row.get('progress', 0)}"]
+            reviewed_progress = normalized.get("progress")
             normalized = {"goal_id": row["id"]}
+            if tool == "goal.progress":
+                normalized["progress"] = reviewed_progress
         requires_approval = tool in WRITE_TOOLS
         item.update({
             "arguments": normalized,
