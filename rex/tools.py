@@ -42,7 +42,8 @@ WRITE_TOOLS = {
     "memory.remember", "memory.forget", "memory.undo",
     "notification.snooze", "notification.read",
     "longtask.create", "longtask.pause", "longtask.resume",
-    "longtask.cancel", "longtask.advance", "brief.schedule.set",
+    "longtask.cancel", "longtask.advance", "longtask.attach",
+    "brief.schedule.set",
     "occurrence.complete", "occurrence.cancel",
     "occurrence.reschedule", "notification.preferences.set",
     "conversation.preferences.set",
@@ -263,6 +264,10 @@ TOOL_DEFINITIONS = {
     "longtask.advance": {
         "title": "تقدّم خطوة واحدة في مهمة طويلة", "kind": "write",
         "description": "إكمال الخطوة الحالية فقط من مهمة طويلة جارية ومملوكة بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت رقم الخطوة قبل البطاقة، فأي تقدّم أحدث يفشل مغلقًا، وخطوة بلا أداة محلية مرفقة تبقى محاكاة صريحة.",
+    },
+    "longtask.attach": {
+        "title": "ربط أداة قراءة محلية بخطوة مهمة طويلة", "kind": "write",
+        "description": "ربط أداة محلية للقراءة فقط من القائمة المسموحة بخطوة لم تُنفّذ بعد في مهمة طويلة مملوكة غير منجزة، بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت الخطوة والأداة وحججها المطبّعة قبل البطاقة، ولا تُنفّذ الأداة عند الربط.",
     },
     "brief.schedule.set": {
         "title": "ضبط جدولة الموجز المحلي", "kind": "write",
@@ -1082,6 +1087,39 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
                     arguments.get("step_index"), "step_index", 0, 20),
             }
         return _longtask_selector(tool, arguments)
+    if tool == "longtask.attach":
+        # Proposal form: one selector + attach_tool (an allowlisted
+        # read-only tool name) + optional attach_arguments and an
+        # optional step_index the user stated; omitted step means the
+        # task's current step, pinned by local review. The nested
+        # arguments are normalized by the same validator the attached
+        # tool itself uses, so an approved card can always execute
+        # and a write/external tool can never be attached.
+        keys = set(arguments)
+        selectors = keys & {"longtask_id", "title", "query"}
+        if len(selectors) != 1 or not keys <= selectors | {
+                "attach_tool", "attach_arguments", "step_index"}:
+            raise ToolError(
+                "longtask.attach needs one selector, attach_tool and "
+                "optional attach_arguments/step_index only")
+        attach_tool = arguments.get("attach_tool")
+        if attach_tool not in READ_ONLY_TOOLS:
+            raise ToolError(
+                "longtask.attach attach_tool must be a read-only local tool",
+                "approval_required")
+        attach_arguments = arguments.get("attach_arguments", {})
+        if not isinstance(attach_arguments, dict):
+            raise ToolError("longtask.attach attach_arguments must be an object")
+        _tool, normalized_arguments = normalize_tool_call(
+            attach_tool, attach_arguments, now)
+        result = _longtask_selector(
+            tool, {k: arguments[k] for k in selectors})
+        result["attach_tool"] = attach_tool
+        result["attach_arguments"] = normalized_arguments
+        if "step_index" in arguments:
+            result["step_index"] = _integer(
+                arguments.get("step_index"), "step_index", 0, 19)
+        return result
     raise ToolError("unknown local tool", "unknown_tool")
 
 
@@ -1403,6 +1441,40 @@ def resolve_advanceable_longtask(store: Store, user_id: str,
                                  selector: dict[str, Any]) -> dict[str, Any]:
     """Exactly one running owned long task (advance one step), fail closed."""
     return _resolve_longtask(store, user_id, selector, {"running"}, "running")
+
+
+def resolve_attachable_longtask(store: Store, user_id: str,
+                                selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one not-completed/cancelled owned long task (attach)."""
+    return _resolve_longtask(
+        store, user_id, selector,
+        {"pending", "running", "paused", "interrupted"},
+        "attachable")
+
+
+def validate_attach_step(store: Store, user_id: str, row: dict[str, Any],
+                         step_index: int) -> str:
+    """Step must exist, not have run, and carry no tool yet.
+
+    Returns the step title for the approval findings/projection.
+    Fails closed so a card can never attach to a finished step or
+    silently replace an earlier attachment.
+    """
+    steps = row.get("steps") or []
+    if not 0 <= step_index < len(steps):
+        raise ToolError("longtask.attach step does not exist", "invalid_state")
+    if step_index < int(row.get("current_step", 0)):
+        raise ToolError("longtask.attach step already ran", "invalid_state")
+    try:
+        attached = store.list_long_task_tools(user_id, row["id"])
+    except Exception as exc:
+        raise ToolError(
+            "longtask.attach attachments unavailable", "invalid_state") from exc
+    if any(a.get("step_index") == step_index for a in attached):
+        raise ToolError(
+            "longtask.attach step already has a tool", "invalid_state")
+    title = steps[step_index]
+    return title[:200] if isinstance(title, str) else ""
 
 
 def resolve_any_longtask(store: Store, user_id: str,
@@ -2357,6 +2429,37 @@ def execute_local_tool(
                 result["tool_result"] = tool_result
             else:
                 result["tool_result_truncated"] = True
+    elif tool == "longtask.attach":
+        # Execution requires the review-pinned form (exact id + step);
+        # a bare selector/title proposal can never guess which step
+        # the card approved. Re-resolving and re-validating the step
+        # fails a stale card closed when the task finished, the step
+        # already ran, or another tool was attached meanwhile. The
+        # attached read-only tool is only recorded here; it runs
+        # later, when that step advances.
+        if "longtask_id" not in args or "step_index" not in args:
+            raise ToolError(
+                "longtask.attach needs a review-pinned longtask_id "
+                "and step_index", "invalid_state")
+        row = resolve_attachable_longtask(store, user_id, args)
+        step_title = validate_attach_step(
+            store, user_id, row, args["step_index"])
+        attached = store.attach_long_task_tool(
+            user_id, row["id"], args["step_index"], args["attach_tool"],
+            args["attach_arguments"], now=now,
+            _manage_transaction=manage_transaction,
+        )
+        result = {
+            "id": row["id"], "title": row["title"],
+            "status": row["status"],
+            "step_index": args["step_index"],
+            "step_title": step_title,
+            "attached_tool": attached.get("tool", args["attach_tool"]),
+            "attachment_status": attached.get("status", "pending"),
+            "executed": False,
+            "live": False,
+            "external_action": False,
+        }
     elif tool == "task.undo":
         # Execution requires the review-pinned form: a bare selector
         # has no pinned change, so it can never guess what to undo.
@@ -2577,6 +2680,7 @@ __all__ = [
     "TOOL_DEFINITIONS",
     "WRITE_TOOLS", "ToolError", "execute_local_tool", "normalize_tool_call",
     "resolve_active_goal", "resolve_advanceable_longtask",
+    "resolve_attachable_longtask", "validate_attach_step",
     "resolve_archivable_goal",
     "resolve_any_longtask", "resolve_cancellable_longtask",
     "resolve_open_task",

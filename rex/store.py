@@ -3424,8 +3424,15 @@ class Store:
     def attach_long_task_tool(
         self, user_id: str, task_id: str, step_index: int, tool: str,
         arguments: dict[str, Any], now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
-        """Attach a read-only tool to one not-yet-run long-task step."""
+        """Attach a read-only tool to one not-yet-run long-task step.
+
+        ``_manage_transaction=False`` lets an approval executor attach
+        inside the approval-consumption transaction, so the card and
+        the attachment commit or roll back together; the caller then
+        owns commit/rollback and this method never issues either.
+        """
         from .tools import READ_ONLY_TOOLS, normalize_tool_call
 
         now = time.time() if now is None else now
@@ -3434,7 +3441,8 @@ class Store:
         if tool not in READ_ONLY_TOOLS:
             raise LongTaskError("long tasks allow read-only tools only", "approval_required")
         tool, arguments = normalize_tool_call(tool, arguments, now)
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
             ).fetchone()

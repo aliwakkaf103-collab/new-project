@@ -600,6 +600,41 @@ class RexService:
                    else " simulation=true (no attached local tool)")]
             normalized = {"longtask_id": row["id"],
                           "step_index": step_index}
+        if tool == "longtask.attach":
+            # Pin the exact step + read-only tool + normalized nested
+            # arguments the card would attach. A completed/cancelled
+            # task, a step that already ran, or a step that already
+            # carries a tool is rejected visibly instead of becoming
+            # a dead or replacing card. Step title and tool name go
+            # into findings so the card is informed; attaching never
+            # executes the tool.
+            try:
+                from .tools import (
+                    resolve_attachable_longtask,
+                    validate_attach_step,
+                )
+
+                row = resolve_attachable_longtask(
+                    self.store, user_id, normalized)
+                step_index = normalized.get(
+                    "step_index", int(row.get("current_step", 0)))
+                step_title = validate_attach_step(
+                    self.store, user_id, row, step_index)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                f"longtask.attach step={step_index}/"
+                f"{row.get('total_steps', 0)}"
+                + (f" step_title={step_title}" if step_title else "")
+                + f" attach_tool={normalized['attach_tool']}"
+                + " executes_on_advance=true"]
+            normalized = {
+                "longtask_id": row["id"],
+                "step_index": step_index,
+                "attach_tool": normalized["attach_tool"],
+                "attach_arguments": normalized["attach_arguments"],
+            }
         if tool == "task.undo":
             # Resolve the selector to one owned task and pin the exact
             # history change the card would undo. A task with no
