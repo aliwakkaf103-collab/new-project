@@ -50,7 +50,7 @@ WRITE_TOOLS = {
     "occurrence.complete", "occurrence.cancel",
     "occurrence.reschedule", "notification.preferences.set",
     "conversation.preferences.set", "brief.outbox.clear",
-    "conversation.clear",
+    "conversation.clear", "task.delete", "goal.delete",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -334,6 +334,14 @@ TOOL_DEFINITIONS = {
         "title": "مسح تاريخ المحادثة المحفوظ محليًا",
         "kind": "write",
         "description": "مسح رسائل المحادثة المحفوظة محليًا باختيار المستخدم فقط بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت عدد الرسائل قبل البطاقة، فإذا انحفظت رسالة جديدة بعدها يفشل مغلقًا، وتفضيلات الحفظ نفسها لا تتغير ولا يُرسل شي خارجيًا.",
+    },
+    "task.delete": {
+        "title": "حذف مهمة محلية نهائيًا", "kind": "write",
+        "description": "حذف مهمة مملوكة واحدة نهائيًا بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت العنوان والحالة قبل البطاقة، فإذا تغيّرت المهمة بعدها يفشل مغلقًا، والحذف لا يُسترجع بالتراجع.",
+    },
+    "goal.delete": {
+        "title": "حذف هدف محلي نهائيًا", "kind": "write",
+        "description": "حذف هدف مملوك واحد نهائيًا بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت العنوان والحالة قبل البطاقة، فإذا تغيّر الهدف بعدها يفشل مغلقًا، والحذف لا يُسترجع بالتراجع.",
     },
     "conversation.preferences.set": {
         "title": "ضبط تفضيلات سياق المحادثة المحلية", "kind": "write",
@@ -992,6 +1000,25 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         }
     if tool in {"task.complete", "reminder.cancel"}:
         return _task_selector(tool, arguments)
+    if tool == "task.delete":
+        # Proposal form is one selector only: the model never pins
+        # what it saw. Local review resolves the task (any status)
+        # and pins its exact title/status into the approval payload;
+        # that normalized form is re-validated here at execution, so
+        # a task renamed or completed after the card is not deleted
+        # in a state the user never approved.
+        if set(arguments) == {"task_id", "expected_title",
+                              "expected_status"}:
+            status = arguments.get("expected_status")
+            if status not in {"pending", "fired", "done", "cancelled"}:
+                raise ToolError("invalid task.delete expected_status")
+            return {
+                "task_id": _string(arguments.get("task_id"), "task_id", 180),
+                "expected_title": _string(
+                    arguments.get("expected_title"), "expected_title", 500),
+                "expected_status": status,
+            }
+        return _task_selector(tool, arguments)
     if tool == "task.undo":
         # Proposal form is one selector only: the model never names a
         # history row. Local review resolves the task and pins the
@@ -1068,6 +1095,21 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "target_at": target_at,
         }
     if tool in {"goal.complete", "goal.archive", "goal.reopen"}:
+        return _goal_selector(tool, arguments)
+    if tool == "goal.delete":
+        # Same discipline as task.delete: selector-only proposal,
+        # review pins exact title/status, execution re-validates.
+        if set(arguments) == {"goal_id", "expected_title",
+                              "expected_status"}:
+            status = arguments.get("expected_status")
+            if status not in {"active", "completed", "archived"}:
+                raise ToolError("invalid goal.delete expected_status")
+            return {
+                "goal_id": _string(arguments.get("goal_id"), "goal_id", 180),
+                "expected_title": _string(
+                    arguments.get("expected_title"), "expected_title", 500),
+                "expected_status": status,
+            }
         return _goal_selector(tool, arguments)
     if tool == "goal.undo":
         # Proposal form is one selector only: the model never names a
@@ -1357,6 +1399,13 @@ def resolve_reopenable_task(store: Store, user_id: str,
 ALL_TASK_STATUSES = OPEN_TASK_STATUSES | FINISHED_TASK_STATUSES
 
 
+def resolve_deletable_task(store: Store, user_id: str,
+                           selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one owned task in any status (delete), fail closed."""
+    return _resolve_task(store, user_id, selector, ALL_TASK_STATUSES,
+                         "owned")
+
+
 def resolve_undoable_task(store: Store, user_id: str,
                           selector: dict[str, Any]) -> dict[str, Any]:
     """One owned task (any status) with a pinned undoable change.
@@ -1492,6 +1541,14 @@ def resolve_active_goal(store: Store, user_id: str,
                         selector: dict[str, Any]) -> dict[str, Any]:
     """Exactly one active owned goal (complete/progress), fail closed."""
     return _resolve_goal(store, user_id, selector, {"active"}, "active")
+
+
+def resolve_deletable_goal(store: Store, user_id: str,
+                           selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one owned goal in any status (delete), fail closed."""
+    return _resolve_goal(
+        store, user_id, selector,
+        {"active", "completed", "archived"}, "owned")
 
 
 def resolve_archivable_goal(store: Store, user_id: str,
@@ -2746,6 +2803,35 @@ def execute_local_tool(
             "cleared": cleared, "remaining": 0,
             "live": False, "external_delivery": False,
         }
+    elif tool in {"task.delete", "goal.delete"}:
+        # Execution requires the review-pinned form: a bare selector
+        # never deletes. The row is re-resolved and its title/status
+        # must still match what the card showed, so a rename or a
+        # status change after the card fails closed instead of
+        # deleting in an unapproved state. Deletion runs inside the
+        # approval transaction and is not undoable.
+        id_key = "task_id" if tool == "task.delete" else "goal_id"
+        if "expected_title" not in args or "expected_status" not in args:
+            raise ToolError(
+                f"{tool} needs review-pinned arguments", "not_reviewed")
+        if tool == "task.delete":
+            row = resolve_deletable_task(store, user_id, args)
+            delete = store.delete_task
+        else:
+            row = resolve_deletable_goal(store, user_id, args)
+            delete = store.delete_goal
+        if (row.get("title") != args["expected_title"]
+                or row.get("status") != args["expected_status"]):
+            raise ToolError(
+                f"{tool} target changed since approval", "stale_delete")
+        if not delete(user_id, row["id"], now=now,
+                      _manage_transaction=manage_transaction):
+            raise ToolError(f"{tool} target not found", "not_found")
+        result = {
+            "deleted": True, "title": row["title"],
+            "status": row["status"], "undoable": False,
+            "live": False, "external_delivery": False,
+        }
     elif tool == "conversation.clear":
         # Execution requires the review-pinned count: a bare proposal
         # never wipes a history whose size the user did not approve.
@@ -3125,7 +3211,8 @@ __all__ = [
     "WRITE_TOOLS", "ToolError", "execute_local_tool", "normalize_tool_call",
     "resolve_active_goal", "resolve_advanceable_longtask",
     "resolve_attachable_longtask", "validate_attach_step",
-    "resolve_archivable_goal",
+    "resolve_archivable_goal", "resolve_deletable_goal",
+    "resolve_deletable_task",
     "resolve_any_longtask", "resolve_cancellable_longtask",
     "resolve_open_task",
     "resolve_pausable_longtask", "resolve_reopenable_goal",

@@ -2104,9 +2104,13 @@ class Store:
             )
             return self.get_task(user_id, task_id)
 
-    def delete_task(self, user_id: str, task_id: str, now: float | None = None) -> bool:
+    def delete_task(self, user_id: str, task_id: str, now: float | None = None,
+                    _manage_transaction: bool = True) -> bool:
+        # _manage_transaction=False lets an approval executor delete
+        # inside the approval transaction so both commit/roll back.
         now = float(time.time() if now is None else now)
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             if self.get_task(user_id, task_id) is None:
                 return False
             before = self._task_snapshot(user_id, task_id)
@@ -4208,9 +4212,13 @@ class Store:
             user_id, goal_id, {"status": "completed"}, now, _manage_transaction
         )
 
-    def delete_goal(self, user_id: str, goal_id: str, now: float | None = None) -> bool:
+    def delete_goal(self, user_id: str, goal_id: str, now: float | None = None,
+                    _manage_transaction: bool = True) -> bool:
+        # _manage_transaction=False lets an approval executor delete
+        # inside the approval transaction so both commit/roll back.
         now = time.time() if now is None else now
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             before = self.get_goal(user_id, goal_id)
             cur = self.db.execute("DELETE FROM goals WHERE id=? AND user_id=?", (goal_id, user_id))
             if cur.rowcount:
