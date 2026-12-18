@@ -459,7 +459,6 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                     status TEXT NOT NULL DEFAULT 'pending',
                     created_at REAL NOT NULL,
                     claimed_at REAL,
-                    digest_until REAL,
                     UNIQUE(user_id, due_at)
                 );
                 CREATE INDEX IF NOT EXISTS brief_outbox_user
@@ -594,11 +593,6 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                 self.db.execute("ALTER TABLE personal_promises ADD COLUMN due_at REAL")
             if "reminded_at" not in promise_columns:
                 self.db.execute("ALTER TABLE personal_promises ADD COLUMN reminded_at REAL")
-            outbox_columns = {
-                row["name"] for row in self.db.execute("PRAGMA table_info(brief_outbox)").fetchall()
-            }
-            if "digest_until" not in outbox_columns:
-                self.db.execute("ALTER TABLE brief_outbox ADD COLUMN digest_until REAL")
             file_metadata_columns = {
                 row["name"] for row in self.db.execute("PRAGMA table_info(file_metadata)").fetchall()
             }
@@ -3834,19 +3828,6 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
             self._audit_locked(user_id, "brief.outbox_cleared", {"cleared": count}, now)
             return count
 
-    def _brief_frequency_cap(self, user_id: str) -> int:
-        preference = self.get_notification_type_preference(user_id, "brief")
-        return max(0, min(1000, int(preference["frequency_cap"])))
-
-    def _brief_frequency_window(self, user_id: str) -> int:
-        preference = self.get_notification_type_preference(user_id, "brief")
-        return max(1, min(10080, int(preference["window_minutes"])))
-
-    def _brief_digest_delay(self, user_id: str, now: float | None = None) -> int:
-        del now
-        preference = self.get_notification_type_preference(user_id, "brief")
-        return max(0, min(10080, int(preference["digest_after_minutes"])))
-
     def claim_due_briefs(self, user_id: str, now: float | None = None) -> dict[str, Any]:
         """Claim due local briefs once and return fresh read-only snapshots.
 
@@ -3871,13 +3852,10 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                     }
                 pending = self.db.execute(
                     """
-                    SELECT * FROM brief_outbox
-                    WHERE user_id=? AND (
-                        status='pending' OR (status='digest' AND digest_until<=?)
-                    )
+                    SELECT * FROM brief_outbox WHERE user_id=? AND status='pending'
                     ORDER BY due_at,created_at LIMIT 20
                     """,
-                    (user_id, now),
+                    (user_id,),
                 ).fetchall()
                 if not self.notification_type_enabled(user_id, "brief"):
                     self.db.commit()
@@ -3912,11 +3890,8 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                         "external_delivery": False, "live": False,
                     }
 
-                deferred: list[dict[str, Any]] = []
-                frequency_deferred_at: float | None = None
                 if schedule["next_at"] <= now:
                     due_at = float(schedule["next_at"])
-                    digest_delay = self._brief_digest_delay(user_id, now)
                     existing = self.db.execute(
                         "SELECT id FROM brief_outbox WHERE user_id=? AND due_at=?",
                         (user_id, due_at),
@@ -3927,47 +3902,18 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                     if existing is None and count >= MAX_BRIEF_OUTBOX:
                         raise StoreError("brief outbox storage limit reached")
                     if existing is None:
-                        frequency_window = self._brief_frequency_window(user_id)
-                        recent = self.db.execute(
+                        outbox_id = _new_id()
+                        self.db.execute(
                             """
-                            SELECT COUNT(*) AS count FROM brief_outbox
-                            WHERE user_id=? AND created_at>=?
+                            INSERT INTO brief_outbox(id,user_id,due_at,status,created_at,claimed_at)
+                            VALUES(?,? ,?,'pending',?,NULL)
                             """,
-                            (user_id, now - frequency_window * 60),
-                        ).fetchone()
-                        frequency_cap = self._brief_frequency_cap(user_id)
-                        if frequency_cap > 0 and recent["count"] >= frequency_cap:
-                            frequency_deferred_at = now + self._brief_frequency_window(user_id) * 60
-                            deferred.append({
-                                "kind": "brief", "deliver_at": frequency_deferred_at,
-                                "reason": "frequency_cap",
-                            })
-                            self._audit_locked(
-                                user_id, "brief.deferred",
-                                {"reason": "frequency_cap", "deliver_at": frequency_deferred_at}, now,
-                            )
-                        if frequency_deferred_at is None:
-                            outbox_id = _new_id()
-                            digest_until = None
-                            status = "pending"
-                            if digest_delay > 0:
-                                status = "digest"
-                                digest_until = due_at + digest_delay * 60
-                            self.db.execute(
-                                """
-                                INSERT INTO brief_outbox(
-                                    id,user_id,due_at,status,created_at,claimed_at,digest_until
-                                ) VALUES(?,? ,? ,?,? ,NULL,?)
-                                """,
-                                (outbox_id, user_id, due_at, status, now, digest_until),
-                            )
-                            self._audit_locked(
-                                user_id, "brief.scheduled",
-                                {
-                                    "outbox_id": outbox_id, "due_at": due_at,
-                                    "status": status, "digest_until": digest_until,
-                                }, now,
-                            )
+                            (outbox_id, user_id, due_at, now),
+                        )
+                        self._audit_locked(
+                            user_id, "brief.scheduled",
+                            {"outbox_id": outbox_id, "due_at": due_at}, now,
+                        )
                     interval = int(schedule["interval_minutes"]) * 60
                     next_due = due_at + interval
                     # Coalesce missed intervals rather than creating a burst of briefs.
@@ -3977,8 +3923,6 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                         next_due += interval
                     else:
                         raise StoreError("cannot advance brief schedule")
-                    if frequency_deferred_at is not None:
-                        next_due = max(next_due, frequency_deferred_at)
                     self.db.execute(
                         "UPDATE brief_schedules SET next_at=?,updated_at=? WHERE user_id=?",
                         (next_due, now, user_id),
@@ -3986,36 +3930,20 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
 
                 rows = self.db.execute(
                     """
-                    SELECT * FROM brief_outbox
-                    WHERE user_id=? AND (
-                        status='pending' OR (status='digest' AND digest_until<=?)
-                    )
+                    SELECT * FROM brief_outbox WHERE user_id=? AND status='pending'
                     ORDER BY due_at,created_at LIMIT 20
                     """,
-                    (user_id, now),
+                    (user_id,),
                 ).fetchall()
                 items: list[dict[str, Any]] = []
-                future_digests = self.db.execute(
-                    """
-                    SELECT id,due_at,digest_until FROM brief_outbox
-                    WHERE user_id=? AND status='digest' AND digest_until>?
-                    ORDER BY digest_until
-                    """,
-                    (user_id, now),
-                ).fetchall()
-                for row in future_digests:
-                    deferred.append({
-                        "kind": "brief", "outbox_id": row["id"], "due_at": row["due_at"],
-                        "deliver_at": row["digest_until"], "reason": "digest_delay",
-                    })
                 for row in rows:
                     brief = build_local_brief(self, user_id, now)
                     if len(canonical_json(brief).encode("utf-8")) > MAX_TOOL_RESULT_BYTES:
                         raise StoreError("local brief exceeds the safety bound")
                     claimed = self.db.execute(
                         """
-                        UPDATE brief_outbox SET status='claimed',claimed_at=?,digest_until=NULL
-                        WHERE id=? AND user_id=? AND status IN ('pending','digest')
+                        UPDATE brief_outbox SET status='claimed',claimed_at=?
+                        WHERE id=? AND user_id=? AND status='pending'
                         """,
                         (now, row["id"], user_id),
                     )
@@ -4034,7 +3962,7 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                 ).fetchone()["next_at"]
                 self.db.commit()
                 return {
-                    "items": items, "deferred": deferred, "next_at": next_at,
+                    "items": items, "deferred": [], "next_at": next_at,
                     "quiet_hours": False, "delivery": "local_outbox",
                     "external_delivery": False, "live": False,
                 }
@@ -4437,7 +4365,6 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                 {
                     "id": row["id"], "due_at": row["due_at"], "status": row["status"],
                     "created_at": row["created_at"], "claimed_at": row["claimed_at"],
-                    "digest_until": row["digest_until"],
                 }
                 for row in brief_outbox
             ],
@@ -4913,13 +4840,12 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
             for item in brief_outbox:
                 self.db.execute(
                     """
-                    INSERT INTO brief_outbox(
-                        id,user_id,due_at,status,created_at,claimed_at,digest_until
-                    ) VALUES(?,?,?,?,?,?,?)
+                    INSERT INTO brief_outbox(id,user_id,due_at,status,created_at,claimed_at)
+                    VALUES(?,?,?,?,?,?)
                     """,
                     (
                         _new_id(), user_id, item["due_at"], item["status"],
-                        item["created_at"], item["claimed_at"], item["digest_until"],
+                        item["created_at"], item["claimed_at"],
                     ),
                 )
             for file_index, item in enumerate(files):
@@ -5343,18 +5269,13 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
         if not isinstance(item, dict):
             raise StoreError("invalid brief outbox backup")
         status = item.get("status")
-        if status not in {"pending", "claimed", "digest"}:
+        if status not in {"pending", "claimed"}:
             raise StoreError("invalid brief outbox status")
         claimed_at = cls._number(item, "claimed_at", optional=True)
-        digest_until = cls._number(item, "digest_until", optional=True)
         if status == "claimed" and claimed_at is None:
             raise StoreError("claimed brief backup needs a claim time")
-        if status in {"pending", "digest"} and claimed_at is not None:
-            raise StoreError("unfinished brief backup cannot have a claim time")
-        if status == "digest" and digest_until is None:
-            raise StoreError("digest brief backup needs a release time")
-        if status != "digest" and digest_until is not None:
-            raise StoreError("non-digest brief backup cannot have a release time")
+        if status == "pending" and claimed_at is not None:
+            raise StoreError("pending brief backup cannot have a claim time")
         item_id = item.get("id")
         if item_id is not None and (
             not isinstance(item_id, str) or not item_id or len(item_id) > 180
@@ -5365,7 +5286,6 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
             "status": status,
             "created_at": cls._number(item, "created_at"),
             "claimed_at": claimed_at,
-            "digest_until": digest_until,
         }
 
     @classmethod
