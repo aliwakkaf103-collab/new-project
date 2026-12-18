@@ -57,6 +57,12 @@ from .tools import (
     normalize_tool_call,
     tool_catalog,
 )
+from .voice import (
+    MAX_SPEECH_TEXT_CHARACTERS,
+    VoicePreparationError,
+    prepare_syrian_speech,
+    syrian_voice_readiness,
+)
 
 COOKIE = "rex_session"
 STATIC_DIR = Path(__file__).parent / "static"
@@ -204,6 +210,11 @@ class RestoreIn(BaseModel):
 
 class BriefingIn(BaseModel):
     scenario: str = Field(default="complete", max_length=30)
+
+
+class SyrianSpeechPreviewIn(BaseModel):
+    text: str = Field(max_length=MAX_SPEECH_TEXT_CHARACTERS)
+    model_config = {"extra": "forbid"}
 
 
 class BriefScheduleIn(BaseModel):
@@ -984,6 +995,22 @@ def create_app(
     @router.get("/api/briefs/proactive")
     def current_proactive_brief(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
         return build_local_brief(store, context.user_id, clock())
+
+    @router.get("/api/voice/syrian/readiness")
+    def voice_syrian_readiness(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return syrian_voice_readiness()
+
+    @router.post("/api/voice/syrian/text-preview")
+    def voice_syrian_text_preview(
+        payload: SyrianSpeechPreviewIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        try:
+            return prepare_syrian_speech(payload.text)
+        except VoicePreparationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.get("/api/briefs/schedule")
     def brief_schedule(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
