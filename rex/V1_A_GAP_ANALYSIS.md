@@ -99,7 +99,7 @@ Implemented and tested together:
 
 Evidence: the focused calendar/security/portability set passed **14 tests**; the complete Rex suite passed **200 tests**; the full repository run passed **1587 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
 
-Limits: this is a local calendar API/store increment, not a synced Google Calendar integration or sent invitation. Grouped notification digests/frequency caps and complete missed-promise workflows remain later E work.
+Limits: this is a local calendar API/store increment, not a synced Google Calendar integration or sent invitation. Grouped notification digests/frequency caps were addressed in E2; the later E3 batch adds local missed-promise prompts.
 
 ## Completed batch E2a: grouped inbox and consented per-type controls
 
@@ -112,7 +112,7 @@ Implemented and tested together:
 
 Evidence: the focused notification/control/security/portability/calendar set passed **28 tests**; the complete Rex suite passed **204 tests**; the full repository run passed **1591 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
 
-Limits: E2a persists digest/cap preferences but does not yet enforce digest delivery or frequency caps during `deliver_due`; E2b covers task enforcement below. Brief digest/cap scheduling and missed-promise reschedule/complete/drop tracking remain later E work.
+Limits: E2a persists digest/cap preferences but does not yet enforce digest delivery or frequency caps during `deliver_due`; E2b covers task enforcement below. Brief digest/cap scheduling remains later work; E3 provides only local missed-promise acknowledgement/snooze, not reschedule/complete/drop actions.
 
 ## Completed batch E2b: task digest release and frequency-cap enforcement
 
@@ -125,7 +125,21 @@ Implemented and tested together:
 
 Evidence: the focused delivery/control/notification/scheduling set passed **18 tests**; the complete Rex suite passed **208 tests**; the full repository run passed **1595 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
 
-Limits: digest grouping is per notification and in-app only; no external channel is sent. Brief outbox digest-delay/frequency-cap scheduling is not yet enforced, and missed-promise tracking remains later E work.
+Limits: digest grouping is per notification and in-app only; no external channel is sent. Brief outbox digest-delay/frequency-cap scheduling is not yet enforced; E3 adds local missed-promise prompt tracking.
+
+## Completed batch E3: owner-scoped local missed-promise prompts
+
+Implemented and tested together:
+
+1. Derived read-only missed-promise items from overdue pending/fired task occurrences, joining their existing reminders without duplicating a task and its notification. Occurrence keys provide stable per-occurrence IDs across reminder snooze and recurrence; due-time binding makes rescheduling invalidate the old acknowledgement/snooze decision.
+2. Added the additive v7 `missed_promise_states` table with owner, task/occurrence identity, due-time binding, and local acknowledgement/snooze timestamps. It does not store task completion or notification delivery state. The per-owner 1,000-state cap is shared by writes, export, and restore; writes reaching the cap prune resolved, rescheduled, and expired-snooze rows, and over-cap legacy exports fail closed rather than emitting an unrestorable backup.
+3. Added owner-scoped acknowledgement and bounded snooze transitions using 5, 15, 30, or 60 minutes. Acknowledgement suppresses only the local prompt, and snooze defers only that prompt. Neither action completes/reschedules a task, reads/snoozes its notification, or performs external delivery.
+4. Added bounded list pages with total counts and indexed single-occurrence action lookup. The proactive brief fetches only visible prompts and fairly interleaves missed, goal, and paused-task groups within its 20-item cap. Authenticated, CSRF-protected local list/acknowledge/snooze routes do not repurpose consent-based `/api/promises` CRUD.
+5. Added validated backup/restore with fresh task/occurrence ID remapping, legacy-backup compatibility, due-binding migration coverage, strict snooze/timestamp/extra-field validation, and account-deletion enumeration/cascade coverage.
+
+Evidence: the focused missed-promise regression set passed **13 tests**; the final complete repository run passed **1665 passed, 10 skipped, 16 deselected, 30 warnings in 133.26s**. Ruff, Bandit, Python compilation, JavaScript syntax checks, query-plan inspection, and `git diff --check` passed. Full-run log: `/tmp/missed-promise-review-final.log`.
+
+Limits: this is a local prompt-state layer, not general conversation-promise tracking, external delivery, notification synchronization, or a substitute for explicit task completion/rescheduling. Brief digest/cap scheduling and production device/offline acceptance remain separate work.
 
 ## Completed batch C1: bounded editable document creation and retention
 
@@ -291,8 +305,8 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 - Telegram channel preparation is a disabled catalog/readiness manifest only. It reads no bot token, exposes no send/publish route, and performs no network or external delivery; activation requires separate explicit approval.
 - Evidence: the complete Rex suite passed **115 tests in 17.22s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1497 passed, 10 skipped, 16 deselected, 3 failed in 168.61s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-channels.log`. This is disabled-preparation evidence only, not an activated channel or delivery test.
 - Local day/week/agenda calendar, event creation/editing, conflict/buffer analysis, and invitation drafts without sending (E1 is complete above; live calendar sync remains disabled).
-- Grouped notification center, per-type disable controls, task digest timing/frequency caps, and consented in-app channel preferences (E2a/E2b complete; brief digest/cap scheduling and E3 missed-promise actions remain).
-- Complete missed-promise tracking and neutral reschedule/complete/drop actions.
+- Grouped notification center, per-type disable controls, task digest timing/frequency caps, and consented in-app channel preferences (E2a/E2b complete; brief digest/cap scheduling remains).
+- Owner-scoped local missed-promise acknowledgement and snooze are complete (E3); neutral reschedule/complete/drop actions and external delivery remain outside scope.
 
 ### F — Security, PWA, portability, and acceptance evidence
 

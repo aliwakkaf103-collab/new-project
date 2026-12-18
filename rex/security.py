@@ -31,6 +31,7 @@ OWNER_COUNT_QUERIES = {
     "memory_derivatives": "SELECT COUNT(*) FROM memory_derivatives WHERE user_id=?",
     "memory_history": "SELECT COUNT(*) FROM memory_history WHERE user_id=?",
     "memory_metadata": "SELECT COUNT(*) FROM memory_metadata WHERE user_id=?",
+    "missed_promise_states": "SELECT COUNT(*) FROM missed_promise_states WHERE user_id=?",
     "notification_history": "SELECT COUNT(*) FROM notification_history WHERE user_id=?",
     "notification_preferences": "SELECT COUNT(*) FROM notification_preferences WHERE user_id=?",
     "notification_type_preferences": "SELECT COUNT(*) FROM notification_type_preferences WHERE user_id=?",

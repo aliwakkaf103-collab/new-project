@@ -54,6 +54,12 @@ from .integrations import (
     build_briefing,
     fetch_provider,
 )
+from .missed_promises import (
+    DEFAULT_MISSED_PROMISE_LIST_LIMIT,
+    MAX_MISSED_PROMISE_LIST_ITEMS,
+    MISSED_PROMISE_SNOOZE_OPTIONS,
+    MissedPromiseError,
+)
 from .notifications import NotificationControlError
 from .personal import build_local_brief
 from .personalization import PersonalizationError
@@ -666,6 +672,13 @@ def create_app(
         status = 404 if exc.code == "not_found" else 409
         return _json_error(status, str(exc), exc.code)
 
+    @app.exception_handler(MissedPromiseError)
+    async def missed_promise_error(_request: Request, exc: MissedPromiseError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else (
+            409 if exc.code == "invalid_state" else 400
+        )
+        return _json_error(status, str(exc), exc.code)
+
     @app.exception_handler(TaskError)
     async def task_error(_request: Request, exc: TaskError) -> JSONResponse:
         status = 404 if exc.code == "not_found" else 409
@@ -1082,6 +1095,65 @@ def create_app(
                 context.user_id, promise_id, payload.status, clock(), confirm=payload.confirm
             ),
             "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.get("/api/missed-promises")
+    def missed_promises(
+        limit: int = Query(
+            default=DEFAULT_MISSED_PROMISE_LIST_LIMIT,
+            ge=1, le=MAX_MISSED_PROMISE_LIST_ITEMS,
+        ),
+        offset: int = Query(default=0, ge=0),
+        context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        now = clock()
+        page = store.missed_promise_page(
+            context.user_id, now, limit=limit, offset=offset
+        )
+        pending = store.missed_promise_page(
+            context.user_id, now, limit=1, visible_only=True
+        )
+        return {
+            "items": page["items"],
+            "total": page["total"],
+            "limit": page["limit"],
+            "offset": page["offset"],
+            "has_more": page["has_more"],
+            "counts": {
+                "total": page["total"], "pending": pending["total"],
+                "returned": len(page["items"]),
+            },
+            "options": list(MISSED_PROMISE_SNOOZE_OPTIONS),
+            "mode": "local_mock", "live": False,
+            "external_action": False, "external_delivery": False,
+        }
+
+    @router.post("/api/missed-promises/{promise_id}/acknowledge")
+    @router.post("/api/promises/{promise_id}/acknowledge")
+    def acknowledge_missed_promise(
+        promise_id: str, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            "item": store.acknowledge_missed_promise(
+                context.user_id, promise_id, clock()
+            ),
+            "mode": "local_mock", "live": False,
+            "external_action": False, "external_delivery": False,
+        }
+
+    @router.post("/api/missed-promises/{promise_id}/snooze")
+    @router.post("/api/promises/{promise_id}/snooze")
+    def snooze_missed_promise(
+        promise_id: str, payload: SnoozeIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        return {
+            "item": store.snooze_missed_promise(
+                context.user_id, promise_id, payload.minutes, clock()
+            ),
+            "options": list(MISSED_PROMISE_SNOOZE_OPTIONS),
+            "mode": "local_mock", "live": False,
+            "external_action": False, "external_delivery": False,
         }
 
     @router.post("/api/import/preview")

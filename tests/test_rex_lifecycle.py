@@ -146,7 +146,9 @@ def test_follow_up_reports_overdue_tasks_and_local_reminders_only(tmp_path):
         overdue["id"]
     ]
     assert result["live"] is False
-    assert result["promises"] == []
+    assert len(result["promises"]) == 1
+    assert result["promises"][0]["task_id"] == overdue["id"]
+    assert result["counts"]["promises"] == 1
 
 
 def test_fired_occurrence_can_be_rescheduled_after_read(tmp_path):
