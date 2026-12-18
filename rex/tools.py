@@ -31,7 +31,7 @@ READ_ONLY_TOOLS = {
     "goal.history", "longtask.detail", "audit.list",
     "task.detail", "goal.detail", "memory.detail", "file.detail",
     "notification.detail", "approval.detail", "brief.outbox",
-    "longtask.history", "memory.derivatives",
+    "longtask.history", "memory.derivatives", "followup.local",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -164,6 +164,10 @@ TOOL_DEFINITIONS = {
     "memory.derivatives": {
         "title": "عرض مشتقات ذاكرة محلية", "kind": "read",
         "description": "عرض ما ارتبط بذاكرة مملوكة واحدة بمفتاحها الدقيق (مهام/إشعارات/موجزات مرتبطة وحالتها) بحد أقصى محدود ودون معرّفات داخلية؛ قراءة فقط لا تحذف ولا تلغي شيئًا.",
+    },
+    "followup.local": {
+        "title": "عرض متابعة محلية فائتة", "kind": "read",
+        "description": "عرض المهام والتذكيرات المحلية المملوكة التي فات موعدها ضمن نافذة أيام محدودة (عنوان وحالة وموعد) دون معرّفات داخلية؛ قراءة فقط لا تنفّذ ولا ترسل شيئًا.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -625,6 +629,15 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             raise ToolError("invalid brief.outbox status")
         limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
         return {"status": status, "limit": limit}
+    if tool == "followup.local":
+        # Read-only missed-items window: bounded days + limit only.
+        # The model can never name a user or turn this into a send.
+        if not set(arguments) <= {"days", "limit"}:
+            raise ToolError("invalid followup.local arguments")
+        return {
+            "days": _integer(arguments.get("days", 7), "days", 1, 90),
+            "limit": _integer(arguments.get("limit", 20), "limit", 1, 50),
+        }
     if tool == "audit.list":
         # Read-only audit slice: optional event query + bounded limit
         # only. Hashes and raw event data never leave the store.
@@ -2204,6 +2217,40 @@ def execute_local_tool(
             "total": len(rows),
             "truncated": len(rows) > args["limit"],
             "delivery": "local_outbox",
+            "external_delivery": False,
+            "citation_scope": "owner_only",
+        }
+    elif tool == "followup.local":
+        # Owner-scoped missed window from the store; project title/
+        # status/due only -- raw rows carry ids, user_id and
+        # idempotency keys that never leave through this read.
+        # Promises are not tracked locally yet, reported honestly.
+        data = store.follow_up(user_id, days=args["days"], now=now)
+        def _missed(rows):
+            return [
+                {"title": (r["title"][:200]
+                           if isinstance(r.get("title"), str) else None),
+                 "title_truncated": (
+                     isinstance(r.get("title"), str)
+                     and len(r["title"]) > 200),
+                 "status": r.get("status"),
+                 "due_at": r.get("due_at")}
+                for r in rows[:args["limit"]]
+            ]
+        tasks = data.get("tasks") or []
+        reminders = data.get("reminders") or []
+        result = {
+            "window": data.get("window"),
+            "tasks": _missed(tasks),
+            "reminders": _missed(reminders),
+            "promises": [],
+            "counts": {"tasks": len(tasks),
+                       "reminders": len(reminders),
+                       "promises": 0},
+            "truncated": (len(tasks) > args["limit"]
+                          or len(reminders) > args["limit"]),
+            "promises_tracked": False,
+            "live": False,
             "external_delivery": False,
             "citation_scope": "owner_only",
         }
