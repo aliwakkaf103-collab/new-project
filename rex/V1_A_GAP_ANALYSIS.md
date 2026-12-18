@@ -357,3 +357,15 @@ Implemented and tested together:
 Acceptance focus: no real sending, no token or credential lookup, no external delivery, no real phone number or message body in code, and honest `prepared` / `simulated` / `live: false` labelling (CAP-B-122, CHAN-A01..A15, CHAN-X07, CHAN-Z03, VOI-B02, LONG-B08).
 
 Evidence: the complete Rex suite passed **245 tests in 38.24s** (237 before this batch plus 8 new); Ruff reported all checks passed; the full repository run reached **1623 passed, 10 skipped, 16 deselected, 0 failed in 121.60s**. This is disabled-preparation and simulation evidence only: no WhatsApp or Telegram message, no audio, no credential, and no external delivery was exercised, and the batch makes no activation, dialect-quality, or delivery claim.
+
+## Completed batch: D2 defect fixes (occurrence-scoped completion, courtesy-phrase guard, honest idempotent wording)
+
+Implemented and tested together as fixes to the reviewed D2 defects, without changing the documented D1 boundary (the correction-pattern detector remains not implemented):
+
+1. Chat task completion is now occurrence-scoped: `_complete_task_followup` resolves the current open occurrence (already-due first, else earliest upcoming) through `store.complete_occurrence`, so a recurring series stays `pending`, advances, and reports `series_preserved: true`; a one-shot task still resolves to `done`. The whole-series `update_task(status="done")` path is no longer reachable from chat follow-ups.
+2. Courtesy phrases never ask a question and never mutate: `_correction_attempt` replaces the broad negation-prefix check, and `_negation_value` refuses courtesy tokens («مو مشكلة», «لا بأس», «لا تمام», «لا شكرا», `no problem` and siblings) as correction values, with conversation history on and off. Genuine corrections («لا، English», legacy «لا French», comma/colon forms) still apply; bare correction keywords («لا», «صحح», `wrong`, …) still earn their one clarification question.
+3. «لا تنسى» falls through to ordinary chat instead of a negated-forget no-op (`forget` removed from the negation verb set; genuine prohibitions such as «لا تحذف الهدف» remain safe no-ops). Re-completing an already-completed goal or task reports «من مكتمل من قبل» with `already_completed: true` instead of claiming a new action, in both the ellipsis/ordinal path and the direct «انجز هدف …» command.
+
+Acceptance focus: every probe from the defect review is locked by a regression test in `tests/test_rex_d2_fixes.py` (6 tests): recurring/one-shot completion, five courtesy phrases in both history modes, genuine-correction preservation, «لا تنسى» plus prohibition safety, and idempotent goal wording.
+
+Evidence: the complete Rex suite passed **251 tests in 36.02s** (245 before this batch plus 6 new); Ruff reported all checks passed; the full repository run reached **1629 passed, 10 skipped, 16 deselected, 0 failed in 122.58s**. This is deterministic local behaviour evidence only: no live model, channel, or external delivery was exercised.

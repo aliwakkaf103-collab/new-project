@@ -153,6 +153,18 @@ State-changing API calls require the `X-Rex-CSRF` header returned by login/signu
   and `no: Italian`. Multiword correction values require a comma/colon so a negated
   command cannot be mistaken for a replacement value. Negation inside a saved fact is
   preserved as content.
+- Courtesy phrases are ordinary chat, never corrections and never questions:
+  «مو مشكلة», «لا بأس», «لا تمام», «لا شكرا», and `no problem` fall through to the
+  normal local/model path with history both on and off — no clarification question and
+  no memory mutation — while genuine corrections («لا، English», legacy «لا French»)
+  still apply. «لا تنسى» is an ordinary instruction, not a negated-command no-op
+  (`forget` is deliberately outside the negation verb set).
+- Chat completes tasks through their current open occurrence (an already-due one first,
+  else the earliest upcoming), exactly like the canonical occurrence endpoint: a
+  recurring series stays `pending`, advances, and reports `series_preserved: true`
+  with «السلسلة مستمرة»; a one-shot task still ends `done`. Re-completing an
+  already-completed goal or task reports «من مكتمل من قبل» with
+  `already_completed: true` instead of claiming a new action.
 - Missing, stale, cross-owner, mixed-type, and multiple candidates return
   `clarification: true` with an `ambiguity.reason` and at most five candidate summaries;
   no first-row fallback or mutation occurs. Direct multi-match goal/memory commands use
