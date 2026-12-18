@@ -107,3 +107,31 @@ The UI labels local answers `local_mock` / `live: false`; a live free-model answ
 - `GET /api/search?q=...&file_id=...` (`file_id` is optional and restricts results to that owned file)
 
 State-changing API calls require the `X-Rex-CSRF` header returned by login/signup/`GET /api/me`.
+
+### D1 — offline personalization proposals and rollback
+
+- No automatic preference learning is performed by `RexService.chat`; proposal creation
+  requires an explicit caller request and `consent: true`.
+- `/api/personalization/proposals` records only local `personalization` preferences for
+  `tone`, `language`, and `response_length`. Values are allowlisted; Arabic aliases
+  `رسمي`, `مختصرة`, `مفصل`, `عربي`, `انجليزي`, `تلقائي`, and `عادي` are normalized.
+  `syrian`, `formal`, `concise`, `detailed`, `ar`, `en`, `auto`, and `normal` are also
+  supported. Unsupported values are rejected rather than interpreted by a model.
+- A proposal captures the previous value, previous consent, and previous confirmation
+  timestamp. Apply, rollback, and discard each require a separate JSON body with
+  `confirm: true`; omitting it produces HTTP 409. Only the proposal owner can apply,
+  roll back, or discard it. Applied changes affect preference storage only, not chat or
+  external behavior by themselves.
+- Rollback restores the captured value and consent; if no preference existed before the
+  proposal, rollback removes the newly created preference. A proposal has one terminal
+  transition: `proposed` -> `applied` -> `rolled_back`, or `proposed` -> `rejected`.
+- At most 100 proposal records per owner are retained; personal preference bounds remain
+  unchanged. This is deterministic local workflow state, not a language-model preference
+  optimizer and not evidence that a live model consumed the preference.
+- Offline export includes proposal state and rollback metadata. Restore validates the
+  complete backup before mutation, replaces owner-scoped proposal records, and generates
+  fresh local proposal ids. It never accepts another owner's user id or external delivery.
+  Account deletion includes proposal rows in its preview and final owner-scoped cleanup.
+
+D2 is intentionally not included in this batch: general ellipsis resolution, complete
+negation, and broader ambiguity handling remain separate, deterministic work.

@@ -37,6 +37,7 @@ OWNER_COUNT_QUERIES = {
     "person_aliases": "SELECT COUNT(*) FROM person_aliases WHERE user_id=?",
     "person_registry": "SELECT COUNT(*) FROM person_registry WHERE user_id=?",
     "personal_preferences": "SELECT COUNT(*) FROM personal_preferences WHERE user_id=?",
+    "personalization_proposals": "SELECT COUNT(*) FROM personalization_proposals WHERE user_id=?",
     "personal_promises": "SELECT COUNT(*) FROM personal_promises WHERE user_id=?",
     "sessions": "SELECT COUNT(*) FROM sessions WHERE user_id=?",
     "task_history": "SELECT COUNT(*) FROM task_history WHERE user_id=?",

@@ -306,3 +306,23 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 - V1-B: invited tester consent/isolation, measured real tasks, defect closure, and officially authorized read-only integrations only.
 - V1-C: deployment, monitoring, alerts, rollback, kill switches, domain/legal verification, and public-launch gates.
 - No live Google/Telegram/voice/model/search/provider connection, payment, publishing, or real external approval is enabled in this repository batch.
+
+## D1 — consent-gated personalization workflows
+
+- Added `rex/personalization.py` and the `Store(PersonalizationMixin)` integration.
+  Proposal creation is an explicit offline operation; chat does not automatically infer
+  or save preferences. Proposal state includes owner, category/key, proposed value,
+  previous value/consent/confirmation time, and `proposed`, `applied`, `rolled_back`, or
+  `rejected` status.
+- Added owner-scoped list/create plus confirmed apply/rollback/discard routes under
+  `/api/personalization/proposals`. All mutations require `confirm: true` and explicit
+  initial consent. Values are allowlisted; arbitrary model-generated values are rejected.
+- Apply/rollback operate only on preference rows; they do not mutate model configuration,
+  issue a notification, contact a provider, or claim external delivery. Rollback restores
+  captured prior state or removes a preference that did not previously exist.
+- Backups validate and restore proposal/rollback metadata with fresh local ids. Account
+  deletion preview and final cleanup include proposal rows. Existing owner-scoped bounds
+  and immediate/enabled preferences remain unchanged.
+- Bounds: 100 proposal records per owner; 200-character input values and 180-character
+  proposal identifiers. No model-based semantic parsing or external preference service is
+  claimed. D2 ellipsis, full negation, and broader ambiguity handling are not implemented.

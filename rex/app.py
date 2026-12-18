@@ -43,6 +43,7 @@ from .integrations import (
 )
 from .notifications import NotificationControlError
 from .personal import build_local_brief
+from .personalization import PersonalizationError
 from .provenance import ProvenanceError
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, parse_clock
 from .security import AccountError, auth_rate_key
@@ -137,6 +138,20 @@ class PersonalPreferenceIn(BaseModel):
     value: str = Field(min_length=1, max_length=10_000)
     consent: bool = False
     confirmed_at: float | None = None
+    model_config = {"extra": "forbid"}
+
+
+class PersonalizationProposalIn(BaseModel):
+    category: str = Field(default="personalization", min_length=1, max_length=80)
+    key: str = Field(min_length=1, max_length=120)
+    value: str = Field(min_length=1, max_length=200)
+    consent: bool = False
+    confirmed_at: float | None = None
+    model_config = {"extra": "forbid"}
+
+
+class PersonalizationActionIn(BaseModel):
+    confirm: bool = False
     model_config = {"extra": "forbid"}
 
 
@@ -538,6 +553,13 @@ def create_app(
         )
         return _json_error(status, str(exc), exc.code)
 
+    @app.exception_handler(PersonalizationError)
+    async def personalization_error(_request: Request, exc: PersonalizationError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else (
+            409 if exc.code in {"consent_required", "confirmation_required", "invalid_state"} else 400
+        )
+        return _json_error(status, str(exc), exc.code)
+
     @app.exception_handler(CalendarError)
     async def calendar_error(_request: Request, exc: CalendarError) -> JSONResponse:
         status = 404 if exc.code == "not_found" else (
@@ -772,6 +794,69 @@ def create_app(
             **store.merge_people(
                 context.user_id, payload.target_id, payload.source_ids,
                 clock(), confirm=payload.confirm,
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.get("/api/personalization/proposals")
+    def personalization_proposals(
+        status: str | None = None, context: AuthContext = Depends(current_user)
+    ) -> dict[str, Any]:
+        return {
+            "items": store.list_personalization_proposals(context.user_id, status),
+            "live": False, "external_action": False,
+        }
+
+    @router.post("/api/personalization/proposals", status_code=201)
+    def create_personalization_proposal(
+        payload: PersonalizationProposalIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            "proposal": store.create_personalization_proposal(
+                context.user_id, payload.category, payload.key, payload.value,
+                payload.consent, payload.confirmed_at, clock(),
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.post("/api/personalization/proposals/{proposal_id}/apply")
+    def apply_personalization_proposal(
+        proposal_id: str, payload: PersonalizationActionIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        if not payload.confirm:
+            raise HTTPException(status_code=409, detail="explicit proposal confirmation is required")
+        return {
+            **store.apply_personalization_proposal(
+                context.user_id, proposal_id, clock(), confirm=payload.confirm
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.post("/api/personalization/proposals/{proposal_id}/rollback")
+    def rollback_personalization_proposal(
+        proposal_id: str, payload: PersonalizationActionIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        if not payload.confirm:
+            raise HTTPException(status_code=409, detail="explicit rollback confirmation is required")
+        return {
+            **store.rollback_personalization_proposal(
+                context.user_id, proposal_id, clock(), confirm=payload.confirm
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.post("/api/personalization/proposals/{proposal_id}/discard")
+    def discard_personalization_proposal(
+        proposal_id: str, payload: PersonalizationActionIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        if not payload.confirm:
+            raise HTTPException(status_code=409, detail="explicit discard confirmation is required")
+        return {
+            "proposal": store.discard_personalization_proposal(
+                context.user_id, proposal_id, clock(), confirm=payload.confirm
             ),
             "mode": "local_mock", "live": False, "external_action": False,
         }

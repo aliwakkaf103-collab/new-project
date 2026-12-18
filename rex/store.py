@@ -29,6 +29,7 @@ from .documents import (
 )
 from .importer import ImportMixin
 from .notifications import NotificationControlError, NotificationMixin
+from .personalization import PersonalizationError, PersonalizationMixin
 from .provenance import ProvenanceError, ProvenanceMixin
 from .scheduling import (
     DEFAULT_TIMEZONE,
@@ -167,7 +168,10 @@ LEFT JOIN task_metadata ON task_metadata.task_id=tasks.id
 """
 
 
-class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, NotificationMixin):
+class Store(
+    ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, NotificationMixin,
+    PersonalizationMixin,
+):
     """A small, thread-safe store for the local V1-A journeys.
 
     A single connection is guarded by an reentrant lock.  File-backed databases use
@@ -547,6 +551,26 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                 );
                 CREATE INDEX IF NOT EXISTS personal_preferences_user
                     ON personal_preferences(user_id,category);
+                CREATE TABLE IF NOT EXISTS personalization_proposals(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    category TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    before_value TEXT,
+                    before_consent INTEGER,
+                    before_confirmed_at REAL,
+                    before_exists INTEGER NOT NULL DEFAULT 0,
+                    after_value TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'proposed',
+                    consent INTEGER NOT NULL DEFAULT 0,
+                    confirmed_at REAL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    applied_at REAL,
+                    rolled_back_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS personalization_proposals_user
+                    ON personalization_proposals(user_id,status,created_at);
                 CREATE TABLE IF NOT EXISTS personal_promises(
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -4508,6 +4532,7 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                 )
             },
             "conversation_preferences": conversation_preferences,
+            "personalization_proposals": self.export_personalization_proposals(user_id),
             "conversation_turns": [
                 {
                     "role": row["role"], "content": row["content"],
@@ -4542,7 +4567,7 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                 "approvals", "long_tasks", "notifications", "files", "goals",
                 "conversation_turns", "brief_outbox", "people",
                 "personal_preferences", "personal_promises", "calendar_events",
-                "notification_type_preferences"
+                "notification_type_preferences", "personalization_proposals"
             )
         }
         if any(not isinstance(items, list) or len(items) > 1000 for items in sections.values()):
@@ -4603,6 +4628,12 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
             raise StoreError(str(exc)) from exc
         if sum(item["size_bytes"] for item in files) > MAX_USER_FILE_BYTES:
             raise StoreError("backup file content exceeds the restore limit")
+        try:
+            personalization_proposals = self.validate_personalization_proposals_backup(
+                sections["personalization_proposals"]
+            )
+        except PersonalizationError as exc:
+            raise StoreError(str(exc)) from exc
         preferences = (
             self._validate_backup_preferences(data["notification_preferences"])
             if data.get("notification_preferences") is not None
@@ -4617,6 +4648,7 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
             self.db.execute("DELETE FROM person_aliases WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM person_registry WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM personal_preferences WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM personalization_proposals WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM personal_promises WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM notifications WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM task_history WHERE user_id=?", (user_id,))
@@ -5055,6 +5087,7 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                     ),
                 )
             self.restore_provenance_locked(user_id, provenance)
+            self.restore_personalization_proposals_locked(user_id, personalization_proposals)
             self.restore_calendar_locked(user_id, calendar_events)
             self.restore_notification_controls_locked(user_id, notification_controls)
             counts = {
@@ -5076,6 +5109,8 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, Notifica
                 counts["calendar_events"] = len(calendar_events)
             if notification_controls:
                 counts["notification_type_preferences"] = len(notification_controls)
+            if personalization_proposals:
+                counts["personalization_proposals"] = len(personalization_proposals)
             self._audit_locked(user_id, "backup.restored", counts, now)
         return counts
 
