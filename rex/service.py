@@ -680,6 +680,27 @@ class RexService:
             reviewed = {k: normalized[k] for k in ("minutes",)
                         if k in normalized}
             normalized = {"notification_id": row["id"], **reviewed}
+        if tool == "longtask.rename":
+            # Resolve the selector to one renameable owned long task
+            # before any card, pin its exact id + new_title, surface
+            # the current title, and reject a no-op rename visibly.
+            try:
+                from .tools import resolve_renameable_longtask
+
+                row = resolve_renameable_longtask(
+                    self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            if row.get("title") == normalized.get("new_title"):
+                item["review"]["findings"] = findings + [
+                    "longtask.rename is unchanged"]
+                return item, None
+            findings = findings + [
+                f"longtask.rename current title={row.get('title')} "
+                f"status={row.get('status')}"]
+            normalized = {"longtask_id": row["id"],
+                          "new_title": normalized["new_title"]}
         if tool in {"longtask.pause", "longtask.resume", "longtask.cancel"}:
             # Same gate as task/goal/notification lifecycle: resolve
             # title/query (or verify the id) against this user's long

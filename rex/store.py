@@ -3702,6 +3702,54 @@ class Store:
             _manage_transaction=_manage_transaction,
         )
 
+    def rename_long_task(
+        self, user_id: str, task_id: str, new_title: str,
+        now: float | None = None, _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        # _manage_transaction=False lets an approval executor rename
+        # inside the approval-consumption transaction, so the card
+        # and the rename commit or roll back together. Only a
+        # not-completed/cancelled task can be renamed; steps, status
+        # and progress stay untouched.
+        now = time.time() if now is None else now
+        if not isinstance(new_title, str) or not new_title.strip() \
+                or len(new_title.strip()) > 200:
+            raise LongTaskError("invalid long-task title")
+        title = new_title.strip()
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            row = self.db.execute(
+                "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
+                (task_id, user_id),
+            ).fetchone()
+            if row is None:
+                raise LongTaskError("long task not found", "not_found")
+            if row["status"] in {"completed", "cancelled"}:
+                raise LongTaskError(
+                    "cannot rename a completed or cancelled long task",
+                    "invalid_state")
+            if row["title"] == title:
+                raise LongTaskError(
+                    "long task title is unchanged", "no_change")
+            self.db.execute(
+                "UPDATE long_tasks SET title=?,updated_at=? "
+                "WHERE id=? AND user_id=?",
+                (title, now, task_id, user_id),
+            )
+            self._audit_locked(
+                user_id, "long_task.renamed",
+                {"long_task_id": task_id}, now)
+            updated = self.db.execute(
+                "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
+                (task_id, user_id),
+            ).fetchone()
+            self._record_long_task_history(
+                user_id, task_id, "renamed",
+                self._long_task_snapshot(row),
+                self._long_task_snapshot(updated), now,
+            )
+        return self._long_task_dict(updated)
+
     def delete_long_task(self, user_id: str, task_id: str,
                          now: float | None = None,
                          _manage_transaction: bool = True) -> bool:
@@ -6137,6 +6185,7 @@ class Store:
         if action not in {
             "created", "running", "paused", "cancelled",
             "interrupted", "step_completed", "completed",
+            "renamed", "deleted",
         }:
             raise StoreError("invalid long-task history action")
         return {

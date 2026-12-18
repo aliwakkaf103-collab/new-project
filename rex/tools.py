@@ -46,6 +46,7 @@ WRITE_TOOLS = {
     "memory.review.resolve",
     "notification.snooze", "notification.read",
     "longtask.create", "longtask.pause", "longtask.resume",
+    "longtask.rename",
     "longtask.cancel", "longtask.advance", "longtask.attach",
     "brief.schedule.set",
     "occurrence.complete", "occurrence.cancel",
@@ -295,6 +296,10 @@ TOOL_DEFINITIONS = {
     "longtask.create": {
         "title": "إنشاء مهمة طويلة محلية", "kind": "write",
         "description": "إنشاء مهمة طويلة معلّقة (pending) بعنوان و1-20 خطوة نصية بعد موافقة تطابق الحمولة تماماً؛ الإنشاء لا يبدأ ولا ينفّذ أي خطوة.",
+    },
+    "longtask.rename": {
+        "title": "إعادة تسمية مهمة طويلة محلية", "kind": "write",
+        "description": "تغيير عنوان مهمة طويلة غير منجزة/ملغاة ومملوكة بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت المهمة وترفض اسمًا بلا تغيير، ولا تغيير خطوات أو حالة أو تقدّم.",
     },
     "longtask.pause": {
         "title": "إيقاف مهمة طويلة مؤقتًا", "kind": "write",
@@ -1351,6 +1356,16 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "title": _string(arguments.get("title"), "title", 200),
             "steps": [_string(step, "step", 200) for step in steps],
         }
+    if tool == "longtask.rename":
+        # Selector names the not-completed/cancelled long task;
+        # new_title is the stated replacement (mirrors task.rename).
+        if "new_title" not in arguments:
+            raise ToolError("longtask.rename needs new_title")
+        selector = _longtask_selector(
+            tool, {k: v for k, v in arguments.items()
+                   if k != "new_title"})
+        return {**selector, "new_title": _string(
+            arguments.get("new_title"), "new_title", 200)}
     if tool in {"longtask.pause", "longtask.resume", "longtask.cancel"}:
         return _longtask_selector(tool, arguments)
     if tool == "longtask.advance":
@@ -1779,6 +1794,15 @@ def resolve_cancellable_longtask(store: Store, user_id: str,
         store, user_id, selector,
         {"pending", "running", "paused", "interrupted"},
         "cancellable")
+
+
+def resolve_renameable_longtask(store: Store, user_id: str,
+                                selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one not-completed/cancelled owned long task (rename)."""
+    return _resolve_longtask(
+        store, user_id, selector,
+        {"pending", "running", "paused", "interrupted"},
+        "renameable")
 
 
 def resolve_advanceable_longtask(store: Store, user_id: str,
@@ -3082,6 +3106,24 @@ def execute_local_tool(
             "total_steps": created.get(
                 "total_steps", len(created.get("steps", []))),
             "progress": created.get("progress", 0),
+        }
+    elif tool == "longtask.rename":
+        # Re-resolve at execution; an already-equal title fails
+        # closed instead of writing history for a change that is
+        # not one. Steps/status/progress stay untouched.
+        row = resolve_renameable_longtask(store, user_id, args)
+        if row.get("title") == args["new_title"]:
+            raise ToolError("longtask.rename is unchanged", "no_change")
+        updated = store.rename_long_task(
+            user_id, row["id"], args["new_title"], now=now,
+            _manage_transaction=manage_transaction,
+        )
+        result = {
+            "id": updated["id"], "title": updated["title"],
+            "status": updated["status"],
+            "current_step": updated.get("current_step", 0),
+            "total_steps": updated.get("total_steps", 0),
+            "progress": updated.get("progress", 0),
         }
     elif tool in {"longtask.pause", "longtask.resume", "longtask.cancel"}:
         # Re-resolve at execution: state may have changed after the
