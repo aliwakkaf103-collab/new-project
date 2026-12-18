@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import re
+from collections.abc import Mapping
 from itertools import islice
 from typing import Any
 
@@ -32,6 +33,7 @@ SEMANTIC_RESULT_LIMIT = 20
 SEMANTIC_QUERY_LIMIT = 500
 SEMANTIC_QUOTE_CHARS = 500
 SEMANTIC_FIXTURE_SOURCE = "synthetic://document-search"
+PDF_IMAGE_EVIDENCE_SCOPE = "direct_page_xobject_dictionary_only"
 
 # These are labels and passages written for tests, never embeddings or model
 # output.  ``query_keys`` makes the simulated matching contract explicit.
@@ -145,6 +147,7 @@ def document_preparation_catalog() -> dict[str, Any]:
                 "readiness": "GET /api/documents/ocr/readiness",
                 "evidence": "POST /api/files/{file_id}/ocr-preparation",
                 "page_evidence_limit": OCR_PAGE_EVIDENCE_LIMIT,
+                "image_evidence_scope": PDF_IMAGE_EVIDENCE_SCOPE,
             },
             "semantic_search": {
                 "status": "design_and_synthetic_fixture_simulation_only",
@@ -183,10 +186,13 @@ def ocr_readiness_manifest() -> dict[str, Any]:
         "local_pdf_inspection": True,
         "page_evidence_limit": OCR_PAGE_EVIDENCE_LIMIT,
         "image_xobject_inspection_limit": OCR_IMAGE_XOBJECT_LIMIT,
+        "image_evidence_scope": PDF_IMAGE_EVIDENCE_SCOPE,
+        "page_wide_image_detection": "not_implemented",
         "capabilities": {
             "text_layer_inspection": "local_available",
-            "image_xobject_detection": "local_reference_metadata_only",
-            "ocr_candidate_classification": "local_available",
+            "image_xobject_detection": "direct_page_xobject_dictionary_only",
+            "inherited_form_inline_annotation_image_detection": "not_implemented_unknown_review_required",
+            "ocr_candidate_classification": "local_available_direct_evidence_only",
             "ocr_execution": "blocked",
             "external_ocr": "blocked",
         },
@@ -208,17 +214,44 @@ def ocr_readiness_manifest() -> dict[str, Any]:
     }
 
 
+def _unknown_pdf_image_evidence(reason: str) -> dict[str, Any]:
+    """Return unknown metadata, never a synthetic zero-image result."""
+    return {
+        "image_count": None,
+        "image_count_truncated": False,
+        "image_inspection_error": True,
+        "image_evidence_complete": False,
+        "image_evidence_scope": PDF_IMAGE_EVIDENCE_SCOPE,
+        "image_evidence_error": reason,
+    }
+
+
 def _pdf_image_evidence(page: Any) -> dict[str, Any]:
-    """Inspect image XObject references without decoding image bytes."""
+    """Inspect only direct page XObject metadata, without decoding images.
+
+    A malformed resource container, an unreadable reference, or an unsupported
+    XObject subtype is unknown evidence.  In particular, a string/list/null
+    ``/XObject`` value must never be converted into a zero-image result.
+    """
     try:
-        resources = page.get("/Resources", {})
+        resources = page.get("/Resources")
         if hasattr(resources, "get_object"):
             resources = resources.get_object()
-        xobjects = resources.get("/XObject", {})
+        if not isinstance(resources, Mapping):
+            return _unknown_pdf_image_evidence("missing_or_invalid_resources")
+        if "/XObject" not in resources:
+            return {
+                "image_count": 0,
+                "image_count_truncated": False,
+                "image_evidence_complete": True,
+                "image_evidence_scope": PDF_IMAGE_EVIDENCE_SCOPE,
+            }
+        xobjects = resources["/XObject"]
         if hasattr(xobjects, "get_object"):
             xobjects = xobjects.get_object()
-        if not hasattr(xobjects, "values"):
-            return {"image_count": 0, "image_count_truncated": False}
+        if not isinstance(xobjects, Mapping):
+            return _unknown_pdf_image_evidence("invalid_xobject_container")
+
         count = 0
         truncated = False
         references = islice(xobjects.values(), OCR_IMAGE_XOBJECT_LIMIT + 1)
@@ -227,17 +260,27 @@ def _pdf_image_evidence(page: Any) -> dict[str, Any]:
                 truncated = True
                 break
             obj = reference.get_object() if hasattr(reference, "get_object") else reference
-            if obj.get("/Subtype") == "/Image":
+            if not isinstance(obj, Mapping):
+                return _unknown_pdf_image_evidence("invalid_xobject_reference")
+            subtype = obj.get("/Subtype")
+            if subtype == "/Image":
+                # Inspect only the dictionary.  Do not call get_data(), image
+                # extraction, or any decoder on the image payload.
                 count += 1
-        return {"image_count": count, "image_count_truncated": truncated}
+            elif subtype == "/Form":
+                return _unknown_pdf_image_evidence("form_xobject_not_inspected")
+            else:
+                return _unknown_pdf_image_evidence("unsupported_xobject_subtype")
+        return {
+            "image_count": count,
+            "image_count_truncated": truncated,
+            "image_evidence_complete": not truncated,
+            "image_evidence_scope": PDF_IMAGE_EVIDENCE_SCOPE,
+        }
     except Exception:
         # Unknown resources are not proof that a page has no images.  Fail
         # closed as unknown evidence instead of classifying it as safe/empty.
-        return {
-            "image_count": None,
-            "image_count_truncated": False,
-            "image_inspection_error": True,
-        }
+        return _unknown_pdf_image_evidence("unreadable_image_metadata")
 
 
 def ocr_preparation_evidence(
@@ -310,10 +353,28 @@ def ocr_preparation_evidence(
         info = page_info[page_number - 1] if page_number <= len(page_info) else {}
         image = _pdf_image_evidence(page)
         has_text = page_number in text_pages
-        image_count = image["image_count"]
-        unknown_images = bool(image.get("image_inspection_error")) or (
-            image.get("image_count_truncated") and not image_count
+        image_count = image.get("image_count")
+        image_error = bool(image.get("image_inspection_error"))
+        image_truncated = bool(image.get("image_count_truncated"))
+        image_unsupported = bool(image.get("image_evidence_unsupported"))
+        # A textless page with no readable direct image entry may contain an
+        # inherited, nested, inline, or annotation image.  It is unknown, not an
+        # certified empty page; request review rather than skipping OCR review.
+        if not has_text and not image_error and not image_truncated and not image_count:
+            image_unsupported = True
+        if image_error or image_unsupported or (
+            image_truncated and not image_count
+        ) or image_count is None:
+            image_count = None
+        unknown_images = (
+            image_error
+            or image_unsupported
+            or image_count is None
+            or (image_truncated and not image_count)
+            or (image.get("image_evidence_complete") is False and not image_count)
         )
+        if unknown_images and not image_count:
+            image_count = None
         if unknown_images:
             classification = "text_and_image_unknown" if has_text else "image_evidence_unknown"
         elif has_text and image_count:
@@ -323,29 +384,43 @@ def ocr_preparation_evidence(
         elif image_count:
             classification = "image_only_candidate"
         else:
-            classification = "no_text_or_image_evidence"
+            # Defensive fail-closed fallback for an unexpected scanner result.
+            classification = "image_evidence_unknown"
+            image_count = None
+        entry_complete = not (
+            image_error
+            or image_truncated
+            or image_unsupported
+            or image_count is None
+            or image.get("image_evidence_complete") is False
+        )
         entry: dict[str, Any] = {
             "page": page_number,
             "text_length": info.get("text_length", 0),
             "has_text_layer": has_text,
             "image_count": image_count,
+            "image_evidence_scope": image.get(
+                "image_evidence_scope", PDF_IMAGE_EVIDENCE_SCOPE
+            ),
+            "image_evidence_complete": entry_complete,
             "classification": classification,
             "ocr_candidate": classification == "image_only_candidate",
-            "ocr_review_required": classification not in {
-                "text_layer", "no_text_or_image_evidence",
-            },
+            "ocr_review_required": classification != "text_layer",
         }
         if image.get("image_count_truncated"):
             entry["image_count_truncated"] = True
         if image.get("image_inspection_error"):
             entry["image_inspection_error"] = True
+        if image_unsupported:
+            entry["image_evidence_unsupported"] = True
+        if image.get("image_evidence_error"):
+            entry["image_evidence_error"] = image["image_evidence_error"]
         pages.append(entry)
 
     candidates = [entry["page"] for entry in pages if entry["ocr_candidate"]]
     candidate_count = len(candidates)
     image_evidence_incomplete = any(
-        entry.get("image_count_truncated") or entry.get("image_inspection_error")
-        for entry in pages
+        not entry["image_evidence_complete"] for entry in pages
     )
     image_count_truncated = any(
         entry.get("image_count_truncated") for entry in pages
@@ -372,6 +447,13 @@ def ocr_preparation_evidence(
         "partial": partial,
         "truncated": page_truncated or image_count_truncated,
         "image_evidence_complete": not image_evidence_incomplete,
+        "image_evidence_scope": PDF_IMAGE_EVIDENCE_SCOPE,
+        "image_evidence_limitations": [
+            "Counts are direct page /Resources -> /XObject dictionary entries, not image placements.",
+            "Inherited resources, Form XObjects, inline images, annotation appearances, and patterns are not recursively inspected.",
+            "A textless page without a readable direct image entry is unknown and requires review.",
+            "image_evidence_complete describes the direct metadata scan, not page-wide image detection.",
+        ],
         "page_limit": page_limit,
         "warnings": warnings,
         "non_actions": [
@@ -699,6 +781,7 @@ __all__ = [
     "DOCUMENT_PREPARATION_VERSION",
     "OCR_IMAGE_XOBJECT_LIMIT",
     "OCR_PAGE_EVIDENCE_LIMIT",
+    "PDF_IMAGE_EVIDENCE_SCOPE",
     "SEMANTIC_FIXTURE_LIMIT",
     "SEMANTIC_FIXTURE_SOURCE",
     "SEMANTIC_RESULT_LIMIT",

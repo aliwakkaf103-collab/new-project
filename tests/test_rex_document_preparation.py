@@ -49,6 +49,20 @@ def _pdf_bytes(*, pages=1, image=False, text=True):
     return output.getvalue()
 
 
+def _pdf_with_xobject(value):
+    from pypdf import PdfWriter
+    from pypdf.generic import DictionaryObject, NameObject
+
+    output = io.BytesIO()
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=200, height=200)
+    resources = DictionaryObject()
+    resources[NameObject("/XObject")] = value
+    page[NameObject("/Resources")] = resources
+    writer.write(output)
+    return output.getvalue()
+
+
 def _signup(client, name):
     response = client.post(
         "/api/auth/signup",
@@ -164,7 +178,10 @@ def test_pdf_image_xobject_scan_is_capped_with_overflow_detection():
             }
 
     evidence = document_preparation._pdf_image_evidence(Page())
-    assert evidence == {"image_count": 100, "image_count_truncated": True}
+    assert evidence["image_count"] == 100
+    assert evidence["image_count_truncated"] is True
+    assert evidence["image_evidence_complete"] is False
+    assert evidence["image_evidence_scope"] == "direct_page_xobject_dictionary_only"
     assert all(reference.calls == 1 for reference in references[:100])
     # The 101st entry is used only to detect overflow, never inspected.
     assert references[100].calls == 0
@@ -186,6 +203,52 @@ def test_ocr_page_limit_marks_partial_results_and_rejects_invalid_bounds():
                 "file-4", "three.pdf", "application/pdf", _pdf_bytes(),
                 page_limit=invalid,
             )
+
+
+@pytest.mark.parametrize("kind", ["string", "number", "null", "array"])
+def test_malformed_xobject_containers_are_unknown_not_zero(kind):
+    from pypdf.generic import ArrayObject, NullObject, NumberObject, TextStringObject
+
+    values = {
+        "string": TextStringObject("not-a-dictionary"),
+        "number": NumberObject(7),
+        "null": NullObject(),
+        "array": ArrayObject(),
+    }
+    result = ocr_preparation_evidence(
+        "malformed-xobject", "malformed.pdf", "application/pdf",
+        _pdf_with_xobject(values[kind]),
+    )
+    page = result["pages"][0]
+    assert page["image_count"] is None
+    assert page["image_inspection_error"] is True
+    assert page["image_evidence_complete"] is False
+    assert page["classification"] == "image_evidence_unknown"
+    assert page["ocr_candidate"] is False
+    assert page["ocr_review_required"] is True
+    assert result["partial"] is True
+    assert result["image_evidence_complete"] is False
+    assert result["total_count"] is None
+    assert result["total_count_exact"] is False
+
+
+def test_textless_page_without_direct_image_entries_requires_review():
+    from pypdf.generic import DictionaryObject
+
+    result = ocr_preparation_evidence(
+        "inconclusive-xobject", "inconclusive.pdf", "application/pdf",
+        _pdf_with_xobject(DictionaryObject()),
+    )
+    page = result["pages"][0]
+    assert page["has_text_layer"] is False
+    assert page["image_count"] is None
+    assert page["image_evidence_unsupported"] is True
+    assert page["image_evidence_complete"] is False
+    assert page["classification"] == "image_evidence_unknown"
+    assert page["ocr_candidate"] is False
+    assert page["ocr_review_required"] is True
+    assert result["partial"] is True
+    assert result["total_count"] is None
 
 
 @pytest.mark.parametrize(
