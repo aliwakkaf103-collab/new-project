@@ -49,7 +49,7 @@ node --check rex/static/sw.js
 
 This is a **local foundation**, not a claim of complete V1-A, V1-B, or V1-C readiness. In particular, it does not provide or claim:
 
-- a live free model, live web search, live voice, or a real provider integration. The model probe found no local runtime or authorized free provider/credential in this environment; no paid fallback is used;
+- live web search, live voice, or a real provider integration. Chat is wired to the free-model brain (`rex/model_brain.py`) only as a fallback after deterministic local commands, and only when a credential is injected via the `REX_GROQ_API_KEY` environment variable together with `REX_GROQ_ZERO_RETENTION_CONFIRMED=true` and `REX_MODEL_PRIVATE_OPT_IN=true`; without them, or on provider error/429, chat degrades honestly to `local_mock` / `live: false`. The model only proposes tools; write proposals become approval cards and never execute directly. No paid fallback is used, and no superiority over other assistants is claimed without measured blind comparison;
 - OCR for image-only PDFs, semantic/vector indexing, document translation, editable document creation, or file conversion; uploaded code and macros are rejected rather than executed. Long-task text steps remain simulations; only the declared read-only local tools execute there, and write tools require explicit approval;
 - at-rest encryption of the SQLite file or open JSON backups, user-selectable extracted-text retention, multipart upload endpoints, folder sharing, or production-grade malware scanning;
 - real OAuth, Telegram, payment, booking, publishing, or external approval submission;
@@ -58,7 +58,7 @@ This is a **local foundation**, not a claim of complete V1-A, V1-B, or V1-C read
 - production-grade identity proofing, a completed WCAG audit, or a public-launch gate;
 - monitoring, rollback, domain migration, or tester measurement.
 
-The UI labels the mode `local_mock` and `live: false`. No network client is included in this package, so external egress is disabled by design. All acceptance tests use synthetic identities and data.
+The UI labels local answers `local_mock` / `live: false`; a live free-model answer is labelled `live_free` / `live: true` with provider and model named. The only network egress in this package is the allowlisted free-model endpoint, reached solely when the environment credential above is present. All acceptance tests use synthetic identities and data.
 
 ## Main API routes
 
