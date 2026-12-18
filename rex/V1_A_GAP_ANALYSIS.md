@@ -74,7 +74,19 @@ Implemented and tested together:
 
 Evidence: the focused portability/provenance/store set passed **16 tests**; the complete Rex suite passed **193 tests**; the full repository run passed **1580 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
 
-Limits: transient import-preview batches are intentionally not restored. This is an open-format fresh-store drill, not a production key rotation/recovery or clean-environment SQLCipher/AES restore certification. External/cache/backup secure erasure remains outside local deletion.
+Limits: transient import-preview batches are intentionally not restored. This is an open-format fresh-store drill, not a production key rotation/recovery certification. External/cache/backup secure erasure remains outside local deletion. F5 adds a synthetic fresh-process encrypted-restore drill below.
+
+## Completed batch F5: fresh-process encrypted recovery and expiry evidence
+
+Implemented and tested together:
+
+1. A subprocess opens a SQLCipher database with a synthetic test key, restores an authenticated Arabic memory/preference/person export into a new user, and verifies the recovered records without retaining the source process state.
+2. Session and approval expiry are checked after closing and reopening the database; expired approvals remain non-executable and are marked expired.
+3. Existing wrong-key/tamper rejection coverage remains intact; no production key rotation, credential recovery, or external service was added.
+
+Evidence: the focused recovery suite passed **2 tests**; the complete Rex suite passed **195 tests**; the full repository run passed **1582 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: this is one synthetic local recovery drill, not a production key rotation/recovery runbook, secure erasure certification, or declared-device acceptance matrix.
 
 ## Completed batch: task and reminder lifecycle (schema v6)
 
@@ -207,9 +219,9 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 
 ### F — Security, PWA, portability, and acceptance evidence
 
-- External/cache/backup erasure assurance and production key rotation/recovery (F1 authentication/security evidence, F2 local derived-store deletion, F3 local PWA contracts, and F4 open-format fresh-store provenance restore are complete above).
+- External/cache/backup erasure assurance and production key rotation/recovery (F1 authentication/security evidence, F2 local derived-store deletion, F3 local PWA contracts, F4 open-format fresh-store provenance restore, and F5 synthetic fresh-process encrypted recovery/expiry evidence are complete above).
 - Real keyboard/screen-reader/contrast and install/offline/push-limit tests on declared devices (F3 local markup, contrast, manifest, and mocked offline-shell contracts are complete above).
-- Production key rotation/recovery, deletion/expiry verification, and clean-environment encrypted-restore drills remain outside the optional encryption batch; authenticated backup envelopes, offline SQLCipher migration, and F4 open-format fresh-store restore are implemented locally.
+- Production key rotation/recovery and production deletion/expiry certification remain outside the optional encryption batch; authenticated backup envelopes, offline SQLCipher migration, F4 open-format fresh-store restore, and F5 synthetic fresh-process encrypted recovery/session/approval expiry checks are implemented locally.
 - End-to-end synthetic acceptance evidence with numerator, denominator, environment, data type, and date.
 
 ## Later tiers and external boundaries
