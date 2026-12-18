@@ -13,7 +13,7 @@ Implemented and tested together:
 
 Evidence: the focused provenance suite passed **5 tests**; the complete Rex suite passed **176 tests**; the full repository run passed **1563 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
 
-Limits: this is an API/store increment, not a new browser workflow. External or unregistered derivative purges and backup/restore coverage for the new people/preference/promise tables remain later work; open-format import preview/apply is covered in B2 below. No live model, linking, publishing, payment, or secret handling was added.
+Limits: this is an API/store increment, not a new browser workflow. External or unregistered derivative purges remain later work; backup/restore coverage for people/preferences/promises is completed in F4 below. Open-format import preview/apply is covered in B2. No live model, linking, publishing, payment, or secret handling was added.
 
 ## Completed batch B2: bounded open-format import preview and confirmed apply
 
@@ -26,7 +26,7 @@ Implemented and tested together:
 
 Evidence: the combined provenance/import focused suite passed **10 tests**; the complete Rex suite passed **181 tests**; the full repository run passed **1568 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
 
-Limits: occurrence/history import and automatic conflict resolution are not implemented. The new provenance tables and transient import-batch metadata are not yet included in backup/restore, and there is no browser import control or external derivative purge. No live provider, payment, secret, linking, or publishing path was added.
+Limits: occurrence/history import and automatic conflict resolution are not implemented. Transient import-batch preview metadata is intentionally not restored; provenance/consent backup sections are covered in F4. There is no browser import control or external derivative purge. No live provider, payment, secret, linking, or publishing path was added.
 
 ## Completed batch F1: persistent authentication failure windows and security-header evidence
 
@@ -63,6 +63,18 @@ Implemented and tested together:
 Evidence: the focused PWA suite passed **3 tests**; the complete Rex suite passed **190 tests**; the full repository run passed **1577 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
 
 Limits: these are static and mocked-browser contracts, not a declared-device keyboard/screen-reader/contrast matrix or a real install/push-limit test. Production key rotation/recovery and clean-environment encrypted-restore drills remain later F work.
+
+## Completed batch F4: provenance-aware portable backup and fresh-store restore
+
+Implemented and tested together:
+
+1. Added additive, version-compatible `people`, `personal_preferences`, and `personal_promises` backup sections without user IDs, passwords, sessions, or database identifiers.
+2. Restore validates bounds, Arabic text, alias uniqueness, explicit consent, timestamps, and statuses before deleting anything; it reinserts fresh person/promise IDs inside the existing transaction.
+3. Fresh-store tests verify Arabic values, aliases, consent, memory person labels, another user's preservation, audit verification, legacy backups without the new sections, and atomic rejection of unconfirmed or duplicate records.
+
+Evidence: the focused portability/provenance/store set passed **16 tests**; the complete Rex suite passed **193 tests**; the full repository run passed **1580 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: transient import-preview batches are intentionally not restored. This is an open-format fresh-store drill, not a production key rotation/recovery or clean-environment SQLCipher/AES restore certification. External/cache/backup secure erasure remains outside local deletion.
 
 ## Completed batch: task and reminder lifecycle (schema v6)
 
@@ -195,9 +207,9 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 
 ### F — Security, PWA, portability, and acceptance evidence
 
-- External/cache/backup erasure assurance and clean-environment restore drills (F1 authentication rate limits, CSRF/CORS/header evidence, and F2 local derived-store deletion are complete above).
+- External/cache/backup erasure assurance and production key rotation/recovery (F1 authentication/security evidence, F2 local derived-store deletion, F3 local PWA contracts, and F4 open-format fresh-store provenance restore are complete above).
 - Real keyboard/screen-reader/contrast and install/offline/push-limit tests on declared devices (F3 local markup, contrast, manifest, and mocked offline-shell contracts are complete above).
-- Production key rotation/recovery, deletion/expiry verification, and clean-environment encrypted-restore drills remain outside the optional encryption batch; authenticated backup envelopes and offline SQLCipher migration are implemented locally.
+- Production key rotation/recovery, deletion/expiry verification, and clean-environment encrypted-restore drills remain outside the optional encryption batch; authenticated backup envelopes, offline SQLCipher migration, and F4 open-format fresh-store restore are implemented locally.
 - End-to-end synthetic acceptance evidence with numerator, denominator, environment, data type, and date.
 
 ## Later tiers and external boundaries

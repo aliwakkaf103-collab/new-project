@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .importer import ImportMixin
-from .provenance import ProvenanceMixin
+from .provenance import ProvenanceError, ProvenanceMixin
 from .scheduling import (
     DEFAULT_TIMEZONE,
     RECURRENCE_KINDS,
@@ -4147,6 +4147,7 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin):
             ).fetchone()
         brief_schedule = self._brief_schedule_dict(brief_schedule_row) if brief_schedule_row else None
         brief_outbox = self.list_brief_outbox(user_id, MAX_BRIEF_OUTBOX)
+        provenance = self.export_provenance(user_id)
         return {
             "format": "rex-v1-backup",
             "version": 1,
@@ -4187,6 +4188,7 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin):
                 }
                 for row in brief_outbox
             ],
+            **provenance,
         }
 
     def restore_data(self, user_id: str, data: dict[str, Any], now: float | None = None) -> dict[str, int]:
@@ -4201,7 +4203,8 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin):
             for name in (
                 "memories", "memory_history", "memory_derivatives", "tasks", "task_history",
                 "approvals", "long_tasks", "notifications", "files", "goals",
-                "conversation_turns", "brief_outbox"
+                "conversation_turns", "brief_outbox", "people",
+                "personal_preferences", "personal_promises"
             )
         }
         if any(not isinstance(items, list) or len(items) > 1000 for items in sections.values()):
@@ -4244,6 +4247,12 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin):
         brief_due_times = [item["due_at"] for item in brief_outbox]
         if len(brief_due_times) != len(set(brief_due_times)):
             raise StoreError("duplicate brief due time in backup")
+        try:
+            provenance = self.validate_provenance_backup(
+                sections["people"], sections["personal_preferences"], sections["personal_promises"]
+            )
+        except ProvenanceError as exc:
+            raise StoreError(str(exc)) from exc
         if sum(item["size_bytes"] for item in files) > MAX_USER_FILE_BYTES:
             raise StoreError("backup file content exceeds the restore limit")
         preferences = (
@@ -4255,6 +4264,10 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin):
         if len(exported_task_ids) != len(set(exported_task_ids)):
             raise StoreError("duplicate task id in backup")
         with self.lock, self.db:
+            self.db.execute("DELETE FROM person_aliases WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM person_registry WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM personal_preferences WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM personal_promises WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM notifications WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM task_history WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM memory_history WHERE user_id=?", (user_id,))
@@ -4671,6 +4684,7 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin):
                         item["completed_at"],
                     ),
                 )
+            self.restore_provenance_locked(user_id, provenance)
             counts = {
                 "memories": len(memories),
                 "tasks": len(tasks),
@@ -4682,6 +4696,10 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin):
                 "conversation_turns": len(conversation_turns),
                 "brief_outbox": len(brief_outbox),
             }
+            # Keep the established counts shape for older/empty backups.
+            for name in ("people", "personal_preferences", "personal_promises"):
+                if provenance[name]:
+                    counts[name] = len(provenance[name])
             self._audit_locked(user_id, "backup.restored", counts, now)
         return counts
 

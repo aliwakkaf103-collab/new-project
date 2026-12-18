@@ -494,6 +494,178 @@ class ProvenanceMixin:
             result["consent"] = _boolean(result["consent"])
             return result
 
+    # ---- version-compatible backup sections -------------------------------
+    @staticmethod
+    def _backup_time(value: Any, label: str, *, optional: bool = False) -> float | None:
+        if value is None and optional:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ProvenanceError(f"invalid backup {label}")
+        result = float(value)
+        if not math.isfinite(result) or result < 0:
+            raise ProvenanceError(f"invalid backup {label}")
+        return result
+
+    def export_provenance(self, user_id: str) -> dict[str, list[dict[str, Any]]]:
+        """Export only owner-scoped records, without database identifiers."""
+        with self.lock:
+            people = []
+            for row in self.db.execute(
+                "SELECT * FROM person_registry WHERE user_id=? ORDER BY created_at,id",
+                (user_id,),
+            ).fetchall():
+                aliases = self.db.execute(
+                    "SELECT alias FROM person_aliases WHERE user_id=? AND person_id=? ORDER BY alias_key,alias",
+                    (user_id, row["id"]),
+                ).fetchall()
+                people.append({
+                    "name": row["name"], "aliases": [item["alias"] for item in aliases],
+                    "created_at": row["created_at"], "updated_at": row["updated_at"],
+                })
+            preferences = []
+            for row in self.db.execute(
+                "SELECT * FROM personal_preferences WHERE user_id=? ORDER BY category,key",
+                (user_id,),
+            ).fetchall():
+                preferences.append({
+                    "category": row["category"], "key": row["key"], "value": row["value"],
+                    "consent": bool(row["consent"]), "confirmed_at": row["confirmed_at"],
+                    "created_at": row["created_at"], "updated_at": row["updated_at"],
+                })
+            promises = []
+            for row in self.db.execute(
+                "SELECT * FROM personal_promises WHERE user_id=? ORDER BY created_at,id",
+                (user_id,),
+            ).fetchall():
+                promises.append({
+                    "category": row["category"], "title": row["title"], "status": row["status"],
+                    "consent": bool(row["consent"]), "confirmed_at": row["confirmed_at"],
+                    "created_at": row["created_at"], "updated_at": row["updated_at"],
+                    "completed_at": row["completed_at"],
+                })
+        return {
+            "people": people,
+            "personal_preferences": preferences,
+            "personal_promises": promises,
+        }
+
+    def validate_provenance_backup(
+        self, people: Any, preferences: Any, promises: Any,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Validate and normalize new backup sections before any deletion."""
+        if not all(isinstance(items, list) for items in (people, preferences, promises)):
+            raise ProvenanceError("invalid provenance backup sections")
+        if len(people) > MAX_PEOPLE_PER_USER or len(preferences) > MAX_PERSONAL_ITEMS_PER_USER or len(promises) > MAX_PERSONAL_ITEMS_PER_USER:
+            raise ProvenanceError("provenance backup exceeds its storage bound")
+        normalized_people = []
+        identities: set[str] = set()
+        for item in people:
+            if not isinstance(item, dict):
+                raise ProvenanceError("invalid person backup")
+            name = _text(item.get("name"), "person name", 120)
+            aliases = _aliases(item.get("aliases"))
+            if any(identity(alias) == identity(name) for alias in aliases):
+                raise ProvenanceError("person alias duplicates canonical name")
+            keys = [identity(name), *(identity(alias) for alias in aliases)]
+            if any(key in identities for key in keys) or len(set(keys)) != len(keys):
+                raise ProvenanceError("duplicate person identity in backup")
+            identities.update(keys)
+            created = self._backup_time(item.get("created_at"), "person created_at")
+            normalized_people.append({
+                "name": name, "aliases": aliases, "created_at": created,
+                "updated_at": self._backup_time(item.get("updated_at"), "person updated_at"),
+            })
+        normalized_preferences = []
+        seen_preferences = set()
+        for item in preferences:
+            if not isinstance(item, dict):
+                raise ProvenanceError("invalid preference backup")
+            category = _category(item.get("category"))
+            key = _text(item.get("key"), "preference key", 120)
+            if (category, key) in seen_preferences:
+                raise ProvenanceError("duplicate preference in backup")
+            seen_preferences.add((category, key))
+            if item.get("consent") is not True:
+                raise ProvenanceError("explicit consent is required", "consent_required")
+            created = self._backup_time(item.get("created_at"), "preference created_at")
+            confirmed = _consent(True, item.get("confirmed_at", created), created)
+            normalized_preferences.append({
+                "category": category, "key": key,
+                "value": _text(item.get("value"), "preference value", 10_000, preserve=True),
+                "consent": True, "confirmed_at": confirmed, "created_at": created,
+                "updated_at": self._backup_time(item.get("updated_at"), "preference updated_at"),
+            })
+        normalized_promises = []
+        for item in promises:
+            if not isinstance(item, dict):
+                raise ProvenanceError("invalid promise backup")
+            if item.get("consent") is not True:
+                raise ProvenanceError("explicit consent is required", "consent_required")
+            status = item.get("status", "pending")
+            if status not in {"pending", "completed", "cancelled"}:
+                raise ProvenanceError("invalid promise status in backup")
+            created = self._backup_time(item.get("created_at"), "promise created_at")
+            normalized_promises.append({
+                "category": _category(item.get("category")),
+                "title": _text(item.get("title"), "promise title", 500),
+                "status": status, "consent": True,
+                "confirmed_at": _consent(True, item.get("confirmed_at", created), created),
+                "created_at": created,
+                "updated_at": self._backup_time(item.get("updated_at"), "promise updated_at"),
+                "completed_at": self._backup_time(item.get("completed_at"), "promise completed_at", optional=True),
+            })
+        return {
+            "people": normalized_people,
+            "personal_preferences": normalized_preferences,
+            "personal_promises": normalized_promises,
+        }
+
+    def restore_provenance_locked(
+        self, user_id: str, backup: dict[str, list[dict[str, Any]]],
+    ) -> None:
+        """Insert validated records using fresh IDs inside the caller's transaction."""
+        for item in backup["people"]:
+            person_id = secrets.token_urlsafe(12)
+            self.db.execute(
+                """
+                INSERT INTO person_registry(id,user_id,name,name_key,created_at,updated_at)
+                VALUES(?,?,?,?,?,?)
+                """,
+                (person_id, user_id, item["name"], identity(item["name"]),
+                 item["created_at"], item["updated_at"]),
+            )
+            for alias in item["aliases"]:
+                self.db.execute(
+                    """
+                    INSERT INTO person_aliases(id,user_id,person_id,alias,alias_key,created_at)
+                    VALUES(?,?,?,?,?,?)
+                    """,
+                    (secrets.token_urlsafe(12), user_id, person_id, alias,
+                     identity(alias), item["created_at"]),
+                )
+        for item in backup["personal_preferences"]:
+            self.db.execute(
+                """
+                INSERT INTO personal_preferences(
+                    user_id,category,key,value,consent,confirmed_at,created_at,updated_at
+                ) VALUES(?,?,?,?,?,?,?,?)
+                """,
+                (user_id, item["category"], item["key"], item["value"], 1,
+                 item["confirmed_at"], item["created_at"], item["updated_at"]),
+            )
+        for item in backup["personal_promises"]:
+            self.db.execute(
+                """
+                INSERT INTO personal_promises(
+                    id,user_id,category,title,status,consent,confirmed_at,
+                    created_at,updated_at,completed_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                """,
+                (secrets.token_urlsafe(12), user_id, item["category"], item["title"],
+                 item["status"], 1, item["confirmed_at"], item["created_at"],
+                 item["updated_at"], item["completed_at"]),
+            )
+
 
 __all__ = [
     "MAX_ALIASES_PER_PERSON", "MAX_PEOPLE_PER_USER", "MAX_PERSONAL_ITEMS_PER_USER",
