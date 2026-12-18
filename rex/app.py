@@ -107,6 +107,12 @@ from .voice import (
     syrian_voice_readiness,
     text_to_speech_readiness,
 )
+from .voice_evidence import (
+    ar_sy_measurement_harness,
+    build_correction_audit_trail,
+    retention_deletion_proof,
+    validate_correction_audit_trail,
+)
 from .whatsapp import (
     WhatsAppPreparationError,
     simulate_outbound,
@@ -481,6 +487,17 @@ class SyrianTranscriptIn(BaseModel):
 class SyrianTranscriptCorrectIn(BaseModel):
     text: str = Field(max_length=MAX_TRANSCRIPT_CHARACTERS)
     corrected_text: str = Field(max_length=MAX_TRANSCRIPT_CHARACTERS)
+    model_config = {"extra": "forbid"}
+
+
+class SyrianTranscriptAuditIn(BaseModel):
+    text: str = Field(max_length=MAX_TRANSCRIPT_CHARACTERS)
+    corrections: list[str] = Field(default_factory=list, max_length=10)
+    model_config = {"extra": "forbid"}
+
+
+class SyrianAuditTrailIn(BaseModel):
+    trail: dict[str, Any]
     model_config = {"extra": "forbid"}
 
 
@@ -1990,6 +2007,68 @@ def create_app(
             return prepare_syrian_speech(payload.text)
         except VoicePreparationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/voice/syrian/transcript/audit")
+    def voice_syrian_transcript_audit(
+        payload: SyrianTranscriptAuditIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Build a hash-only correction audit trail; stores and sends nothing."""
+        try:
+            return build_correction_audit_trail(
+                payload.text, payload.corrections,
+                owner_user_id=context.user_id, now=clock(),
+            )
+        except VoicePreparationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/voice/syrian/transcript/audit/validate")
+    def voice_syrian_transcript_audit_validate(
+        payload: SyrianAuditTrailIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Fail-closed validation of a supplied trail (chain, hashes, no raw text)."""
+        try:
+            trail = validate_correction_audit_trail(payload.trail)
+        except VoicePreparationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {
+            "mode": "audit_trail_validation",
+            "valid": True,
+            "entries": len(trail["entries"]),
+            "chain_valid": True,
+            "hashes_only": True,
+            "live": False,
+        }
+
+    @router.post("/api/voice/syrian/retention/proof")
+    def voice_syrian_retention_proof(
+        payload: SyrianTranscriptAuditIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Certificate that retention leaves zero raw text and zero copies."""
+        try:
+            transcript = simulate_transcript(
+                payload.text, owner_user_id=context.user_id,
+            )
+            trail = (
+                build_correction_audit_trail(
+                    payload.text, payload.corrections,
+                    owner_user_id=context.user_id, now=clock(),
+                )
+                if payload.corrections
+                else None
+            )
+            return retention_deletion_proof(transcript, trail)
+        except VoicePreparationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/api/voice/syrian/ar-sy-harness")
+    def voice_syrian_ar_sy_harness(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Synthetic-corpus harness; engine metrics stay not_run."""
+        return ar_sy_measurement_harness(clock())
 
     @router.get("/api/voice/syrian/stt-readiness")
     def voice_syrian_stt_readiness(

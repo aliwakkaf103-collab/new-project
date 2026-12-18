@@ -715,3 +715,64 @@ or sending; no credential or network is touched. The durable store
 implementation, migration, and re-run of this evidence against it remain
 explicit activation blockers (CHAN-A06). Instinct coordinates merges;
 activation remains gated on Ali's explicit approval.
+
+## Completed batch: disabled voice evidence (correction audit trail, retention deletion proof, ar-SY harness with synthetic corpus)
+
+Deepens the disabled `ar-SY` voice surface with three evidence artifacts.
+No audio, no engines, no credentials, no network — every output is a local
+structure or certificate.
+
+- **Transcript correction audit trail**
+  (`POST /api/voice/syrian/transcript/audit`, `/audit/validate`): an
+  append-only, hash-only trail built by replaying a correction sequence
+  through the existing owner-bound correction flow. Entries carry `seq`,
+  `before_sha256`/`after_sha256`, `changed`, and allowlisted `source` —
+  never raw text (a recursive scan of the whole structure finds zero
+  `text`/`corrected_text` keys). Validation is fail-closed: strict field
+  allowlists on trail and entries, contiguous 1-based `seq`, sha256-format
+  digests, `hashes_only: true` / `raw_text_included: false`, and **chain
+  linkage** — entry 1 anchors to the trail's `root_sha256` (the original
+  transcript digest) and every later entry must continue the previous
+  `after_sha256`, so any tamper breaks the chain and is rejected. Output is
+  self-validated before it is returned; identical inputs at a fixed clock
+  produce byte-identical trails.
+- **Retention deletion proof** (`POST /api/voice/syrian/retention/proof`):
+  a certificate over a transcript record (plus its trail when corrections
+  exist): recursive raw-text scan before (`>= 1`) and after (`0`, enforced —
+  survival raises), `text_purged: true`, `durable_copies_before/after: 0/0`
+  (nothing was ever persisted), `hashes_retained` (original transcript digest
+  plus every trail `after_sha256`), a deterministic `certificate_sha256` over
+  the canonical purged structure, `audio_retained: false`,
+  `network_retention: never`, and a statement that no durable copy existed
+  before deletion — this is proof about in-process structures, not a claim of
+  stored-then-deleted data.
+- **ar-SY measurement harness**
+  (`GET /api/voice/syrian/ar-sy-harness`): a 30-item **synthetic text
+  corpus** across exactly the six coverage buckets declared in the dialect
+  evidence plan (`syrian_lexicon_items`, `msa_baseline_items`,
+  `code_switch_fr_en`, `numbers_and_dates`, `short_commands`,
+  `latin_script_noise` — five items each, unique `syn-*` ids) with measured
+  corpus properties: per-bucket counts, `all_plan_buckets_present`, and
+  script composition (Arabic-letter ratio over the whole corpus). Engine
+  quality metrics — WER, CER, human intelligibility — are declared with
+  `status: not_run`, `engine_used: null`, and an explicit `requires:
+  approved free-only …` gate; `engine_quality_measured: false`,
+  `engines_used: []`, `plan_status: planned_not_run`, and the plan's claim
+  rule are surfaced verbatim. No dialect claim is made.
+
+Evidence (local Python 3.11 venv, `tests/test_rex_*.py` glob):
+- targeted `tests/test_rex_voice_evidence.py`: **5 passed / 0.64s** (hash-only chain-linked trail + determinism + bounds, tamper fail-closed validation incl. broken chain/root/seq/digest/raw-text/unknown fields, deletion proof with zero raw text and deterministic certificate, harness corpus/engines-not-run, authenticated API with 401/403/422 and `/speak` still 404/405);
+- Rex suite `tests/test_rex_*.py`: **300 passed / 37.83s** (295 at baseline after PR #21 + 5 new);
+- full repository `pytest -q`: **1687 passed, 10 skipped, 16 deselected, 0 failed / 129.07s**;
+- ruff check clean, bandit on `rex/voice_evidence.py` clean, `py_compile` clean, `git diff --check` clean.
+
+Not done here (honest limits): no audio is generated or processed, no engine
+is selected or contacted, and no credential is read — engine metrics stay
+`not_run` by design. The synthetic corpus validates the harness plumbing, not
+dialect coverage or quality; it is not a recording, transcript, or corpus
+claim. The audit trail and deletion proof operate on in-process structures:
+they prove chain integrity and absence of raw text/durable copies in what
+this code produced, not an audit trail or deletion against a future durable
+store. The D1 correction-pattern detector stays documented as not
+implemented. Activation remains gated on Ali's explicit approval; Instinct
+coordinates merges.
