@@ -88,6 +88,19 @@ Evidence: the focused recovery suite passed **2 tests**; the complete Rex suite 
 
 Limits: this is one synthetic local recovery drill, not a production key rotation/recovery runbook, secure erasure certification, or declared-device acceptance matrix.
 
+## Completed batch E1: local calendar events, conflict buffers, and unsent invitation drafts
+
+Implemented and tested together:
+
+1. Added owner-scoped persistent calendar events with Arabic text, IANA time zones, day/week/agenda queries, editing, confirmed deletion, and bounded buffers.
+2. Buffer-aware overlap analysis requires explicit `confirm_conflicts` before saving a conflicting local event; cancelled events are excluded and updates do not conflict with themselves.
+3. Invitation drafts contain local event details but explicitly set `send: false`, `live: false`, and `external_action: false`; audit events contain only the event ID and never recipient/message content.
+4. Calendar events are included in portable backup/restore and confirmed account-deletion enumeration with fresh restore IDs and tenant isolation.
+
+Evidence: the focused calendar/security/portability set passed **14 tests**; the complete Rex suite passed **200 tests**; the full repository run passed **1587 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: this is a local calendar API/store increment, not a synced Google Calendar integration or sent invitation. Grouped notification digests/frequency caps and complete missed-promise workflows remain later E work.
+
 ## Completed batch: task and reminder lifecycle (schema v6)
 
 Implemented and focused-tested together:
@@ -213,7 +226,7 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 - Evidence: the complete Rex suite passed **129 tests in 17.97s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1511 passed, 10 skipped, 16 deselected, 3 failed in 170.53s**; the failures remain outside Rex in the same three known tests. Full-run log: `/tmp/rex-full-repo-factory.log`. This proves offline factory wiring only, not a live integration or provider quality.
 - Telegram channel preparation is a disabled catalog/readiness manifest only. It reads no bot token, exposes no send/publish route, and performs no network or external delivery; activation requires separate explicit approval.
 - Evidence: the complete Rex suite passed **115 tests in 17.22s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1497 passed, 10 skipped, 16 deselected, 3 failed in 168.61s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-channels.log`. This is disabled-preparation evidence only, not an activated channel or delivery test.
-- Local day/week/agenda calendar, event creation/editing, conflict/buffer analysis, and invitation drafts without sending.
+- Local day/week/agenda calendar, event creation/editing, conflict/buffer analysis, and invitation drafts without sending (E1 is complete above; live calendar sync remains disabled).
 - Grouped notification center, per-type disable controls, digest timing, frequency caps, and consented channel preferences.
 - Complete missed-promise tracking and neutral reschedule/complete/drop actions.
 

@@ -21,6 +21,7 @@ from contextlib import nullcontext, suppress
 from pathlib import Path
 from typing import Any, Callable
 
+from .calendar import CalendarError, CalendarMixin
 from .importer import ImportMixin
 from .provenance import ProvenanceError, ProvenanceMixin
 from .scheduling import (
@@ -156,7 +157,7 @@ LEFT JOIN task_metadata ON task_metadata.task_id=tasks.id
 """
 
 
-class Store(ProvenanceMixin, ImportMixin, SecurityMixin):
+class Store(ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin):
     """A small, thread-safe store for the local V1-A journeys.
 
     A single connection is guarded by an reentrant lock.  File-backed databases use
@@ -545,6 +546,23 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin):
                 );
                 CREATE INDEX IF NOT EXISTS import_batches_user
                     ON import_batches(user_id,status,created_at);
+                CREATE TABLE IF NOT EXISTS calendar_events(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    start_at REAL NOT NULL,
+                    end_at REAL NOT NULL,
+                    timezone TEXT NOT NULL,
+                    location TEXT NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'confirmed',
+                    buffer_before_minutes INTEGER NOT NULL DEFAULT 0,
+                    buffer_after_minutes INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS calendar_events_user_time
+                    ON calendar_events(user_id,status,start_at,end_at);
                 CREATE TABLE IF NOT EXISTS auth_rate_limits(
                     key_hash TEXT PRIMARY KEY,
                     window_start REAL NOT NULL,
@@ -4148,6 +4166,7 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin):
         brief_schedule = self._brief_schedule_dict(brief_schedule_row) if brief_schedule_row else None
         brief_outbox = self.list_brief_outbox(user_id, MAX_BRIEF_OUTBOX)
         provenance = self.export_provenance(user_id)
+        calendar = self.export_calendar(user_id)
         return {
             "format": "rex-v1-backup",
             "version": 1,
@@ -4189,6 +4208,7 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin):
                 for row in brief_outbox
             ],
             **provenance,
+            **calendar,
         }
 
     def restore_data(self, user_id: str, data: dict[str, Any], now: float | None = None) -> dict[str, int]:
@@ -4204,7 +4224,7 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin):
                 "memories", "memory_history", "memory_derivatives", "tasks", "task_history",
                 "approvals", "long_tasks", "notifications", "files", "goals",
                 "conversation_turns", "brief_outbox", "people",
-                "personal_preferences", "personal_promises"
+                "personal_preferences", "personal_promises", "calendar_events"
             )
         }
         if any(not isinstance(items, list) or len(items) > 1000 for items in sections.values()):
@@ -4253,6 +4273,10 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin):
             )
         except ProvenanceError as exc:
             raise StoreError(str(exc)) from exc
+        try:
+            calendar_events = self.validate_calendar_backup(sections["calendar_events"])
+        except CalendarError as exc:
+            raise StoreError(str(exc)) from exc
         if sum(item["size_bytes"] for item in files) > MAX_USER_FILE_BYTES:
             raise StoreError("backup file content exceeds the restore limit")
         preferences = (
@@ -4264,6 +4288,7 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin):
         if len(exported_task_ids) != len(set(exported_task_ids)):
             raise StoreError("duplicate task id in backup")
         with self.lock, self.db:
+            self.db.execute("DELETE FROM calendar_events WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM person_aliases WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM person_registry WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM personal_preferences WHERE user_id=?", (user_id,))
@@ -4685,6 +4710,7 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin):
                     ),
                 )
             self.restore_provenance_locked(user_id, provenance)
+            self.restore_calendar_locked(user_id, calendar_events)
             counts = {
                 "memories": len(memories),
                 "tasks": len(tasks),
@@ -4700,6 +4726,8 @@ class Store(ProvenanceMixin, ImportMixin, SecurityMixin):
             for name in ("people", "personal_preferences", "personal_promises"):
                 if provenance[name]:
                     counts[name] = len(provenance[name])
+            if calendar_events:
+                counts["calendar_events"] = len(calendar_events)
             self._audit_locked(user_id, "backup.restored", counts, now)
         return counts
 

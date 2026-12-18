@@ -18,6 +18,7 @@ OWNER_COUNT_QUERIES = {
     "audit": "SELECT COUNT(*) FROM audit WHERE user_id=?",
     "brief_outbox": "SELECT COUNT(*) FROM brief_outbox WHERE user_id=?",
     "brief_schedules": "SELECT COUNT(*) FROM brief_schedules WHERE user_id=?",
+    "calendar_events": "SELECT COUNT(*) FROM calendar_events WHERE user_id=?",
     "conversation_preferences": "SELECT COUNT(*) FROM conversation_preferences WHERE user_id=?",
     "conversation_turns": "SELECT COUNT(*) FROM conversation_turns WHERE user_id=?",
     "files": "SELECT COUNT(*) FROM files WHERE user_id=?",

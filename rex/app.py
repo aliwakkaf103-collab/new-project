@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .calendar import CalendarError
 from .channels import channels_catalog, telegram_readiness
 from .documents import (
     DocumentError,
@@ -155,6 +156,39 @@ class ImportIn(BaseModel):
 class ImportApplyIn(BaseModel):
     batch_id: str = Field(min_length=1, max_length=180)
     confirm: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class CalendarEventIn(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    start_at: str | float
+    end_at: str | float
+    timezone: str = Field(default=DEFAULT_TIMEZONE, max_length=100)
+    location: str = Field(default="", max_length=500)
+    description: str = Field(default="", max_length=5000)
+    buffer_before_minutes: int = Field(default=0, ge=0, le=1440)
+    buffer_after_minutes: int = Field(default=0, ge=0, le=1440)
+    confirm_conflicts: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class CalendarEventPatch(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    start_at: str | float | None = None
+    end_at: str | float | None = None
+    timezone: str | None = Field(default=None, max_length=100)
+    location: str | None = Field(default=None, max_length=500)
+    description: str | None = Field(default=None, max_length=5000)
+    status: str | None = None
+    buffer_before_minutes: int | None = Field(default=None, ge=0, le=1440)
+    buffer_after_minutes: int | None = Field(default=None, ge=0, le=1440)
+    confirm_conflicts: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class CalendarInvitationIn(BaseModel):
+    recipient: str = Field(default="", max_length=200)
+    message: str = Field(default="", max_length=1000)
     model_config = {"extra": "forbid"}
 
 
@@ -426,6 +460,13 @@ def create_app(
     async def provenance_error(_request: Request, exc: ProvenanceError) -> JSONResponse:
         status = 404 if exc.code == "not_found" else (
             409 if exc.code in {"consent_required", "confirmation_required", "duplicate_identity", "identity_conflict", "import_already_applied"} else 400
+        )
+        return _json_error(status, str(exc), exc.code)
+
+    @app.exception_handler(CalendarError)
+    async def calendar_error(_request: Request, exc: CalendarError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else (
+            409 if exc.code in {"conflict", "confirmation_required"} else 400
         )
         return _json_error(status, str(exc), exc.code)
 
@@ -734,6 +775,70 @@ def create_app(
     ) -> dict[str, Any]:
         return store.apply_import(
             context.user_id, payload.batch_id, clock(), confirm=payload.confirm
+        )
+
+    @router.get("/api/calendar/events")
+    def calendar_events(
+        date: str | None = None, view: str = "agenda",
+        timezone: str = DEFAULT_TIMEZONE,
+        context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return {
+            **store.list_calendar_events(
+                context.user_id, date=date, view=view, timezone_name=timezone, now=clock()
+            ),
+            "live": False, "external_action": False,
+        }
+
+    @router.post("/api/calendar/events", status_code=201)
+    def create_calendar_event(
+        payload: CalendarEventIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            **store.create_calendar_event(
+                context.user_id, payload.title, payload.start_at, payload.end_at,
+                timezone_name=payload.timezone, location=payload.location,
+                description=payload.description,
+                buffer_before_minutes=payload.buffer_before_minutes,
+                buffer_after_minutes=payload.buffer_after_minutes,
+                now=clock(), confirm_conflicts=payload.confirm_conflicts,
+            ),
+            "live": False, "external_action": False,
+        }
+
+    @router.patch("/api/calendar/events/{event_id}")
+    def update_calendar_event(
+        event_id: str, payload: CalendarEventPatch,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        changes = payload.model_dump(exclude_unset=True)
+        confirm = changes.pop("confirm_conflicts", False)
+        return {
+            **store.update_calendar_event(
+                context.user_id, event_id, changes, clock(), confirm_conflicts=confirm
+            ),
+            "live": False, "external_action": False,
+        }
+
+    @router.delete("/api/calendar/events/{event_id}")
+    def delete_calendar_event(
+        event_id: str, confirm: bool = False,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        deleted = store.delete_calendar_event(
+            context.user_id, event_id, clock(), confirm=confirm
+        )
+        if not deleted:
+            raise HTTPException(status_code=404, detail="event not found")
+        return {"ok": True, "deleted": True, "external_action": False}
+
+    @router.post("/api/calendar/events/{event_id}/invitation-draft")
+    def calendar_invitation_draft(
+        event_id: str, payload: CalendarInvitationIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        return store.invitation_draft(
+            context.user_id, event_id, payload.recipient, payload.message, clock()
         )
 
     @router.get("/api/tasks")
