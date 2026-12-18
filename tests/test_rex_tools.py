@@ -26,7 +26,16 @@ def test_tool_api_read_write_approval_and_exact_payload(tmp_path):
         def write(path, **kwargs):
             return client.post(path, headers=headers, **kwargs)
 
-        assert len(client.get("/api/tools").json()["items"]) == 5
+        catalog = client.get("/api/tools").json()["items"]
+        assert len(catalog) == 6
+        assert {item["id"]: item["kind"] for item in catalog} == {
+            "memory.search": "read",
+            "file.search": "read",
+            "reminder.parse": "read",
+            "task.create": "write",
+            "goal.create": "write",
+            "goal.complete": "write",
+        }
         assert write("/api/memories", json={"key": "language", "value": "العربية"}).status_code == 201
         read = write(
             "/api/tools/execute",

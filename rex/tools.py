@@ -21,7 +21,7 @@ from .store import (
 )
 
 READ_ONLY_TOOLS = {"memory.search", "file.search", "reminder.parse"}
-WRITE_TOOLS = {"task.create", "goal.complete"}
+WRITE_TOOLS = {"task.create", "goal.create", "goal.complete"}
 TOOL_DEFINITIONS = {
     "memory.search": {
         "title": "البحث في الذاكرة", "kind": "read",
@@ -38,6 +38,10 @@ TOOL_DEFINITIONS = {
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
         "description": "إنشاء مهمة SQLite بعد موافقة تطابق الحمولة تماماً.",
+    },
+    "goal.create": {
+        "title": "إنشاء هدف محلي", "kind": "write",
+        "description": "إنشاء هدف SQLite بعد موافقة تطابق الحمولة تماماً.",
     },
     "goal.complete": {
         "title": "إكمال هدف محلي", "kind": "write",
@@ -123,6 +127,27 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "position": position,
             "idempotency_key": idempotency_key,
         }
+    if tool == "goal.create":
+        allowed = {"title", "description", "target_at"}
+        if not set(arguments) <= allowed or "title" not in arguments:
+            raise ToolError("invalid goal.create arguments")
+        description = arguments.get("description", "")
+        if not isinstance(description, str) or len(description) > 5000:
+            raise ToolError("invalid tool field: description")
+        target_at = arguments.get("target_at")
+        if target_at is not None:
+            if isinstance(target_at, bool) or not isinstance(
+                target_at, (str, int, float)
+            ):
+                raise ToolError("invalid goal target_at")
+            target_at = parse_datetime(target_at, now)
+            if not math.isfinite(target_at):
+                raise ToolError("invalid goal target_at")
+        return {
+            "title": _string(arguments.get("title"), "title", 500),
+            "description": description,
+            "target_at": target_at,
+        }
     if tool == "goal.complete":
         if set(arguments) != {"goal_id"}:
             raise ToolError("goal.complete needs only goal_id")
@@ -189,6 +214,15 @@ def execute_local_tool(
             priority=args["priority"],
             position=args["position"],
             idempotency_key=idempotency_key,
+            _manage_transaction=manage_transaction,
+        )
+    elif tool == "goal.create":
+        result = store.create_goal(
+            user_id,
+            args["title"],
+            args["description"],
+            args["target_at"],
+            now=now,
             _manage_transaction=manage_transaction,
         )
     elif tool == "goal.complete":

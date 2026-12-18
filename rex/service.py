@@ -1,16 +1,24 @@
-"""Deterministic, offline domain behaviour for the Rex V1 prototype.
+"""Domain behaviour for the Rex V1 prototype.
 
-No model or provider is called here.  The chat endpoint therefore always labels
-its answers as local/mock degradation instead of implying live model access.
+Deterministic local commands always run first. Only when no local command
+matches may chat fall through to the free-model brain (rex.model_brain), and
+only when a credential was injected via the environment; otherwise the
+answer stays honestly labelled local_mock / live: false. The model can only
+propose tools; write proposals become approval cards, never direct execution.
 """
 from __future__ import annotations
 
+import json
+import os
 import re
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .model_brain import PrivacyClass, RexModelBrain
 from .scheduling import (
     ScheduleError,
     get_zone,
@@ -274,10 +282,179 @@ def parse_reminder(text: str, now: float) -> dict[str, Any] | None:
     }
 
 
+def _env_flag(environ: Any, name: str) -> bool:
+    return str(environ.get(name, "")).strip().lower() in {"1", "true", "yes"}
+
+
+def _groq_transport(endpoint: str, headers: dict, payload: dict,
+                    timeout: float) -> tuple[int, dict, dict]:
+    """Stdlib HTTPS transport; only called when a credential is present."""
+    request = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    # Never follow redirects with the credential header attached, and cap
+    # the response size: the endpoint is allowlisted, a redirect is not.
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read(1_048_577)
+            if len(raw) > 1_048_576:
+                return 502, {}, {}
+            body = json.loads(raw.decode("utf-8") or "{}")
+            return response.status, dict(response.headers), body
+    except urllib.error.HTTPError as error:
+        try:
+            body = json.loads(error.read(65_536).decode("utf-8") or "{}")
+        except (ValueError, UnicodeDecodeError):
+            body = {}
+        return error.code, dict(error.headers or {}), body
+
+
 class RexService:
-    def __init__(self, store: Store, clock=time.time):
+    def __init__(self, store: Store, clock=time.time, brain: Any = None,
+                 environ: Any = None):
         self.store = store
         self.clock = clock
+        env = os.environ if environ is None else environ
+        self._model_private_opt_in = _env_flag(env, "REX_MODEL_PRIVATE_OPT_IN")
+        if brain is not None:
+            self.brain = brain
+        else:
+            credential = str(env.get("REX_GROQ_API_KEY", "")).strip() or None
+            self.brain = RexModelBrain(
+                transport=_groq_transport if credential else None,
+                credential=credential,
+                retention_confirmed=_env_flag(
+                    env, "REX_GROQ_ZERO_RETENTION_CONFIRMED"),
+            )
+
+    def _review_model_proposal(
+        self, user_id: str, proposal: Any, now: float
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Gate one model proposal through local review before any approval.
+
+        The model's own ``requires_approval`` flag is never trusted: the
+        local tool catalog decides.  Arguments are normalized by the same
+        validator the tool endpoint uses, so an approval created here can
+        actually match and execute later; proposals for tools with no
+        local executor, or with invalid arguments, are rejected visibly
+        instead of becoming dead approval cards.  When the specialist
+        helpers are present (``rex.specialists``), their mutual-veto
+        review runs first and its normalized arguments are used.
+        Imports are lazy because ``rex.tools`` imports this module.
+        """
+        tool = getattr(proposal, "tool", None)
+        arguments = getattr(proposal, "arguments", None)
+        item: dict[str, Any] = {
+            "tool": tool,
+            "arguments": arguments,
+            "reason_ar": getattr(proposal, "reason_ar", ""),
+            "requires_approval": False,
+            "executable_by_model": False,
+            "status": "rejected_local_review",
+            "review": {"approved": False, "findings": []},
+        }
+        try:
+            from .tools import WRITE_TOOLS, normalize_tool_call
+        except Exception:  # fail closed: no local review, no approval
+            item["review"]["findings"] = ["local tool review unavailable"]
+            return item, None
+        normalized: dict[str, Any] | None = None
+        findings: list[str] = []
+        try:
+            from .specialists import review_local_proposal
+        except ImportError:
+            review_local_proposal = None  # type: ignore[assignment]
+        if review_local_proposal is not None:
+            try:
+                review = review_local_proposal(tool, arguments, now)
+            except Exception as exc:  # a broken reviewer vetoes, never passes
+                item["review"]["findings"] = [f"specialist review failed: {exc}"[:200]]
+                return item, None
+            findings = [str(f)[:200] for f in review.get("findings", [])]
+            if not review.get("review_approved"):
+                item["review"]["findings"] = findings or ["specialist veto"]
+                return item, None
+            normalized = (review.get("normalized") or {}).get("arguments")
+            if not isinstance(normalized, dict):
+                item["review"]["findings"] = findings + [
+                    "specialist approval without normalized arguments"]
+                return item, None
+        else:
+            try:
+                _tool, normalized = normalize_tool_call(tool, arguments, now)
+            except Exception as exc:
+                item["review"]["findings"] = [str(exc)[:200]]
+                return item, None
+            findings = ["local tool argument validation passed"]
+        requires_approval = tool in WRITE_TOOLS
+        item.update({
+            "arguments": normalized,
+            "requires_approval": requires_approval,
+            "status": "pending_approval" if requires_approval else "read_only",
+            "review": {"approved": True, "findings": findings},
+        })
+        if not requires_approval:
+            return item, None
+        approval = self.store.create_approval(
+            user_id,
+            f"local_tool:{tool}",
+            {"tool": tool, "arguments": normalized},
+            now,
+        )
+        card = {
+            "tool": tool,
+            "arguments": normalized,
+            "reason_ar": item["reason_ar"],
+            "approval_required": True,
+            "executed": False,
+            "approval": approval,
+        }
+        return item, card
+
+    def _model_fallback(self, user_id: str, text: str, now: float) -> dict[str, Any]:
+        """Free-model path for non-command chat; honest local degradation."""
+        local_text = (
+            "أنا في وضع محلي تجريبي، وما في نموذج حي موصول. "
+            "جرّب «تذكر المفتاح: القيمة»، «شو بتذكر عني»، أو «ذكّرني بعد ساعتين …»."
+        )
+        try:
+            result = self.brain.chat(
+                text,
+                privacy=PrivacyClass.PRIVATE,
+                caller_opt_in_private=self._model_private_opt_in,
+            )
+        except Exception:  # provider/config errors degrade, never crash chat
+            return self._response(local_text, degradation_reason="model_error")
+        if not getattr(result, "live", False):
+            return self._response(
+                local_text,
+                degradation_reason=getattr(result, "degradation_reason", None),
+                retry_after_seconds=getattr(result, "retry_after_seconds", None),
+            )
+        proposals: list[dict[str, Any]] = []
+        approval_cards: list[dict[str, Any]] = []
+        for proposal in getattr(result, "proposals", []) or []:
+            item, card = self._review_model_proposal(user_id, proposal, now)
+            proposals.append(item)
+            if card is not None:
+                approval_cards.append(card)
+        return {
+            "text": result.text,
+            "mode": "live_free",
+            "live": True,
+            "provider": getattr(result, "provider", None),
+            "model": getattr(result, "model", None),
+            "proposals": proposals,
+            "approval_cards": approval_cards,
+        }
 
     def _now(self) -> float:
         return float(self.clock())
@@ -624,10 +801,7 @@ class RexService:
                 "هذا build محلي تجريبي؛ لا يوجد نموذج حي أو ربط حسابات."
             )
 
-        return self._response(
-            "أنا في وضع محلي تجريبي، وما في نموذج حي موصول. "
-            "جرّب «تذكر المفتاح: القيمة»، «شو بتذكر عني»، أو «ذكّرني بعد ساعتين …»."
-        )
+        return self._model_fallback(user_id, text, now)
 
     def search(
         self, user_id: str, query: str, *, file_id: str | None = None
@@ -721,3 +895,4 @@ __all__ = [
     "parse_datetime",
     "parse_reminder",
 ]
+

@@ -82,41 +82,47 @@ async def test_failed_send_backs_off_then_recovers():
     assert row == (0, 0)  # counters reset after the successful send
 
 
-async def test_backup_retries_with_backoff_before_alerting(tmp_path):
-    from app.ops import Health
+async def test_backup_retries_with_backoff_before_alerting(tmp_path, monkeypatch):
+    from app import retry
+    from app.ops import Health, backup_data
     from tests.test_ops import FakeRouter, mkdata
-    d = mkdata(tmp_path)
-    now = [datetime(2026, 12, 8, 3, 10, tzinfo=TZ)]
-    calls = []
 
-    def flaky_backup(dd, **k):
+    d = mkdata(tmp_path)
+    now = datetime(2026, 12, 8, 3, 10, tzinfo=TZ)
+    calls, sleeps = [], []
+    original_backoff = retry.with_backoff
+
+    async def record_sleep(seconds):
+        sleeps.append(seconds)
+
+    async def test_backoff(fn, **kwargs):
+        return await original_backoff(fn, **kwargs, sleep=record_sleep)
+
+    monkeypatch.setattr(retry, "with_backoff", test_backoff)
+
+    def health(backup_fn):
+        return Health(FakeRouter(), str(d), [1], clock=lambda: now, disk_fn=lambda p: 50,
+                      backup_fn=backup_fn, list_fn=lambda path: None)
+
+    def flaky_backup(dd, **kwargs):
         calls.append(1)
         if len(calls) < 3:
             raise OSError("disk busy")
-        from app.ops import backup_data
-        return backup_data(dd, **k)
+        return backup_data(dd, **kwargs)
 
-    async def no_sleep(s): pass
-    # make the backoff delays harmless by monkeypatching asyncio.sleep used inside retry
-    import asyncio
-    real = asyncio.sleep
-    asyncio.sleep = no_sleep
-    try:
-        h = Health(FakeRouter(), str(d), [1], clock=lambda: now[0], disk_fn=lambda p: 50, backup_fn=flaky_backup)
-        ld = [""]
-        await h.run_backup_if_due(None, ld)
-    finally:
-        asyncio.sleep = real
+    h = health(flaky_backup)
+    await h.run_backup_if_due(None, [""])
     assert len(calls) == 3 and h.last_backup_error == ""
+    assert sleeps == [5, 25]
 
     calls.clear()
-    def always_fail(dd, **k):
+    sleeps.clear()
+
+    def always_fail(dd, **kwargs):
         calls.append(1)
         raise OSError("dead")
-    asyncio.sleep = no_sleep
-    try:
-        h2 = Health(FakeRouter(), str(d), [1], clock=lambda: now[0], disk_fn=lambda p: 50, backup_fn=always_fail)
-        await h2.run_backup_if_due(None, [""])
-    finally:
-        asyncio.sleep = real
+
+    h2 = health(always_fail)
+    await h2.run_backup_if_due(None, [""])
     assert len(calls) == 3 and h2.last_backup_error == "OSError"
+    assert sleeps == [5, 25]

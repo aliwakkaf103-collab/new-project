@@ -3391,11 +3391,13 @@ class Store:
     def create_goal(
         self, user_id: str, title: str, description: str = "",
         target_at: float | None = None, now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         now = time.time() if now is None else now
         values = self._goal_values(title, description, target_at, "active", 0, None)
         goal_id = _new_id()
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             goal_count = self.db.execute(
                 "SELECT COUNT(*) FROM goals WHERE user_id=?", (user_id,)
             ).fetchone()[0]
