@@ -358,3 +358,18 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 - Limits: local per-process fixed-window limiting only, not distributed production rate
   limiting. LRU eviction under extreme unique-key pressure can forget a window. No real
   proxy identity, credentials, external service, or secret handling was introduced.
+
+## F7 — PWA accessibility and offline acceptance contracts
+
+- Added a broader static shell audit for all form controls, duplicate IDs, button types,
+  ARIA references, local assets, and keyboard/reduced-motion styles. Restored visible
+  focus outlines for inputs, textareas, and the skip-link main target.
+- Expanded the Node service-worker contract to cover `/api`, `/api/*`, non-GET and
+  cross-origin bypasses, offline navigation, and offline static assets; bumped the static
+  cache to `rex-v1-static-v13`.
+- Evidence on 2026-12-18 UTC (Python 3.11.2, Node v22.22.3): **3/3 focused PWA tests**,
+  **231/231 Rex tests**, and **1618/1618 repository tests** passed (**10 skipped, 16
+  deselected**); static checks passed.
+- Limits: static assertions and Node VM evidence only. Real browser, screen-reader,
+  declared-device install/offline/push-limit testing remains outside this batch. No push
+  subscription, external delivery, or external asset was added.

@@ -27,7 +27,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   transform: translateY(-180%); transition: transform .15s;
 }
 .skip-link:focus { transform: translateY(0); }
-main:focus { outline: none; }
+main:focus { outline: 3px solid #7f5b00; outline-offset: 3px; }
 .topbar {
   max-width: 1240px; margin: 0 auto; padding: 28px 24px 12px;
   display: flex; align-items: center; justify-content: space-between; gap: 16px;
@@ -61,7 +61,7 @@ input, textarea, select {
   width: 100%; border: 1px solid #cbd9d0; border-radius: 10px; padding: 10px 12px;
   color: var(--ink); background: #fff; transition: border-color .15s, box-shadow .15s;
 }
-input:focus, textarea:focus { border-color: var(--green); box-shadow: 0 0 0 3px rgba(23, 107, 82, .1); outline: none; }
+input:focus, textarea:focus { border-color: var(--green); box-shadow: 0 0 0 3px rgba(23, 107, 82, .1); outline: 3px solid #7f5b00; outline-offset: 2px; }
 textarea { resize: vertical; }
 button, .button {
   border: 0; border-radius: 10px; padding: 10px 16px; text-decoration: none;

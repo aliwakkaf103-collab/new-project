@@ -1,4 +1,4 @@
-const CACHE = "rex-v1-static-v12";
+const CACHE = "rex-v1-static-v13";
 const ASSETS = [
   "./",
   "./index.html",
@@ -23,7 +23,8 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const request = event.request;
   const url = new URL(request.url);
-  if (request.method !== "GET" || url.origin !== self.location.origin || url.pathname.startsWith("/api/")) return;
+  const isApi = url.pathname === "/api" || url.pathname.startsWith("/api/");
+  if (request.method !== "GET" || url.origin !== self.location.origin || isApi) return;
   if (request.mode === "navigate") {
     event.respondWith(
       fetch(request)

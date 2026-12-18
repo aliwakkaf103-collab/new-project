@@ -179,3 +179,17 @@ State-changing API calls require the `X-Rex-CSRF` header returned by login/signu
   production identity/abuse policy. LRU eviction can forget an active local window under
   extreme unique-key pressure; no proxy trust, secret handling, or external service was
   added.
+
+### F7 — PWA accessibility and offline acceptance contracts
+
+- The shell audit now checks every input/select/textarea label, duplicate IDs, button
+  types, ARIA references, local-only assets, keyboard focus, reduced-motion CSS, and
+  accessible contrast. Input/textarea and skip-link target focus outlines are visible.
+- The service-worker contract covers bare `/api` and `/api/*`, non-GET and cross-origin
+  bypasses, offline navigation fallback, and offline static assets. Cache version is
+  `rex-v1-static-v13`; no push subscription or external delivery was added.
+- Evidence on 2026-12-18 UTC (Python 3.11.2, Node v22.22.3): **3/3 focused PWA tests**,
+  **231/231 Rex tests**, and **1618/1618 repository tests** passed (**10 skipped, 16
+  deselected**). Ruff, Bandit, compilation, JavaScript syntax, and diff checks passed.
+- Limits: these are static HTML/CSS assertions and a Node VM service-worker contract,
+  not a real browser, screen-reader, declared-device install, or push-limit certification.

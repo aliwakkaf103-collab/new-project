@@ -17,27 +17,44 @@ class ShellParser(HTMLParser):
     def __init__(self):
         super().__init__()
         self.ids = set()
+        self.duplicate_ids = []
         self.links = []
         self.live_regions = 0
         self.positive_tabindex = []
         self.label_depth = 0
         self.label_targets = set()
+        self.controls = []
+        self.aria_labelledby = []
+        self.buttons_without_type = []
+        self.external_assets = []
         self.unlabelled_inputs = []
 
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
         if "id" in values:
+            if values["id"] in self.ids:
+                self.duplicate_ids.append(values["id"])
             self.ids.add(values["id"])
         if tag == "a":
             self.links.append(values)
         if "aria-live" in values:
             self.live_regions += 1
+        if "aria-labelledby" in values:
+            self.aria_labelledby.extend(values["aria-labelledby"].split())
         if "tabindex" in values and int(values["tabindex"]) > 0:
             self.positive_tabindex.append(values["tabindex"])
         if tag == "label":
             self.label_depth += 1
             if values.get("for"):
                 self.label_targets.add(values["for"])
+        if tag in {"input", "select", "textarea"}:
+            self.controls.append((tag, values, self.label_depth))
+        if tag == "button" and not values.get("type"):
+            self.buttons_without_type.append(values)
+        if tag in {"script", "img", "link"}:
+            asset = values.get("src") or values.get("href") or ""
+            if asset.startswith(("https://", "http://", "//")):
+                self.external_assets.append(asset)
         if (
             tag == "input" and values.get("type") != "hidden"
             and self.label_depth == 0 and not values.get("aria-label")
@@ -48,6 +65,19 @@ class ShellParser(HTMLParser):
     def handle_endtag(self, tag):
         if tag == "label":
             self.label_depth -= 1
+
+    def unlabelled_controls(self):
+        result = []
+        for tag, values, label_depth in self.controls:
+            if tag == "input" and values.get("type") == "hidden":
+                continue
+            if (
+                label_depth == 0 and not values.get("aria-label")
+                and not values.get("aria-labelledby")
+                and values.get("id") not in self.label_targets
+            ):
+                result.append((tag, values))
+        return result
 
 
 def contrast(foreground: str, background: str) -> float:
@@ -80,6 +110,11 @@ def test_manifest_and_shell_are_local_arabic_and_keyboard_reachable(tmp_path):
     assert parser.live_regions >= 1
     assert not parser.positive_tabindex
     assert not parser.unlabelled_inputs
+    assert not parser.unlabelled_controls()
+    assert not parser.duplicate_ids
+    assert not parser.buttons_without_type
+    assert set(parser.aria_labelledby) <= parser.ids
+    assert not parser.external_assets
 
 
 def test_warning_and_focus_colors_meet_accessible_contrast():
@@ -97,6 +132,11 @@ def test_warning_and_focus_colors_meet_accessible_contrast():
         assert contrast(focus, background) >= 3
     assert contrast("#ffffff", variables["green"]) >= 4.5
     assert contrast("#ffffff", variables["danger"]) >= 4.5
+    input_focus = re.search(r"input:focus, textarea:focus \{([^}]+)\}", css).group(1)
+    assert "outline: 3px solid #7f5b00" in input_focus
+    assert "outline: none" not in input_focus
+    assert "main:focus { outline: none" not in css
+    assert "@media (prefers-reduced-motion: reduce)" in css
 
 
 def test_service_worker_offline_navigation_and_api_bypass():
@@ -107,13 +147,15 @@ def test_service_worker_offline_navigation_and_api_bypass():
 const fs = require('fs');
 const vm = require('vm');
 const listeners = {};
+const origin = 'https://rex.test';
+const keyOf = (key) => new URL(typeof key === 'string' ? key : key.url, origin + '/').href;
 const stored = new Map();
 const cache = {
-  addAll: async (assets) => assets.forEach((asset) => stored.set(asset, {text: async () => 'cached shell', ok: true})),
-  put: async (key, value) => stored.set(key, value),
+  addAll: async (assets) => assets.forEach((asset) => stored.set(keyOf(asset), {text: async () => 'cached shell', ok: true})),
+  put: async (key, value) => stored.set(keyOf(key), value),
 };
 global.self = {
-  location: {origin: 'https://rex.test'},
+  location: {origin},
   addEventListener: (name, callback) => { listeners[name] = callback; },
   skipWaiting: async () => {},
   clients: {claim: async () => {}},
@@ -122,27 +164,39 @@ global.caches = {
   open: async () => cache,
   keys: async () => [],
   delete: async () => true,
-  match: async (key) => stored.get(key),
+  match: async (key) => stored.get(keyOf(key)),
 };
 vm.runInThisContext(fs.readFileSync(process.argv[1], 'utf8'));
 (async () => {
   let installing;
   listeners.install({waitUntil: (promise) => { installing = promise; }});
   await installing;
-  let apiHandled = false;
-  listeners.fetch({
-    request: {method: 'GET', url: 'https://rex.test/api/memories', mode: 'same-origin'},
-    respondWith: () => { apiHandled = true; },
-  });
-  if (apiHandled) throw new Error('API request was intercepted');
+  const ignoredRequests = [
+    {method: 'GET', url: origin + '/api', mode: 'same-origin'},
+    {method: 'GET', url: origin + '/api/memories', mode: 'same-origin'},
+    {method: 'POST', url: origin + '/api/memories', mode: 'same-origin'},
+    {method: 'GET', url: 'https://other.test/', mode: 'cors'},
+  ];
+  for (const request of ignoredRequests) {
+    let handled = false;
+    listeners.fetch({request, respondWith: () => { handled = true; }});
+    if (handled) throw new Error('request was intercepted: ' + request.url);
+  }
   global.fetch = async () => { throw new Error('offline'); };
   let navigation;
   listeners.fetch({
-    request: {method: 'GET', url: 'https://rex.test/', mode: 'navigate'},
+    request: {method: 'GET', url: origin + '/', mode: 'navigate'},
     respondWith: (promise) => { navigation = promise; },
   });
   const response = await navigation;
   if (!response || await response.text() !== 'cached shell') throw new Error('offline shell missing');
+  let asset;
+  listeners.fetch({
+    request: {method: 'GET', url: origin + '/styles.css', mode: 'same-origin'},
+    respondWith: (promise) => { asset = promise; },
+  });
+  const assetResponse = await asset;
+  if (!assetResponse || await assetResponse.text() !== 'cached shell') throw new Error('offline asset missing');
   console.log('service-worker contract ok');
 })().catch((error) => { console.error(error); process.exit(1); });
 """
