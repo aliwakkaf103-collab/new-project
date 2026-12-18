@@ -4,8 +4,12 @@ import pytest
 from rex.model_brain import READ_TOOLS as BRAIN_READ_TOOLS
 from rex.model_brain import SYRIAN_SYSTEM_PROMPT
 from rex.tools import (
-    READ_ONLY_TOOLS, WRITE_TOOLS, ToolError, execute_local_tool,
-    normalize_tool_call, tool_catalog,
+    READ_ONLY_TOOLS,
+    WRITE_TOOLS,
+    ToolError,
+    execute_local_tool,
+    normalize_tool_call,
+    tool_catalog,
 )
 
 NOW = 1_800_000_000.0

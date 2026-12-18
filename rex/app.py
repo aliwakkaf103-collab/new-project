@@ -9,14 +9,38 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .calendar import (
+    MAX_CALENDAR_CONFLICT_PREVIEW_ITEMS,
+    MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
+    CalendarError,
+)
+from .calendar_preparation import calendar_sync_contract
+from .calendar_preparation import calendar_timezone_evidence as build_timezone_evidence
+from .channels import channels_catalog, telegram_readiness
+from .document_preparation import (
+    OCR_PAGE_EVIDENCE_LIMIT,
+    SEMANTIC_QUERY_LIMIT,
+    SEMANTIC_RESULT_LIMIT,
+    DocumentPreparationError,
+    document_preparation_catalog,
+    ocr_preparation_evidence,
+    ocr_readiness_manifest,
+    office_conversion_contract,
+    plan_office_conversion,
+    semantic_search_design,
+    simulate_semantic_search,
+)
 from .documents import (
+    DEFAULT_FILE_RETENTION_SECONDS,
+    MAX_COMPARISON_CHANGES,
+    MAX_FILE_RETENTION_SECONDS,
     DocumentError,
     analyse_document,
     extract_document,
@@ -24,7 +48,31 @@ from .documents import (
     structural_overview,
     summarise_document,
 )
-from .google_readonly import google_readonly_plan
+from .documents import compare_documents as compare_inert_documents
+from .documents import convert_document as convert_inert_document
+from .documents import create_document as build_document
+from .google_readonly import (
+    google_operations_catalog,
+    google_readonly_plan,
+    google_scope_manifest,
+    synthetic_fixture_evidence,
+)
+from .google_write import (
+    execute_write_proposal,
+    google_write_evidence,
+    google_write_proposal,
+    google_write_proposal_catalog,
+    google_write_scope_blockers,
+)
+from .integration_factory import (
+    FACTORY_ACTION_PREFIX,
+    create_integration,
+    factory_action,
+    factory_payload,
+    factory_proposal_dict,
+    integration_factory_catalog,
+    run_factory_approval,
+)
 from .integrations import (
     PROVIDER_LABELS,
     SCENARIOS,
@@ -32,9 +80,20 @@ from .integrations import (
     build_briefing,
     fetch_provider,
 )
+from .missed_promises import (
+    DEFAULT_MISSED_PROMISE_LIST_LIMIT,
+    MAX_MISSED_PROMISE_LIST_ITEMS,
+    MISSED_PROMISE_SNOOZE_OPTIONS,
+    MissedPromiseError,
+)
+from .notifications import NotificationControlError
 from .personal import build_local_brief
+from .personalization import PersonalizationError
+from .provenance import ProvenanceError
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, parse_clock
+from .security import AccountError, auth_rate_key
 from .service import RexService, local_label, parse_datetime, parse_reminder
+from .specialists import review_local_proposal, specialist_catalog
 from .storage_crypto import ENCRYPTED_BACKUP_FORMAT
 from .store import (
     APPROVAL_TTL,
@@ -49,12 +108,54 @@ from .store import (
     StoreError,
     TaskError,
 )
+from .telegram import (
+    TelegramPreparationError,
+    simulate_update_decisions,
+    telegram_command_catalog,
+    telegram_mention_rules,
+)
+from .telegram_durable import (
+    telegram_consent_design,
+    telegram_consent_evidence,
+    telegram_duplicate_guard,
+    telegram_stop_propagation,
+)
 from .tools import (
     READ_ONLY_TOOLS,
     ToolError,
     execute_local_tool,
     normalize_tool_call,
     tool_catalog,
+)
+from .voice import (
+    MAX_SPEECH_TEXT_CHARACTERS,
+    MAX_TRANSCRIPT_CHARACTERS,
+    TRANSCRIPT_RETENTION_POLICY,
+    VoicePreparationError,
+    correct_transcript,
+    prepare_syrian_speech,
+    simulate_transcript,
+    speech_to_text_readiness,
+    syrian_voice_readiness,
+    text_to_speech_readiness,
+)
+from .voice_evidence import (
+    ar_sy_measurement_harness,
+    build_correction_audit_trail,
+    retention_deletion_proof,
+    validate_correction_audit_trail,
+)
+from .whatsapp import (
+    WhatsAppPreparationError,
+    simulate_outbound,
+    validate_template,
+    whatsapp_readiness,
+)
+from .whatsapp_durable import (
+    consent_store_design,
+    template_lifecycle,
+    transition_template,
+    withdrawal_evidence,
 )
 
 COOKIE = "rex_session"
@@ -97,6 +198,191 @@ class MemoryDerivativeIn(BaseModel):
     kind: str = Field(min_length=1, max_length=30)
     reference_id: str = Field(min_length=1, max_length=180)
     title: str = Field(min_length=1, max_length=500)
+
+
+class WhatsAppValidateIn(BaseModel):
+    template_id: str = Field(min_length=1, max_length=80)
+    variables: dict[str, str] = Field(default_factory=dict)
+    model_config = {"extra": "forbid"}
+
+
+class WhatsAppSimulateIn(BaseModel):
+    template_id: str = Field(min_length=1, max_length=80)
+    variables: dict[str, str] = Field(default_factory=dict)
+    contact_label: str = Field(default="tester-a", min_length=1, max_length=40)
+    purpose: str = Field(default="reminder", min_length=1, max_length=40)
+    surface: str = Field(default="in_app", min_length=1, max_length=40)
+    opted_in: bool = False
+    window_opened_at: float | None = None
+    outcome: str = Field(default="accepted", min_length=1, max_length=40)
+    model_config = {"extra": "forbid"}
+
+
+class WhatsAppTemplateTransitionIn(BaseModel):
+    template_id: str = Field(min_length=1, max_length=80)
+    from_state: str = Field(min_length=1, max_length=40)
+    to_state: str = Field(min_length=1, max_length=40)
+    approved: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class GoogleWriteProposalIn(BaseModel):
+    operation: str = Field(min_length=1, max_length=80)
+    model_config = {"extra": "forbid"}
+
+
+class GoogleWriteExecuteIn(BaseModel):
+    proposal: dict[str, Any]
+    approved: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class TelegramStopIn(BaseModel):
+    chat_id: str = Field(min_length=1, max_length=100)
+    owner_user_id: str = Field(min_length=1, max_length=100)
+    pending_message_ids: list[str] = Field(default_factory=list, max_length=50)
+    model_config = {"extra": "forbid"}
+
+
+class TelegramDuplicateGuardIn(BaseModel):
+    events: list[dict[str, Any]] = Field(min_length=1, max_length=50)
+    model_config = {"extra": "forbid"}
+
+
+class PersonIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    aliases: list[str] = Field(default_factory=list, max_length=20)
+    model_config = {"extra": "forbid"}
+
+
+class PersonMergeIn(BaseModel):
+    target_id: str = Field(min_length=1, max_length=180)
+    source_ids: list[str] = Field(min_length=1, max_length=20)
+    confirm: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class PersonalPreferenceIn(BaseModel):
+    category: str = Field(min_length=1, max_length=80)
+    key: str = Field(min_length=1, max_length=120)
+    value: str = Field(min_length=1, max_length=10_000)
+    consent: bool = False
+    confirmed_at: float | None = None
+    model_config = {"extra": "forbid"}
+
+
+class PersonalizationProposalIn(BaseModel):
+    category: str = Field(default="personalization", min_length=1, max_length=80)
+    key: str = Field(min_length=1, max_length=120)
+    value: str = Field(min_length=1, max_length=200)
+    consent: bool = False
+    confirmed_at: float | None = None
+    model_config = {"extra": "forbid"}
+
+
+class PersonalizationActionIn(BaseModel):
+    confirm: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class PersonalizationApplyIn(BaseModel):
+    confirm: bool = False
+    consent: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class PersonalizationCorrectionIn(BaseModel):
+    category: str = Field(default="personalization", min_length=1, max_length=80)
+    key: str = Field(min_length=1, max_length=120)
+    value: str = Field(min_length=1, max_length=200)
+    model_config = {"extra": "forbid"}
+
+
+class PersonalPromiseIn(BaseModel):
+    category: str = Field(min_length=1, max_length=80)
+    title: str = Field(min_length=1, max_length=500)
+    consent: bool = False
+    confirmed_at: float | None = None
+    model_config = {"extra": "forbid"}
+
+
+class PromiseStatusIn(BaseModel):
+    status: str = Field(min_length=1, max_length=30)
+    confirm: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class ImportIn(BaseModel):
+    content: str = Field(min_length=1, max_length=1_000_000)
+    format: str = Field(default="json", pattern="^(json|jsonl)$")
+    model_config = {"extra": "forbid"}
+
+
+class ImportApplyIn(BaseModel):
+    batch_id: str = Field(min_length=1, max_length=180)
+    confirm: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class CalendarEventIn(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    start_at: str | float
+    end_at: str | float
+    timezone: str = Field(default=DEFAULT_TIMEZONE, max_length=100)
+    location: str = Field(default="", max_length=500)
+    description: str = Field(default="", max_length=5000)
+    buffer_before_minutes: int = Field(default=0, ge=0, le=1440)
+    buffer_after_minutes: int = Field(default=0, ge=0, le=1440)
+    confirm_conflicts: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class CalendarEventPatch(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    start_at: str | float | None = None
+    end_at: str | float | None = None
+    timezone: str | None = Field(default=None, max_length=100)
+    location: str | None = Field(default=None, max_length=500)
+    description: str | None = Field(default=None, max_length=5000)
+    status: str | None = None
+    buffer_before_minutes: int | None = Field(default=None, ge=0, le=1440)
+    buffer_after_minutes: int | None = Field(default=None, ge=0, le=1440)
+    confirm_conflicts: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class CalendarInvitationIn(BaseModel):
+    recipient: str = Field(default="", max_length=200)
+    message: str = Field(default="", max_length=1000)
+    model_config = {"extra": "forbid"}
+
+
+class CalendarConflictPreviewIn(BaseModel):
+    event_id: str | None = Field(default=None, max_length=180)
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    start_at: str | float | None = None
+    end_at: str | float | None = None
+    timezone: str | None = Field(default=None, max_length=100)
+    location: str | None = Field(default=None, max_length=500)
+    description: str | None = Field(default=None, max_length=5000)
+    status: str | None = None
+    buffer_before_minutes: int | None = Field(default=None, ge=0, le=1440)
+    buffer_after_minutes: int | None = Field(default=None, ge=0, le=1440)
+    conflict_limit: int = Field(
+        default=MAX_CALENDAR_CONFLICT_PREVIEW_ITEMS,
+        ge=1, le=MAX_CALENDAR_CONFLICT_PREVIEW_ITEMS,
+    )
+    model_config = {"extra": "forbid"}
+
+
+class CalendarSyncSimulationIn(BaseModel):
+    scenario: str = Field(default="complete", max_length=40)
+    timezone: str = Field(default=DEFAULT_TIMEZONE, max_length=100)
+    conflict_limit: int = Field(
+        default=MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
+        ge=1, le=MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
+    )
+    model_config = {"extra": "forbid"}
 
 
 class TaskIn(BaseModel):
@@ -158,6 +444,18 @@ class ToolExecuteIn(BaseModel):
     approval_id: str | None = Field(default=None, min_length=1, max_length=180)
 
 
+class SpecialistReviewIn(BaseModel):
+    tool: str = Field(min_length=1, max_length=60)
+    arguments: dict[str, Any]
+    model_config = {"extra": "forbid"}
+
+
+class FactoryProposalIn(BaseModel):
+    provider: str = Field(min_length=1, max_length=60)
+    scenario: str = Field(default="complete", min_length=1, max_length=60)
+    model_config = {"extra": "forbid"}
+
+
 class SnoozeIn(BaseModel):
     minutes: int
 
@@ -167,6 +465,17 @@ class NotificationPreferencesIn(BaseModel):
     quiet_enabled: bool = False
     quiet_start: str | None = None
     quiet_end: str | None = None
+
+
+class NotificationTypePreferenceIn(BaseModel):
+    kind: str = Field(min_length=1, max_length=30)
+    enabled: bool
+    channel: str = Field(default="in_app", max_length=30)
+    channel_consent: bool = True
+    digest_after_minutes: int = Field(default=0, ge=0, le=10080)
+    frequency_cap: int = Field(default=0, ge=0, le=1000)
+    window_minutes: int = Field(default=60, ge=1, le=10080)
+    model_config = {"extra": "forbid"}
 
 
 class ChatIn(BaseModel):
@@ -196,6 +505,60 @@ class FileIn(BaseModel):
     content_encoding: str = Field(default="utf8", pattern="^(utf8|base64)$")
 
 
+class DocumentCreateIn(BaseModel):
+    name: str = Field(min_length=1, max_length=180)
+    content: str = Field(min_length=1, max_length=7_100_000)
+    mime: str | None = Field(default=None, max_length=100)
+    format: str | None = Field(default=None, max_length=30)
+    content_encoding: str = Field(default="utf8", pattern="^(utf8|base64)$")
+    retain_extracted_text: bool = False
+    retention_seconds: int | None = Field(
+        default=DEFAULT_FILE_RETENTION_SECONDS, ge=1, le=MAX_FILE_RETENTION_SECONDS
+    )
+    confirm: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class DocumentConvertIn(BaseModel):
+    file_id: str = Field(min_length=1, max_length=180)
+    target_format: str = Field(min_length=1, max_length=30)
+    output_name: str | None = Field(default=None, max_length=180)
+    retain_extracted_text: bool = False
+    retention_seconds: int | None = Field(
+        default=DEFAULT_FILE_RETENTION_SECONDS, ge=1, le=MAX_FILE_RETENTION_SECONDS
+    )
+    confirm: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class DocumentCompareIn(BaseModel):
+    left_file_id: str = Field(min_length=1, max_length=180)
+    right_file_id: str = Field(min_length=1, max_length=180)
+    limit: int = Field(default=100, ge=1, le=MAX_COMPARISON_CHANGES)
+    model_config = {"extra": "forbid"}
+
+
+class DocumentSemanticSimulationIn(BaseModel):
+    query: str = Field(min_length=1, max_length=SEMANTIC_QUERY_LIMIT)
+    limit: int = Field(default=SEMANTIC_RESULT_LIMIT, ge=1, le=SEMANTIC_RESULT_LIMIT)
+    model_config = {"extra": "forbid"}
+
+
+class DocumentOfficeConversionPlanIn(BaseModel):
+    source_format: str = Field(min_length=1, max_length=30)
+    target_format: str = Field(min_length=1, max_length=30)
+    model_config = {"extra": "forbid"}
+
+
+class FileRetentionIn(BaseModel):
+    retain_extracted_text: bool
+    retention_seconds: int | None = Field(
+        default=DEFAULT_FILE_RETENTION_SECONDS, ge=1, le=MAX_FILE_RETENTION_SECONDS
+    )
+    confirm: bool = False
+    model_config = {"extra": "forbid"}
+
+
 class RestoreIn(BaseModel):
     data: dict[str, Any]
     confirm: bool = False
@@ -205,10 +568,77 @@ class BriefingIn(BaseModel):
     scenario: str = Field(default="complete", max_length=30)
 
 
+class SyrianSpeechPreviewIn(BaseModel):
+    text: str = Field(max_length=MAX_SPEECH_TEXT_CHARACTERS)
+    model_config = {"extra": "forbid"}
+
+
+class SyrianTranscriptIn(BaseModel):
+    text: str = Field(max_length=MAX_TRANSCRIPT_CHARACTERS)
+    source: str = "simulated_stt"
+    model_config = {"extra": "forbid"}
+
+
+class SyrianTranscriptCorrectIn(BaseModel):
+    text: str = Field(max_length=MAX_TRANSCRIPT_CHARACTERS)
+    corrected_text: str = Field(max_length=MAX_TRANSCRIPT_CHARACTERS)
+    model_config = {"extra": "forbid"}
+
+
+class SyrianTranscriptAuditIn(BaseModel):
+    text: str = Field(max_length=MAX_TRANSCRIPT_CHARACTERS)
+    corrections: list[str] = Field(default_factory=list, max_length=10)
+    model_config = {"extra": "forbid"}
+
+
+class SyrianAuditTrailIn(BaseModel):
+    trail: dict[str, Any]
+    model_config = {"extra": "forbid"}
+
+
+class TelegramSimulatedUpdate(BaseModel):
+    update_id: int
+    chat_id: str = Field(max_length=100)
+    message_id: str = Field(max_length=100)
+    chat_type: Literal["group", "private"]
+    sender_id: str = Field(max_length=100)
+    text: str = Field(max_length=500)
+    consented: bool
+    mentions_bot: bool = False
+    reply_to_bot: bool = False
+    command_addressed_to_bot: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class TelegramSimulationIn(BaseModel):
+    updates: list[TelegramSimulatedUpdate] = Field(max_length=50)
+    bot_user_id: str = Field(default="synthetic-bot", max_length=100)
+    model_config = {"extra": "forbid"}
+
+
 class BriefScheduleIn(BaseModel):
     enabled: bool
     interval_minutes: int = Field(default=1440, ge=1, le=MAX_REPEAT_MINUTES)
     next_at: str | float | None = None
+
+
+def _save_inert_document(
+    store: Store, user_id: str, name: str, mime: str, prepared: dict[str, Any],
+    now: float, retain_extracted_text: bool, retention_seconds: int | None,
+    confirm_retention: bool = False,
+) -> dict[str, Any]:
+    """Persist only validated inert content and bounded retention metadata."""
+    return store.add_file(
+        user_id, name, mime, prepared["content"], now,
+        content_encoding=prepared["content_encoding"], format_name=prepared["format"],
+        size_bytes=prepared["size_bytes"], sha256=prepared["sha256"],
+        safety_status=prepared["safety_status"], overview=structural_overview(prepared),
+        retention={
+            "retain_extracted_text": retain_extracted_text,
+            "retention_seconds": retention_seconds,
+        },
+        confirm_retention=confirm_retention,
+    )
 
 
 @dataclass(frozen=True)
@@ -280,6 +710,51 @@ def create_app(
             raise HTTPException(status_code=403, detail="invalid CSRF token")
         return context
 
+    def authentication_key(request: Request, name: str) -> str:
+        host = request.client.host if request.client is not None else None
+        return auth_rate_key(host, name)
+
+    def get_factory_approval(user_id: str, approval_id: str) -> dict[str, Any]:
+        approval = store.get_approval(user_id, approval_id)
+        if approval is None or not approval["action"].startswith(FACTORY_ACTION_PREFIX):
+            raise HTTPException(status_code=404, detail="factory proposal not found")
+        payload = approval["payload"]
+        if not isinstance(payload, dict) or set(payload) != {"provider", "scenario"}:
+            raise HTTPException(status_code=422, detail="invalid factory proposal")
+        try:
+            expected_action = factory_action(payload.get("provider"))
+            expected_payload = factory_payload(
+                payload.get("provider"), payload.get("scenario")
+            )
+        except IntegrationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if approval["action"] != expected_action or payload != expected_payload:
+            raise HTTPException(status_code=422, detail="invalid factory proposal")
+        return approval
+
+    def factory_response(approval: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "proposal": factory_proposal_dict(approval),
+            "approval": approval,
+            "mode": "simulation", "live": False, "external_action": False,
+        }
+
+    def factory_executor(now: float):
+        def run(action: str, payload: dict[str, Any]) -> dict[str, Any]:
+            return run_factory_approval(action, payload, now)
+        return run
+
+    def ensure_authentication_allowed(request: Request, name: str) -> None:
+        retry_after = store.auth_rate_retry_after(
+            authentication_key(request, name), clock()
+        )
+        if retry_after is not None:
+            raise HTTPException(
+                status_code=429,
+                detail="too many authentication attempts; try again later",
+                headers={"Retry-After": str(retry_after)},
+            )
+
     def session_response(request: Request, auth: dict[str, str], payload: dict[str, Any]) -> JSONResponse:
         response = JSONResponse(payload)
         forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip()
@@ -323,6 +798,13 @@ def create_app(
         status = 404 if exc.code == "not_found" else 409
         return _json_error(status, str(exc), exc.code)
 
+    @app.exception_handler(MissedPromiseError)
+    async def missed_promise_error(_request: Request, exc: MissedPromiseError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else (
+            409 if exc.code == "invalid_state" else 400
+        )
+        return _json_error(status, str(exc), exc.code)
+
     @app.exception_handler(TaskError)
     async def task_error(_request: Request, exc: TaskError) -> JSONResponse:
         status = 404 if exc.code == "not_found" else 409
@@ -337,6 +819,43 @@ def create_app(
     async def store_error(_request: Request, exc: StoreError) -> JSONResponse:
         return _json_error(400, str(exc))
 
+    @app.exception_handler(ProvenanceError)
+    async def provenance_error(_request: Request, exc: ProvenanceError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else (
+            409 if exc.code in {"consent_required", "confirmation_required", "duplicate_identity", "identity_conflict", "import_already_applied"} else 400
+        )
+        return _json_error(status, str(exc), exc.code)
+
+    @app.exception_handler(PersonalizationError)
+    async def personalization_error(_request: Request, exc: PersonalizationError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else (
+            409 if exc.code in {"consent_required", "confirmation_required", "invalid_state"} else 400
+        )
+        return _json_error(status, str(exc), exc.code)
+
+    @app.exception_handler(CalendarError)
+    async def calendar_error(_request: Request, exc: CalendarError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else (
+            409 if exc.code in {"conflict", "confirmation_required"} else (
+                422 if exc.code in {
+                    "invalid_calendar_sync", "invalid_timezone_evidence",
+                    "invalid_calendar_conflict_limit",
+                } else 400
+            )
+        )
+        return _json_error(status, str(exc), exc.code)
+
+    @app.exception_handler(NotificationControlError)
+    async def notification_control_error(_request: Request, exc: NotificationControlError) -> JSONResponse:
+        return _json_error(400, str(exc), exc.code)
+
+    @app.exception_handler(AccountError)
+    async def account_error(_request: Request, exc: AccountError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else (
+            409 if exc.code in {"confirmation_required", "incomplete_deletion"} else 400
+        )
+        return _json_error(status, str(exc), exc.code)
+
     @app.exception_handler(IntegrationError)
     async def integration_error(_request: Request, exc: IntegrationError) -> JSONResponse:
         return _json_error(422, str(exc), "invalid_integration_request")
@@ -344,6 +863,12 @@ def create_app(
     @app.exception_handler(DocumentError)
     async def document_error(_request: Request, exc: DocumentError) -> JSONResponse:
         return _json_error(415, str(exc), exc.code)
+
+    @app.exception_handler(DocumentPreparationError)
+    async def document_preparation_error(
+        _request: Request, exc: DocumentPreparationError,
+    ) -> JSONResponse:
+        return _json_error(422, str(exc), exc.code)
 
     @app.exception_handler(sqlite3.IntegrityError)
     async def integrity_error(_request: Request, _exc: sqlite3.IntegrityError) -> JSONResponse:
@@ -354,6 +879,7 @@ def create_app(
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Frame-Options"] = "DENY"
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
         return response
@@ -377,14 +903,28 @@ def create_app(
         name = payload.name.strip()
         if not name:
             raise HTTPException(status_code=422, detail="name is required")
-        auth = store.create_user(name, payload.password, clock())
+        key = authentication_key(request, name)
+        ensure_authentication_allowed(request, name)
+        now = clock()
+        try:
+            auth = store.create_user(name, payload.password, now)
+        except sqlite3.IntegrityError:
+            store.record_auth_failure(key, now)
+            raise
+        store.reset_auth_rate_limit(key)
         return session_response(request, auth, auth_payload(auth))
 
     @router.post("/api/auth/login")
     def login(payload: AuthIn, request: Request) -> JSONResponse:
-        auth = store.login(payload.name.strip(), payload.password, clock())
+        name = payload.name.strip()
+        key = authentication_key(request, name)
+        ensure_authentication_allowed(request, name)
+        now = clock()
+        auth = store.login(name, payload.password, now)
         if auth is None:
+            store.record_auth_failure(key, now)
             raise HTTPException(status_code=401, detail="invalid name or password")
+        store.reset_auth_rate_limit(key)
         return session_response(request, auth, auth_payload(auth))
 
     @router.post("/api/auth/logout")
@@ -404,6 +944,24 @@ def create_app(
             "live": False,
             "backup_encrypted": store.storage_key is not None,
         }
+
+    @router.get("/api/account/deletion-preview")
+    def account_deletion_preview(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return store.preview_account_deletion(context.user_id)
+
+    @router.delete("/api/account")
+    def delete_account(
+        request: Request, confirm: bool = False,
+        context: AuthContext = Depends(write_user),
+    ) -> JSONResponse:
+        user = store.user(context.user_id)
+        result = store.delete_user(context.user_id, clock(), confirm=confirm)
+        store.reset_auth_rate_limit(authentication_key(request, user["name"]))
+        response = JSONResponse({
+            **result, "mode": "local_mock", "live": False, "external_action": False,
+        })
+        response.delete_cookie(COOKIE, path="/")
+        return response
 
     @router.get("/api/memories")
     def memories(
@@ -495,6 +1053,396 @@ def create_app(
         if not deleted:
             raise HTTPException(status_code=404, detail="memory not found")
         return {"ok": True, "deleted": True, "mode": "local_mock", "live": False}
+
+    @router.get("/api/people")
+    def people(
+        query: str | None = None, context: AuthContext = Depends(current_user)
+    ) -> dict[str, Any]:
+        return {"items": store.list_people(context.user_id, query=query)}
+
+    @router.post("/api/people", status_code=201)
+    def create_person(
+        payload: PersonIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            "item": store.create_person(
+                context.user_id, payload.name, payload.aliases, clock()
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.post("/api/people/merge")
+    def merge_people(
+        payload: PersonMergeIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            **store.merge_people(
+                context.user_id, payload.target_id, payload.source_ids,
+                clock(), confirm=payload.confirm,
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.get("/api/personalization/corrections")
+    def personalization_corrections(
+        context: AuthContext = Depends(current_user)
+    ) -> dict[str, Any]:
+        return {
+            "items": store.list_personalization_correction_patterns(context.user_id),
+            "live": False, "external_action": False,
+        }
+
+    @router.post("/api/personalization/corrections")
+    def record_personalization_correction(
+        payload: PersonalizationCorrectionIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        result = store.record_personalization_correction(
+            context.user_id, payload.category, payload.key, payload.value, clock()
+        )
+        return {
+            "pattern": result["pattern"],
+            "proposal": result["proposal"],
+            "proposal_created": result["proposal_created"],
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.get("/api/personalization/proposals")
+    def personalization_proposals(
+        status: str | None = None, context: AuthContext = Depends(current_user)
+    ) -> dict[str, Any]:
+        return {
+            "items": store.list_personalization_proposals(context.user_id, status),
+            "live": False, "external_action": False,
+        }
+
+    @router.post("/api/personalization/proposals", status_code=201)
+    def create_personalization_proposal(
+        payload: PersonalizationProposalIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            "proposal": store.create_personalization_proposal(
+                context.user_id, payload.category, payload.key, payload.value,
+                payload.consent, payload.confirmed_at, clock(),
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.post("/api/personalization/proposals/{proposal_id}/apply")
+    def apply_personalization_proposal(
+        proposal_id: str, payload: PersonalizationApplyIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        if not payload.confirm:
+            raise HTTPException(status_code=409, detail="explicit proposal confirmation is required")
+        return {
+            **store.apply_personalization_proposal(
+                context.user_id, proposal_id, clock(), confirm=payload.confirm,
+                consent=payload.consent,
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.post("/api/personalization/proposals/{proposal_id}/rollback")
+    def rollback_personalization_proposal(
+        proposal_id: str, payload: PersonalizationActionIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        if not payload.confirm:
+            raise HTTPException(status_code=409, detail="explicit rollback confirmation is required")
+        return {
+            **store.rollback_personalization_proposal(
+                context.user_id, proposal_id, clock(), confirm=payload.confirm
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.post("/api/personalization/proposals/{proposal_id}/discard")
+    def discard_personalization_proposal(
+        proposal_id: str, payload: PersonalizationActionIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        if not payload.confirm:
+            raise HTTPException(status_code=409, detail="explicit discard confirmation is required")
+        return {
+            "proposal": store.discard_personalization_proposal(
+                context.user_id, proposal_id, clock(), confirm=payload.confirm
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.get("/api/preferences")
+    def personal_preferences(
+        category: str | None = None, context: AuthContext = Depends(current_user)
+    ) -> dict[str, Any]:
+        return {"items": store.list_personal_preferences(context.user_id, category)}
+
+    @router.post("/api/preferences", status_code=201)
+    def save_personal_preference(
+        payload: PersonalPreferenceIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            "item": store.set_personal_preference(
+                context.user_id, payload.category, payload.key, payload.value,
+                payload.consent, payload.confirmed_at, clock(),
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.delete("/api/preferences/{category}/{key}")
+    def delete_personal_preference(
+        category: str, key: str, confirm: bool = False,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        deleted = store.delete_personal_preference(
+            context.user_id, category, key, clock(), confirm=confirm
+        )
+        if not deleted:
+            raise HTTPException(status_code=404, detail="preference not found")
+        return {"ok": True, "mode": "local_mock", "live": False}
+
+    @router.get("/api/promises")
+    def personal_promises(
+        category: str | None = None, status: str | None = None,
+        context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return {
+            "items": store.list_promises(context.user_id, category, status),
+            "external_action": False,
+        }
+
+    @router.post("/api/promises", status_code=201)
+    def create_personal_promise(
+        payload: PersonalPromiseIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            "item": store.create_promise(
+                context.user_id, payload.category, payload.title,
+                payload.consent, payload.confirmed_at, clock(),
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.patch("/api/promises/{promise_id}")
+    def update_personal_promise(
+        promise_id: str, payload: PromiseStatusIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        return {
+            "item": store.set_promise_status(
+                context.user_id, promise_id, payload.status, clock(), confirm=payload.confirm
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.get("/api/missed-promises")
+    def missed_promises(
+        limit: int = Query(
+            default=DEFAULT_MISSED_PROMISE_LIST_LIMIT,
+            ge=1, le=MAX_MISSED_PROMISE_LIST_ITEMS,
+        ),
+        offset: int = Query(default=0, ge=0),
+        context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        now = clock()
+        page = store.missed_promise_page(
+            context.user_id, now, limit=limit, offset=offset
+        )
+        pending = store.missed_promise_page(
+            context.user_id, now, limit=1, visible_only=True
+        )
+        return {
+            "items": page["items"],
+            "total": page["total"],
+            "limit": page["limit"],
+            "offset": page["offset"],
+            "has_more": page["has_more"],
+            "counts": {
+                "total": page["total"], "pending": pending["total"],
+                "returned": len(page["items"]),
+            },
+            "options": list(MISSED_PROMISE_SNOOZE_OPTIONS),
+            "mode": "local_mock", "live": False,
+            "external_action": False, "external_delivery": False,
+        }
+
+    @router.post("/api/missed-promises/{promise_id}/acknowledge")
+    @router.post("/api/promises/{promise_id}/acknowledge")
+    def acknowledge_missed_promise(
+        promise_id: str, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            "item": store.acknowledge_missed_promise(
+                context.user_id, promise_id, clock()
+            ),
+            "mode": "local_mock", "live": False,
+            "external_action": False, "external_delivery": False,
+        }
+
+    @router.post("/api/missed-promises/{promise_id}/snooze")
+    @router.post("/api/promises/{promise_id}/snooze")
+    def snooze_missed_promise(
+        promise_id: str, payload: SnoozeIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        return {
+            "item": store.snooze_missed_promise(
+                context.user_id, promise_id, payload.minutes, clock()
+            ),
+            "options": list(MISSED_PROMISE_SNOOZE_OPTIONS),
+            "mode": "local_mock", "live": False,
+            "external_action": False, "external_delivery": False,
+        }
+
+    @router.post("/api/import/preview")
+    def preview_import(
+        payload: ImportIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return store.preview_import(
+            context.user_id, payload.content, payload.format, clock()
+        )
+
+    @router.post("/api/import/apply")
+    def apply_import(
+        payload: ImportApplyIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return store.apply_import(
+            context.user_id, payload.batch_id, clock(), confirm=payload.confirm
+        )
+
+    @router.get("/api/calendar/sync/contracts")
+    def calendar_sync_contracts(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Disabled local sync contract; no provider or account is connected."""
+        return calendar_sync_contract()
+
+    @router.get("/api/calendar/timezone/evidence")
+    def calendar_timezone_evidence(
+        timezone: str = Query(default=DEFAULT_TIMEZONE, max_length=100),
+        year: int = Query(default=2026, ge=2000, le=2100),
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return build_timezone_evidence(timezone, year)
+
+    @router.get("/api/calendar/conflicts")
+    def calendar_conflicts(
+        limit: int = Query(
+            default=MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
+            ge=1, le=MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
+        ),
+        context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return {
+            **store.calendar_conflict_report(context.user_id, limit=limit),
+            "live": False, "external_action": False,
+        }
+
+    @router.post("/api/calendar/conflicts/preview")
+    def preview_calendar_conflicts(
+        payload: CalendarConflictPreviewIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        values = payload.model_dump(exclude_unset=True)
+        values.pop("conflict_limit", None)
+        event_id = values.pop("event_id", None)
+        return store.preview_calendar_event(
+            context.user_id, values, event_id, limit=payload.conflict_limit
+        )
+
+    @router.post("/api/calendar/sync/simulate")
+    def simulate_calendar_sync(
+        payload: CalendarSyncSimulationIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Synthetic-fixture dry run only; no event or remote state is changed."""
+        return store.simulate_calendar_sync(
+            context.user_id, scenario=payload.scenario, now=clock(),
+            timezone_name=payload.timezone, conflict_limit=payload.conflict_limit,
+        )
+
+    @router.get("/api/calendar/events")
+    def calendar_events(
+        date: str | None = None, view: str = "agenda",
+        timezone: str = DEFAULT_TIMEZONE,
+        context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return {
+            **store.list_calendar_events(
+                context.user_id, date=date, view=view, timezone_name=timezone, now=clock()
+            ),
+            "live": False, "external_action": False,
+        }
+
+    @router.post("/api/calendar/events", status_code=201)
+    def create_calendar_event(
+        payload: CalendarEventIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            **store.create_calendar_event(
+                context.user_id, payload.title, payload.start_at, payload.end_at,
+                timezone_name=payload.timezone, location=payload.location,
+                description=payload.description,
+                buffer_before_minutes=payload.buffer_before_minutes,
+                buffer_after_minutes=payload.buffer_after_minutes,
+                now=clock(), confirm_conflicts=payload.confirm_conflicts,
+            ),
+            "live": False, "external_action": False,
+        }
+
+    @router.get("/api/calendar/events/{event_id}")
+    def get_calendar_event(
+        event_id: str, context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        item = store.get_calendar_event(context.user_id, event_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="event not found")
+        return {"item": item, "live": False, "external_action": False}
+
+    @router.post("/api/calendar/events/{event_id}/cancel")
+    def cancel_calendar_event(
+        event_id: str, context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        result = store.update_calendar_event(
+            context.user_id, event_id, {"status": "cancelled"}, clock()
+        )
+        return {
+            **result, "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.patch("/api/calendar/events/{event_id}")
+    def update_calendar_event(
+        event_id: str, payload: CalendarEventPatch,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        changes = payload.model_dump(exclude_unset=True)
+        confirm = changes.pop("confirm_conflicts", False)
+        return {
+            **store.update_calendar_event(
+                context.user_id, event_id, changes, clock(), confirm_conflicts=confirm
+            ),
+            "live": False, "external_action": False,
+        }
+
+    @router.delete("/api/calendar/events/{event_id}")
+    def delete_calendar_event(
+        event_id: str, confirm: bool = False,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        deleted = store.delete_calendar_event(
+            context.user_id, event_id, clock(), confirm=confirm
+        )
+        if not deleted:
+            raise HTTPException(status_code=404, detail="event not found")
+        return {"ok": True, "deleted": True, "external_action": False}
+
+    @router.post("/api/calendar/events/{event_id}/invitation-draft")
+    def calendar_invitation_draft(
+        event_id: str, payload: CalendarInvitationIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        return store.invitation_draft(
+            context.user_id, event_id, payload.recipient, payload.message, clock()
+        )
 
     @router.get("/api/tasks")
     def tasks(
@@ -643,15 +1591,38 @@ def create_app(
         return {
             "items": items,
             "unread_count": sum(row["status"] == "unread" for row in items),
+            "groups": store.group_notifications(context.user_id),
             "channel": "in_app",
             "quiet": store.notification_quiet_status(context.user_id, clock()),
             "live": False,
+        }
+
+    @router.get("/api/notification-type-preferences")
+    def notification_type_preferences(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {
+            "items": store.get_notification_type_preferences(context.user_id),
+            "live": False, "external_action": False,
+        }
+
+    @router.post("/api/notification-type-preferences")
+    def update_notification_type_preference(
+        payload: NotificationTypePreferenceIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        return {
+            "item": store.update_notification_type_preference(
+                context.user_id, payload.kind, payload.enabled, payload.channel,
+                payload.channel_consent, payload.digest_after_minutes,
+                payload.frequency_cap, payload.window_minutes, clock(),
+            ),
+            "live": False, "external_action": False,
         }
 
     @router.get("/api/notification-preferences")
     def get_notification_preferences(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
         return {
             "item": store.get_notification_preferences(context.user_id),
+            "types": store.get_notification_type_preferences(context.user_id),
             "quiet": store.notification_quiet_status(context.user_id, clock()),
             "live": False,
         }
@@ -676,6 +1647,7 @@ def create_app(
         )
         return {
             "item": row,
+            "types": store.get_notification_type_preferences(context.user_id),
             "quiet": store.notification_quiet_status(context.user_id, clock()),
             "live": False,
         }
@@ -813,6 +1785,21 @@ def create_app(
     def tools(_context: AuthContext = Depends(current_user)) -> dict[str, Any]:
         return {"items": tool_catalog(), "live": False, "external_action": False}
 
+    @router.get("/api/specialists")
+    def specialists(_context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {
+            "items": specialist_catalog(),
+            "live": False,
+            "external_action": False,
+        }
+
+    @router.post("/api/specialists/review")
+    def review_specialists(
+        payload: SpecialistReviewIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        return review_local_proposal(payload.tool, payload.arguments, clock())
+
     @router.post("/api/tools/execute")
     def execute_tool(
         payload: ToolExecuteIn, context: AuthContext = Depends(write_user)
@@ -917,11 +1904,199 @@ def create_app(
     def advance_long_task(task_id: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
         return store.advance_long_task(context.user_id, task_id, clock())
 
+    @router.get("/api/channels")
+    def channels(_context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {
+            "items": channels_catalog(),
+            "live": False,
+            "external_delivery": False,
+        }
+
+    @router.get("/api/channels/telegram/readiness")
+    def telegram_channel_readiness(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return telegram_readiness()
+
+    @router.get("/api/channels/telegram/commands")
+    def telegram_commands(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Prepared bot command catalog; nothing is wired, looked up, or sent."""
+        return telegram_command_catalog()
+
+    @router.get("/api/channels/telegram/mentions")
+    def telegram_mentions(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Directed-mention rules; prepared policy only, no live bot."""
+        return telegram_mention_rules()
+
+    @router.post("/api/channels/telegram/simulate-updates")
+    def telegram_simulate_updates(
+        payload: TelegramSimulationIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Local decision labels for a synthetic update stream; sends nothing."""
+        try:
+            return simulate_update_decisions(
+                [update.model_dump() for update in payload.updates],
+                bot_user_id=payload.bot_user_id,
+            )
+        except TelegramPreparationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/api/channels/telegram/consent/store")
+    def telegram_consent_store(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Owner-bound opt-in/opt-out store design; nothing is applied."""
+        return telegram_consent_design()
+
+    @router.post("/api/channels/telegram/consent/stop")
+    def telegram_consent_stop(
+        payload: TelegramStopIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Simulate /stop revocation propagation; writes nothing, sends nothing."""
+        try:
+            return telegram_stop_propagation(
+                chat_id=payload.chat_id,
+                owner_user_id=payload.owner_user_id,
+                sender_user_id=context.user_id,
+                pending_message_ids=payload.pending_message_ids,
+                now=clock(),
+            )
+        except TelegramPreparationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/channels/telegram/consent/duplicate-guard")
+    def telegram_consent_duplicate_guard(
+        payload: TelegramDuplicateGuardIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Run consent events through the durable duplicate-guard design."""
+        try:
+            return telegram_duplicate_guard(
+                owner_user_id=_context.user_id,
+                events=payload.events,
+            )
+        except TelegramPreparationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/api/channels/telegram/consent/evidence")
+    def telegram_consent_evidence_route(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Consent, /stop propagation, and duplicate-guard evidence."""
+        return telegram_consent_evidence(clock())
+
+    @router.get("/api/channels/whatsapp/readiness")
+    def whatsapp_channel_readiness(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return whatsapp_readiness()
+
+    @router.get("/api/channels/whatsapp/templates")
+    def whatsapp_templates(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        from .whatsapp import TEMPLATES
+
+        return {
+            "items": [
+                {
+                    "id": template["id"],
+                    "category": template["category"],
+                    "variables": sorted(template["variables"]),
+                    "expiry_hours": template["expiry_hours"],
+                    "opt_out_wording": template["opt_out_wording"],
+                }
+                for template in TEMPLATES.values()
+            ],
+            "mode": "preparation_only",
+            "live": False,
+            "external_delivery": False,
+        }
+
+    @router.post("/api/channels/whatsapp/validate-template")
+    def whatsapp_validate_template(
+        payload: WhatsAppValidateIn, _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        try:
+            return validate_template(payload.template_id, payload.variables)
+        except WhatsAppPreparationError as exc:
+            raise HTTPException(status_code=422, detail={"message": str(exc), "code": exc.code}) from exc
+
+    @router.post("/api/channels/whatsapp/simulate")
+    def whatsapp_simulate(
+        payload: WhatsAppSimulateIn, context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Local simulation only; there is no send route on this provider.
+
+        ``opted_in`` and ``window_opened_at`` are request fields for this
+        simulation, so the gates are self-satisfied by construction here.
+        Activation must source consent and the conversation window from
+        durable owner-scoped records, never from request fields.
+        """
+        from .whatsapp import consent_record, conversation_window
+
+        now = clock()
+        opened = payload.window_opened_at if payload.window_opened_at is not None else now
+        try:
+            consent = consent_record(
+                context.user_id, payload.contact_label, payload.purpose,
+                payload.surface, payload.opted_in, now,
+            )
+            window = conversation_window(opened, now)
+            return simulate_outbound(
+                payload.template_id, payload.variables, consent=consent,
+                window=window, outcome=payload.outcome, owner=context.user_id,
+            )
+        except WhatsAppPreparationError as exc:
+            raise HTTPException(status_code=422, detail={"message": str(exc), "code": exc.code}) from exc
+
+    @router.get("/api/channels/whatsapp/consent-design")
+    def whatsapp_consent_design(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Durable consent store design; nothing is created or written."""
+        return consent_store_design()
+
+    @router.get("/api/channels/whatsapp/withdrawal-evidence")
+    def whatsapp_withdrawal_evidence(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Withdrawal propagation evidence over synthetic queues; sends nothing."""
+        return withdrawal_evidence(clock())
+
+    @router.get("/api/channels/whatsapp/template-lifecycle")
+    def whatsapp_template_lifecycle(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Template lifecycle manifest; active state unreachable in preparation."""
+        return template_lifecycle()
+
+    @router.post("/api/channels/whatsapp/template-lifecycle/transition")
+    def whatsapp_template_transition(
+        payload: WhatsAppTemplateTransitionIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Simulated lifecycle transition; activation always fails closed."""
+        try:
+            return transition_template(
+                payload.template_id, payload.from_state, payload.to_state,
+                approved=payload.approved,
+            )
+        except WhatsAppPreparationError as exc:
+            raise HTTPException(status_code=422, detail={"message": str(exc), "code": exc.code}) from exc
+
     @router.get("/api/integrations")
     def integrations(_context: AuthContext = Depends(current_user)) -> dict[str, Any]:
         return {
             "providers": [{"id": key, "title": value, "mode": "simulation"} for key, value in PROVIDER_LABELS.items()],
             "scenarios": sorted(SCENARIOS),
+            "factory": integration_factory_catalog(),
             "live": False,
             "real_account_connections": False,
         }
@@ -932,6 +2107,117 @@ def create_app(
         _context: AuthContext = Depends(current_user),
     ) -> dict[str, Any]:
         return google_readonly_plan(operation)
+
+    @router.get("/api/integrations/google/manifests")
+    def google_manifests(
+        service: str | None = Query(default=None, max_length=40),
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Per-service readonly scope manifests; unknown service fails closed."""
+        return google_scope_manifest(service)
+
+    @router.get("/api/integrations/google/operations")
+    def google_operations(
+        service: str | None = Query(default=None, max_length=40),
+        scope: str | None = Query(default=None, max_length=200),
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """GET-only operation catalog; unknown service or scope fails closed."""
+        return google_operations_catalog(service=service, scope=scope)
+
+    @router.get("/api/integrations/google/fixture-evidence")
+    def google_fixture_evidence(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Synthetic fixture evidence: local fixtures are the only data source."""
+        return synthetic_fixture_evidence(clock())
+
+    @router.get("/api/integrations/google/write-proposals")
+    def google_write_proposals(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Approval-gated write proposal contracts; execution blocked."""
+        return google_write_proposal_catalog()
+
+    @router.post("/api/integrations/google/write-proposals/propose")
+    def google_write_propose(
+        payload: GoogleWriteProposalIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Create one pending, owner-bound write proposal (a contract only)."""
+        return google_write_proposal(
+            payload.operation,
+            owner_user_id=context.user_id,
+            now=clock(),
+        )
+
+    @router.post("/api/integrations/google/write-proposals/execute")
+    def google_write_execute(
+        payload: GoogleWriteExecuteIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Always refuses: no approval flag executes a Google write."""
+        return execute_write_proposal(payload.proposal, approved=payload.approved)
+
+    @router.get("/api/integrations/google/write-scopes")
+    def google_write_scopes(
+        scope: str | None = Query(default=None, max_length=200),
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Scope escalation blockers; any supplied scope fails closed."""
+        return google_write_scope_blockers(scope)
+
+    @router.get("/api/integrations/google/write-evidence")
+    def google_write_evidence_route(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Refusal evidence for every proposal over synthetic fixtures."""
+        return google_write_evidence(clock())
+
+    @router.post("/api/integrations/factory/proposals", status_code=201)
+    def create_factory_proposal(
+        payload: FactoryProposalIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        approval_payload = factory_payload(payload.provider, payload.scenario)
+        approval = store.create_approval(
+            context.user_id, factory_action(payload.provider), approval_payload, clock()
+        )
+        return factory_response(approval)
+
+    @router.post("/api/integrations/factory/proposals/{proposal_id}/approve")
+    def approve_factory_proposal(
+        proposal_id: str, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        get_factory_approval(context.user_id, proposal_id)
+        approval = store.approve(context.user_id, proposal_id, clock())
+        return factory_response(approval)
+
+    @router.post("/api/integrations/factory/proposals/{proposal_id}/execute")
+    def execute_factory_proposal(
+        proposal_id: str, payload: ApprovalExecuteIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        get_factory_approval(context.user_id, proposal_id)
+        now = clock()
+        result = store.execute_approval(
+            context.user_id, proposal_id, payload.payload, now,
+            executor=factory_executor(now),
+        )
+        approval = store.get_approval(context.user_id, proposal_id) or {"payload": payload.payload, "status": result["status"], "id": proposal_id}
+        return {
+            **result,
+            "proposal": factory_proposal_dict(approval),
+            "approval": approval,
+            "mode": "simulation", "live": False,
+        }
+
+    @router.get("/api/integrations/factory/{provider}")
+    def factory_simulated_provider(
+        provider: str,
+        scenario: str = "complete",
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return create_integration(provider, scenario).fetch(clock())
 
     @router.get("/api/integrations/{provider}")
     def simulated_provider(
@@ -969,6 +2255,143 @@ def create_app(
     @router.get("/api/briefs/proactive")
     def current_proactive_brief(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
         return build_local_brief(store, context.user_id, clock())
+
+    @router.get("/api/voice/syrian/readiness")
+    def voice_syrian_readiness(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return syrian_voice_readiness()
+
+    @router.post("/api/voice/syrian/text-preview")
+    def voice_syrian_text_preview(
+        payload: SyrianSpeechPreviewIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        try:
+            return prepare_syrian_speech(payload.text)
+        except VoicePreparationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/voice/syrian/transcript/audit")
+    def voice_syrian_transcript_audit(
+        payload: SyrianTranscriptAuditIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Build a hash-only correction audit trail; stores and sends nothing."""
+        try:
+            return build_correction_audit_trail(
+                payload.text, payload.corrections,
+                owner_user_id=context.user_id, now=clock(),
+            )
+        except VoicePreparationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/voice/syrian/transcript/audit/validate")
+    def voice_syrian_transcript_audit_validate(
+        payload: SyrianAuditTrailIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Fail-closed validation of a supplied trail (chain, hashes, no raw text)."""
+        try:
+            trail = validate_correction_audit_trail(payload.trail)
+        except VoicePreparationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {
+            "mode": "audit_trail_validation",
+            "valid": True,
+            "entries": len(trail["entries"]),
+            "chain_valid": True,
+            "hashes_only": True,
+            "live": False,
+        }
+
+    @router.post("/api/voice/syrian/retention/proof")
+    def voice_syrian_retention_proof(
+        payload: SyrianTranscriptAuditIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Certificate that retention leaves zero raw text and zero copies."""
+        try:
+            transcript = simulate_transcript(
+                payload.text, owner_user_id=context.user_id,
+            )
+            trail = (
+                build_correction_audit_trail(
+                    payload.text, payload.corrections,
+                    owner_user_id=context.user_id, now=clock(),
+                )
+                if payload.corrections
+                else None
+            )
+            return retention_deletion_proof(transcript, trail)
+        except VoicePreparationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/api/voice/syrian/ar-sy-harness")
+    def voice_syrian_ar_sy_harness(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Synthetic-corpus harness; engine metrics stay not_run."""
+        return ar_sy_measurement_harness(clock())
+
+    @router.get("/api/voice/syrian/stt-readiness")
+    def voice_syrian_stt_readiness(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Disabled STT boundary: no audio path, text fallback stated."""
+        return speech_to_text_readiness()
+
+    @router.get("/api/voice/syrian/tts-readiness")
+    def voice_syrian_tts_readiness(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Disabled TTS boundary: no audio generated, no engine read."""
+        return text_to_speech_readiness()
+
+    @router.get("/api/voice/syrian/retention")
+    def voice_syrian_retention(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Transcript retention policy: nothing durable exists to retain."""
+        return {
+            "policy": dict(TRANSCRIPT_RETENTION_POLICY),
+            "audio_retained": False,
+            "live": False,
+        }
+
+    @router.post("/api/voice/syrian/transcript/simulate")
+    def voice_syrian_transcript_simulate(
+        payload: SyrianTranscriptIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Owner-bound simulated transcript intake; no audio is processed."""
+        try:
+            return simulate_transcript(
+                payload.text, owner_user_id=context.user_id, source=payload.source,
+            )
+        except VoicePreparationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/voice/syrian/transcript/correct")
+    def voice_syrian_transcript_correct(
+        payload: SyrianTranscriptCorrectIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Owner-bound correction of a simulated transcript; stateless.
+
+        The transcript is re-derived from the supplied text inside this single
+        request (nothing is stored between calls), then corrected — consistent
+        with the no-storage retention policy.
+        """
+        try:
+            transcript = simulate_transcript(
+                payload.text, owner_user_id=context.user_id,
+            )
+            return correct_transcript(
+                transcript, payload.corrected_text, owner_user_id=context.user_id,
+            )
+        except VoicePreparationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.get("/api/briefs/schedule")
     def brief_schedule(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
@@ -1031,7 +2454,14 @@ def create_app(
         payload: ApprovalExecuteIn,
         context: AuthContext = Depends(write_user),
     ) -> dict[str, Any]:
-        return store.execute_approval(context.user_id, approval_id, payload.payload, clock())
+        now = clock()
+        approval = store.get_approval(context.user_id, approval_id)
+        executor = None
+        if approval is not None and approval["action"].startswith(FACTORY_ACTION_PREFIX):
+            executor = factory_executor(now)
+        return store.execute_approval(
+            context.user_id, approval_id, payload.payload, now, executor=executor
+        )
 
     @router.get("/api/audit")
     def audit(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
@@ -1070,9 +2500,200 @@ def create_app(
             counts = store.restore_data(context.user_id, payload.data, clock())
         return {"ok": True, "restored": counts, "live": False}
 
+    @router.get("/api/documents/preparation")
+    def document_preparation_surface(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return document_preparation_catalog()
+
+    @router.get("/api/documents/ocr/readiness")
+    def document_ocr_readiness(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return ocr_readiness_manifest()
+
+    @router.post("/api/files/{file_id}/ocr-preparation")
+    def document_ocr_preparation(
+        file_id: str,
+        page_limit: int = Query(default=OCR_PAGE_EVIDENCE_LIMIT, ge=1, le=OCR_PAGE_EVIDENCE_LIMIT),
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Return local structural evidence only; never execute OCR."""
+        # Do not pass a clock: this preparation read must not trigger the
+        # existing getter's expired-retention cleanup or any other write.
+        row = store.get_file(context.user_id, file_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="file not found")
+        return ocr_preparation_evidence(
+            file_id, row["name"], row["mime"], row["content"],
+            content_encoding=row.get("content_encoding") or "utf8",
+            page_limit=page_limit,
+        )
+
+    @router.get("/api/documents/semantic-search/design")
+    def document_semantic_search_design(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return semantic_search_design()
+
+    @router.post("/api/documents/semantic-search/simulate")
+    def document_semantic_search_simulation(
+        payload: DocumentSemanticSimulationIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Simulate only the built-in synthetic fixture; no user fixture input."""
+        return simulate_semantic_search(payload.query, limit=payload.limit)
+
+    @router.get("/api/documents/office-conversion/contract")
+    def document_office_conversion_contract(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return office_conversion_contract()
+
+    @router.post("/api/documents/office-conversion/plan")
+    def document_office_conversion_plan(
+        payload: DocumentOfficeConversionPlanIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Return a format-pair contract without reading or creating a document."""
+        return plan_office_conversion(payload.source_format, payload.target_format)
+
+    @router.post("/api/documents/compare")
+    def compare_stored_documents(
+        payload: DocumentCompareIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        left = store.get_file(context.user_id, payload.left_file_id, clock())
+        right = store.get_file(context.user_id, payload.right_file_id, clock())
+        if left is None or right is None:
+            raise HTTPException(status_code=404, detail="comparison file not found")
+        report = compare_inert_documents(
+            left["name"], left["mime"], left["content"],
+            right["name"], right["mime"], right["content"],
+            left_content_encoding=left.get("content_encoding") or "utf8",
+            right_content_encoding=right.get("content_encoding") or "utf8",
+            limit=payload.limit, left_file_id=left["id"], right_file_id=right["id"],
+        )
+        store.record_event(
+            context.user_id, "document.compared",
+            {"left_file_id": left["id"], "right_file_id": right["id"],
+             "left_sha256": left["sha256"], "right_sha256": right["sha256"],
+             "change_count": report["change_count"], "truncated": report["truncated"]}, clock(),
+        )
+        return {**report, "external_action": False}
+
+    @router.post("/api/documents/convert", status_code=201)
+    def convert_stored_document(
+        payload: DocumentConvertIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        if payload.retain_extracted_text and not payload.confirm:
+            raise HTTPException(status_code=409, detail="explicit retention confirmation is required")
+        source = store.get_file(context.user_id, payload.file_id, clock())
+        if source is None:
+            raise HTTPException(status_code=404, detail="source file not found")
+        converted = convert_inert_document(
+            source["name"], source["mime"], source["content"], payload.target_format,
+            content_encoding=source.get("content_encoding") or "utf8",
+            output_name=payload.output_name,
+        )
+        row = _save_inert_document(
+            store, context.user_id, converted["name"], converted["mime"], converted,
+            clock(), payload.retain_extracted_text, payload.retention_seconds,
+            payload.confirm,
+        )
+        store.record_event(
+            context.user_id, "document.converted",
+            {"source_file_id": source["id"], "file_id": row["id"],
+             "source_sha256": source["sha256"], "target_format": row["format"]}, clock(),
+        )
+        return {
+            "item": {key: value for key, value in row.items() if key != "content"},
+            "source": {"file_id": source["id"], "sha256": source["sha256"]},
+            "conversion": {
+                "method": converted["conversion_method"],
+                "semantic_preservation": converted["semantic_preservation"],
+            },
+            "retention": {
+                "retain_extracted_text": row["retain_extracted_text"],
+                "retention_expires_at": row["retention_expires_at"],
+            },
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.post("/api/documents/create", status_code=201)
+    def create_inert_document(
+        payload: DocumentCreateIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        if payload.retain_extracted_text and not payload.confirm:
+            raise HTTPException(status_code=409, detail="explicit retention confirmation is required")
+        try:
+            prepared = build_document(
+                payload.name, payload.content, format_name=payload.format,
+                mime=payload.mime, content_encoding=payload.content_encoding,
+            )
+        except DocumentError as exc:
+            store.record_event(
+                context.user_id, "file.rejected",
+                {"name_sha256": hashlib.sha256(payload.name.encode("utf-8")).hexdigest(),
+                 "code": exc.code}, clock(),
+            )
+            raise
+        row = _save_inert_document(
+            store, context.user_id, payload.name, prepared["mime"],
+            prepared, clock(), payload.retain_extracted_text, payload.retention_seconds,
+            payload.confirm,
+        )
+        store.record_event(
+            context.user_id, "document.created",
+            {"file_id": row["id"], "format": row["format"],
+             "retain_extracted_text": row["retain_extracted_text"]}, clock(),
+        )
+        return {
+            "item": {key: value for key, value in row.items() if key != "content"},
+            "overview": row.get("overview") or {},
+            "safety": {"status": row["safety_status"], "active_content": False},
+            "retention": {
+                "retain_extracted_text": row["retain_extracted_text"],
+                "retention_expires_at": row["retention_expires_at"],
+            },
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.post("/api/files/{file_id}/retention")
+    def update_file_retention(
+        file_id: str, payload: FileRetentionIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        if not payload.confirm:
+            raise HTTPException(status_code=409, detail="explicit retention confirmation is required")
+        row = store.set_file_retention(
+            context.user_id, file_id, payload.retain_extracted_text,
+            payload.retention_seconds, clock(), confirm=payload.confirm,
+        )
+        if row is None:
+            raise HTTPException(status_code=404, detail="file not found")
+        return {
+            "item": {key: value for key, value in row.items() if key != "content"},
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.get("/api/files/{file_id}/retained-text")
+    def retained_file_text(
+        file_id: str, context: AuthContext = Depends(current_user)
+    ) -> dict[str, Any]:
+        value = store.get_retained_file_text(context.user_id, file_id, clock())
+        if value is None:
+            raise HTTPException(status_code=404, detail="retained text not found")
+        return {**value, "data_only": True, "live": False, "external_action": False}
+
+    @router.post("/api/files/retention/cleanup")
+    def cleanup_file_retention(context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        return {
+            "cleared": store.purge_expired_retention(context.user_id, clock()),
+            "live": False, "external_action": False,
+        }
+
     @router.get("/api/files")
     def files(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
-        return {"items": store.list_files(context.user_id)}
+        return {"items": store.list_files(context.user_id, clock())}
 
     @router.post("/api/files", status_code=201)
     def add_file(payload: FileIn, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
@@ -1131,7 +2752,7 @@ def create_app(
     def analyse_file(
         file_id: str, context: AuthContext = Depends(write_user)
     ) -> dict[str, Any]:
-        row = store.get_file(context.user_id, file_id)
+        row = store.get_file(context.user_id, file_id, clock())
         if row is None:
             raise HTTPException(status_code=404, detail="file not found")
         result = analyse_document(
@@ -1148,7 +2769,7 @@ def create_app(
 
     @router.post("/api/files/{file_id}/extract")
     def extract_file(file_id: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
-        row = store.get_file(context.user_id, file_id)
+        row = store.get_file(context.user_id, file_id, clock())
         if row is None:
             raise HTTPException(status_code=404, detail="file not found")
         result = extract_document(
@@ -1165,7 +2786,7 @@ def create_app(
     def summarise_file(
         file_id: str, max_items: int = 5, context: AuthContext = Depends(write_user)
     ) -> dict[str, Any]:
-        row = store.get_file(context.user_id, file_id)
+        row = store.get_file(context.user_id, file_id, clock())
         if row is None:
             raise HTTPException(status_code=404, detail="file not found")
         try:
@@ -1186,7 +2807,7 @@ def create_app(
 
     @router.get("/api/files/{file_id}")
     def get_file(file_id: str, context: AuthContext = Depends(current_user)) -> dict[str, Any]:
-        row = store.get_file(context.user_id, file_id)
+        row = store.get_file(context.user_id, file_id, clock())
         if row is None:
             raise HTTPException(status_code=404, detail="file not found")
         # JSON encoding keeps file content inert; it is never rendered as HTML.

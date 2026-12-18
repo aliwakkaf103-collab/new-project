@@ -7,13 +7,14 @@ nothing in between (no noise).
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 import shutil
 import sqlite3
 import tarfile
 from datetime import datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from zoneinfo import ZoneInfo
 
 log = logging.getLogger("ops")
@@ -68,6 +69,36 @@ def latest_backup(data_dir: str | Path) -> Path | None:
     return ds[-1] if ds else None
 
 
+def _safe_backup_members(archive: tarfile.TarFile, data: Path) -> list[tarfile.TarInfo]:
+    """Validate archive members before extraction on every supported Python version."""
+    root = data.resolve()
+    members = []
+    for member in archive.getmembers():
+        name = PurePosixPath(member.name)
+        if name.is_absolute() or ".." in name.parts:
+            raise ValueError(f"unsafe path in backup archive: {member.name}")
+        if not (member.isfile() or member.isdir()):
+            raise ValueError(f"unsupported file type in backup archive: {member.name}")
+        target = (data / Path(*name.parts)).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(f"backup archive escapes destination: {member.name}") from exc
+        members.append(member)
+    return members
+
+
+def _extract_backup_archive(archive: tarfile.TarFile, data: Path) -> None:
+    """Use Python's data filter when available, with a validated legacy fallback."""
+    members = _safe_backup_members(archive, data)
+    if "filter" in inspect.signature(archive.extractall).parameters:
+        archive.extractall(data, members=members, filter="data")
+    else:
+        # Python 3.10/3.11 has no extraction filter. The validation above rejects
+        # traversal, absolute paths, links, devices, and other special members.
+        archive.extractall(data, members=members)
+
+
 def restore_backup(backup: str | Path, data_dir: str | Path) -> list[str]:
     """Copy a backup over the live data (run with the app stopped). Returns restored file names."""
     b, data = Path(backup), Path(data_dir)
@@ -81,7 +112,7 @@ def restore_backup(backup: str | Path, data_dir: str | Path) -> list[str]:
     if (b / "qdrant.tar.gz").exists():
         shutil.rmtree(data / "qdrant", ignore_errors=True)
         with tarfile.open(b / "qdrant.tar.gz") as t:
-            t.extractall(data, filter="data")
+            _extract_backup_archive(t, data)
         out.append("qdrant")
     return out
 

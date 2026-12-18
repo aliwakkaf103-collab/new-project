@@ -181,7 +181,8 @@ def test_service_review_gates_both_before_approval_card():
 
 
 def test_brain_allowlist_and_prompt_cover_both():
-    from rex.model_brain import SYRIAN_SYSTEM_PROMPT, WRITE_TOOLS as BRAIN_WRITE
+    from rex.model_brain import SYRIAN_SYSTEM_PROMPT
+    from rex.model_brain import WRITE_TOOLS as BRAIN_WRITE
 
     assert {"memory.remember", "memory.forget"} <= BRAIN_WRITE
     assert "memory.remember" in SYRIAN_SYSTEM_PROMPT

@@ -109,6 +109,11 @@ def test_write_proposal_becomes_approval_card_not_execution():
     assert payload_args["title"] == "اشرب مي"
     assert out["proposals"][0]["status"] == "pending_approval"
     assert out["proposals"][0]["review"]["approved"] is True
+    assert out["proposals"][0]["review"]["cross_review"]["mutual_veto"] is True
+    assert {
+        item["specialist"]
+        for item in out["proposals"][0]["review"]["specialists"]
+    } == {"safety", "domain"}
 
 
 def test_rate_limited_degrades_to_local():
@@ -190,6 +195,8 @@ def test_specialist_veto_blocks_approval_when_helpers_present(monkeypatch):
         "review_approved": False,
         "findings": ["safety: veto for test"],
         "normalized": None,
+        "cross_review": {"safety_veto": True, "domain_veto": False, "mutual_veto": True},
+        "specialists": [{"specialist": "safety", "approved": False}],
     }
     monkeypatch.setitem(sys.modules, "rex.specialists", fake)
     store = StubStore()
@@ -203,6 +210,8 @@ def test_specialist_veto_blocks_approval_when_helpers_present(monkeypatch):
     assert out["approval_cards"] == [] and store.approvals == []
     assert out["proposals"][0]["status"] == "rejected_local_review"
     assert "veto" in out["proposals"][0]["review"]["findings"][0]
+    assert out["proposals"][0]["review"]["cross_review"]["safety_veto"] is True
+    assert out["proposals"][0]["review"]["specialists"][0]["specialist"] == "safety"
 
 
 

@@ -276,7 +276,8 @@ def test_review_goal_update_resolves_and_rejects_noop():
 
 
 def test_prompt_lists_edit_tools():
-    from rex.model_brain import SYRIAN_SYSTEM_PROMPT, WRITE_TOOLS as BRAIN_WRITE
+    from rex.model_brain import SYRIAN_SYSTEM_PROMPT
+    from rex.model_brain import WRITE_TOOLS as BRAIN_WRITE
     for tool in ("task.reopen", "task.rename", "goal.update"):
         assert tool in BRAIN_WRITE
         assert tool in SYRIAN_SYSTEM_PROMPT

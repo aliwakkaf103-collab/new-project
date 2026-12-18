@@ -4,8 +4,13 @@ import pytest
 from rex.model_brain import SYRIAN_SYSTEM_PROMPT
 from rex.model_brain import WRITE_TOOLS as BRAIN_WRITE_TOOLS
 from rex.tools import (
-    READ_ONLY_TOOLS, WRITE_TOOLS, ToolError, execute_local_tool,
-    normalize_tool_call, resolve_undoable_longtask, tool_catalog,
+    READ_ONLY_TOOLS,
+    WRITE_TOOLS,
+    ToolError,
+    execute_local_tool,
+    normalize_tool_call,
+    resolve_undoable_longtask,
+    tool_catalog,
 )
 
 NOW = 1_800_000_000.0

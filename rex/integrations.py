@@ -91,9 +91,9 @@ def _fixture_items(provider: str, now: float, scenario: str) -> list[dict[str, A
 def fetch_provider(provider: str, scenario: str, now: float | None = None) -> dict[str, Any]:
     """Return one synthetic provider result, never a live provider response."""
     now = time.time() if now is None else now
-    if provider not in PROVIDER_LABELS:
+    if not isinstance(provider, str) or provider not in PROVIDER_LABELS:
         raise IntegrationError("unknown provider")
-    if scenario not in SCENARIOS:
+    if not isinstance(scenario, str) or scenario not in SCENARIOS:
         raise IntegrationError("unknown scenario")
     result: dict[str, Any] = {
         "provider": provider,
@@ -141,7 +141,7 @@ def fetch_provider(provider: str, scenario: str, now: float | None = None) -> di
 def build_briefing(store: Store, user_id: str, scenario: str = "complete", now: float | None = None) -> dict[str, Any]:
     """Build an honest briefing from synthetic providers and the user's local tasks."""
     now = time.time() if now is None else now
-    if scenario not in SCENARIOS:
+    if not isinstance(scenario, str) or scenario not in SCENARIOS:
         raise IntegrationError("unknown scenario")
     provider_results = [fetch_provider(provider, scenario, now) for provider in PROVIDER_LABELS]
     local_tasks = [
