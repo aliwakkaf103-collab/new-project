@@ -83,3 +83,42 @@ def test_real_sqlite_create_conflict_replay_and_foreign():
     events = store.list_calendar_events(u1, now=NOW)["items"]
     assert [e["title"] for e in events] == ["اجتماع الفريق", "بعده"]
     assert len(store.list_calendar_events(u2, now=NOW)["items"]) == 1
+
+
+def test_create_is_atomic_with_approval_transaction():
+    # Regression: create_calendar_event used to commit on its own
+    # (with self.db) even inside execute_approval, so a failure after
+    # the write left the event created while the approval stayed
+    # approved. The write must roll back with the approval.
+    store = Store(":memory:")
+    u1 = store.create_user("cal-create-atomic", "synthetic-password",
+                           now=NOW)["id"]
+    _tool, args = normalize_tool_call("calendar.create", dict(ARGS), NOW)
+    payload = {"tool": "calendar.create", "arguments": args}
+    approval = store.create_approval(
+        u1, "local_tool:calendar.create", payload, NOW)
+    store.approve(u1, approval["id"], NOW)
+
+    def failing_executor(_action, approved):
+        execute_local_tool(
+            store, u1, "calendar.create", approved["arguments"], NOW,
+            manage_transaction=False)
+        raise RuntimeError("simulated failure after tool write")
+
+    with pytest.raises(RuntimeError):
+        store.execute_approval(
+            u1, approval["id"], payload, NOW, executor=failing_executor)
+    assert store.list_calendar_events(
+        u1, start_at=0, end_at=4102444800, now=NOW)["items"] == []
+    assert store.get_approval(u1, approval["id"])["status"] == "approved"
+
+    def executor(_action, approved):
+        return execute_local_tool(
+            store, u1, "calendar.create", approved["arguments"], NOW,
+            manage_transaction=False)
+
+    result = store.execute_approval(
+        u1, approval["id"], payload, NOW, executor=executor)
+    assert result["result"]["result"]["item"]["status"] == "confirmed"
+    assert len(store.list_calendar_events(
+        u1, start_at=0, end_at=4102444800, now=NOW)["items"]) == 1

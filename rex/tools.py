@@ -2925,6 +2925,7 @@ def execute_local_tool(
                 user_id, args["title"], args["start_at"], args["end_at"],
                 timezone_name=args["timezone"], location=args["location"],
                 description=args["description"], now=now,
+                _manage_transaction=manage_transaction,
             )
         except CalendarError as exc:
             raise ToolError(str(exc), exc.code) from exc
