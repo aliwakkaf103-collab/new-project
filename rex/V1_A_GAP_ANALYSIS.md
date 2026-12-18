@@ -194,6 +194,19 @@ Evidence: the focused creation/conversion/comparison/document/portability/securi
 
 Limits: comparison is an exact structural diff, not semantic analysis. It does not persist a comparison report, provide OCR, perform semantic/vector ranking, or enable folder sharing/external upload. C1–C3 are complete for the declared bounded text workflows; binary/office/PDF creation and conversion remain outside scope.
 
+## Completed batch C4: simulation-only document preparation contracts
+
+Implemented and tested together:
+
+1. Added an authenticated preparation catalog and disabled OCR readiness manifest. Owner-scoped, CSRF-protected `POST /api/files/{id}/ocr-preparation` reuses inert PDF validation and returns bounded local text-layer/image-XObject evidence without OCR, image decoding/extraction/upload, or external service calls. At most 100 pages and 100 XObject entries are inspected per page, with one additional entry used only for over-cap detection. Text, mixed, image-only, and unknown/truncated evidence remain distinct. Incomplete page or image evidence produces `partial`, non-exact candidate totals, and `total_count: null`; the read-only lookup does not trigger retention cleanup.
+2. Added a disabled semantic-search design and a deterministic three-item `synthetic://document-search` fixture with SHA-256, explicit citations, and test-written relevance labels. `POST /api/documents/semantic-search/simulate` always uses the built-in fixture and matches normalized exact query-key labels only, with a 1–20 result bound. It does not accept caller fixture content or infer paraphrases. No embedding model, vector index, semantic ranking, external search, durable result, or real account data is used.
+3. Added editable-office conversion contract and format-pair planning routes. Mapping citations, active-content/formula prohibitions, preservation requirements, and activation blockers are explicit. Existing text-to-text conversion is labelled unchanged; every PDF/DOCX/XLSX involvement is contract-only with execution blocked. Planning reads no source document and creates no binary output or external conversion.
+4. Added regression coverage for text/scanned/mixed PDFs, unsafe PDF rejection, page and XObject caps, incomplete-image fail-closed behavior, synthetic fixture validation and result caps, conversion contract matrices, unchanged exact search/text conversion, authentication/CSRF, cross-owner isolation, and absence of file/audit/retention writes. All preparation responses retain explicit `live: false`, no-network/no-provider-write, and non-persistence metadata.
+
+Evidence on 2026-12-18 UTC: the new focused preparation suite passed **13 tests**; the combined document suite passed **36 tests**. The final complete repository run passed **1715 passed, 10 skipped, 16 deselected, 30 warnings in 151.98s**. Full-run log: `/tmp/document-preparation-full.log`. Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed.
+
+Limits: this is preparation evidence and simulation only, not live OCR, semantic/vector search, binary office/PDF creation or conversion, semantic-preservation measurement, or production malware/quarantine review. No external document/OCR/search/conversion service, provider write, OAuth, credential lookup, network synchronization, or durable sync state was added. Existing inert text creation/conversion and exact-search execution paths are unchanged. Activation requires a separate explicit owner-approved capability batch; Instinct, not the agent, coordinates merges.
+
 ## Completed batch: task and reminder lifecycle (schema v6)
 
 Implemented and focused-tested together:
