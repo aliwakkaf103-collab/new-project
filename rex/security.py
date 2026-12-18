@@ -9,6 +9,7 @@ from typing import Any
 
 AUTH_RATE_LIMIT = 5
 AUTH_RATE_WINDOW_SECONDS = 15 * 60
+MAX_AUTH_RATE_ENTRIES = 1000
 
 
 # Constant SQL keeps request data out of statement construction. Indirect tables
@@ -79,11 +80,66 @@ class SecurityMixin:
             return None
         return max(1, math.ceil(window - (now - float(row["window_start"]))))
 
+    def _prune_auth_rate_limits_locked(
+        self, now: float, window: float, max_entries: int, protect_key: str | None = None
+    ) -> int:
+        """Remove expired windows and bound the local limiter table."""
+        before = self.db.execute("SELECT COUNT(*) FROM auth_rate_limits").fetchone()[0]
+        self.db.execute(
+            "DELETE FROM auth_rate_limits WHERE window_start<=?", (now - window,)
+        )
+        overflow = max(
+            0,
+            self.db.execute("SELECT COUNT(*) FROM auth_rate_limits").fetchone()[0]
+            - max_entries,
+        )
+        if overflow and protect_key is None:
+            self.db.execute(
+                """
+                DELETE FROM auth_rate_limits WHERE key_hash IN (
+                    SELECT key_hash FROM auth_rate_limits
+                    ORDER BY updated_at ASC,key_hash ASC LIMIT ?
+                )
+                """,
+                (overflow,),
+            )
+        elif overflow:
+            self.db.execute(
+                """
+                DELETE FROM auth_rate_limits WHERE key_hash IN (
+                    SELECT key_hash FROM auth_rate_limits WHERE key_hash!=?
+                    ORDER BY updated_at ASC,key_hash ASC LIMIT ?
+                )
+                """,
+                (protect_key, overflow),
+            )
+        after = self.db.execute("SELECT COUNT(*) FROM auth_rate_limits").fetchone()[0]
+        return before - after
+
+    @staticmethod
+    def _validate_auth_prune_values(window: float, max_entries: int) -> None:
+        if isinstance(window, bool) or not isinstance(window, (int, float)) or not math.isfinite(float(window)) or window <= 0:
+            raise ValueError("invalid authentication rate window")
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 1:
+            raise ValueError("invalid authentication rate entry bound")
+
+    def prune_auth_rate_limits(
+        self, now: float | None = None, *, window: float = AUTH_RATE_WINDOW_SECONDS,
+        max_entries: int = MAX_AUTH_RATE_ENTRIES,
+    ) -> int:
+        """Prune expired/overflow rows and return the number removed."""
+        self._validate_auth_prune_values(window, max_entries)
+        now = float(time.time() if now is None else now)
+        with self.lock, self.db:
+            return self._prune_auth_rate_limits_locked(now, float(window), max_entries)
+
     def record_auth_failure(
         self, key_hash: str, now: float | None = None,
         *, limit: int = AUTH_RATE_LIMIT, window: int = AUTH_RATE_WINDOW_SECONDS,
+        max_entries: int = MAX_AUTH_RATE_ENTRIES,
     ) -> int:
         now = float(time.time() if now is None else now)
+        self._validate_auth_prune_values(window, max_entries)
         with self.lock, self.db:
             row = self.db.execute(
                 "SELECT * FROM auth_rate_limits WHERE key_hash=?", (key_hash,)
@@ -102,6 +158,9 @@ class SecurityMixin:
                     updated_at=excluded.updated_at
                 """,
                 (key_hash, window_start, failures, now),
+            )
+            self._prune_auth_rate_limits_locked(
+                now, float(window), max_entries, protect_key=key_hash
             )
             return failures
 
@@ -169,5 +228,6 @@ class SecurityMixin:
 
 
 __all__ = [
-    "AUTH_RATE_LIMIT", "AUTH_RATE_WINDOW_SECONDS", "AccountError", "SecurityMixin", "auth_rate_key",
+    "AUTH_RATE_LIMIT", "AUTH_RATE_WINDOW_SECONDS", "MAX_AUTH_RATE_ENTRIES", "AccountError",
+    "SecurityMixin", "auth_rate_key",
 ]

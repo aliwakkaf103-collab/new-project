@@ -345,3 +345,16 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 - Ambiguity responses expose a reason and at most five candidate summaries. No candidate
   means no first-row fallback. This is not general NLP, unrestricted negation, or a claim
   of complete ambiguous task-title resolution; no external action was added.
+
+## F6 — bounded authentication rate-limit and security evidence
+
+- Added persistent limiter pruning with a 1,000-row cap, additive window/LRU indexes, and
+  protection for the attempt just recorded during same-timestamp eviction.
+- Added regression coverage for hashed identity isolation, persistence/expiry, bounded
+  cleanup, signup/login shared throttling, credential non-storage, and `X-Frame-Options:
+  DENY` alongside the existing security headers.
+- Evidence: **9 focused security tests**, **231 Rex tests**, and **1618 repository tests**
+  passed (**10 skipped, 16 deselected**); static checks passed.
+- Limits: local per-process fixed-window limiting only, not distributed production rate
+  limiting. LRU eviction under extreme unique-key pressure can forget a window. No real
+  proxy identity, credentials, external service, or secret handling was introduced.

@@ -161,3 +161,21 @@ State-changing API calls require the `X-Rex-CSRF` header returned by login/signu
   general ambiguous task-title resolution. Unknown wording remains unresolved and may
   use the existing honest local/model fallback; no external delivery or autonomous
   execution is added.
+
+### F6 — bounded local authentication rate limits and security headers
+
+- Authentication failures retain the existing five-attempt/15-minute fixed window, keyed
+  by a hash of client host and normalized username. Signup duplicate attempts and login
+  failures share that window; successful authentication resets only its own key.
+- Expired limiter rows are pruned on writes and by the explicit local prune helper. The
+  table is capped at 1,000 rows; overflow evicts oldest entries while protecting the
+  attempt just recorded. Indexes support window and LRU cleanup without dynamic SQL.
+- Security responses now include `X-Frame-Options: DENY` alongside the existing
+  `nosniff`, `no-referrer`, API `no-store`, CSRF, and no-cross-origin-CORS controls.
+- Evidence: **9 focused security tests**, **231 Rex tests**, and **1618 repository tests**
+  passed (**10 skipped, 16 deselected**). Ruff, Bandit, compilation, JavaScript syntax,
+  and diff checks passed.
+- Limits: this is a per-process SQLite limiter, not distributed rate limiting or a
+  production identity/abuse policy. LRU eviction can forget an active local window under
+  extreme unique-key pressure; no proxy trust, secret handling, or external service was
+  added.
