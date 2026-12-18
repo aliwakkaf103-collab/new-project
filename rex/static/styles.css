@@ -8,7 +8,7 @@
   --green: #176b52;
   --green-dark: #104c3b;
   --mint: #e2f2e9;
-  --gold: #9a6816;
+  --gold: #8a5a10;
   --danger: #a33b3b;
   --shadow: 0 12px 35px rgba(24, 53, 47, .07);
   font-family: Tahoma, Arial, "Segoe UI", sans-serif;
@@ -19,8 +19,15 @@ body { margin: 0; background: var(--paper); color: var(--ink); line-height: 1.65
 button, input, textarea, select { font: inherit; }
 button, .button { cursor: pointer; }
 button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible, a:focus-visible, summary:focus-visible {
-  outline: 3px solid #d59b35; outline-offset: 3px;
+  outline: 3px solid #7f5b00; outline-offset: 3px;
 }
+.skip-link {
+  position: fixed; inset-inline-start: 16px; top: 8px; z-index: 20;
+  padding: 10px 14px; border-radius: 8px; color: #fff; background: var(--green-dark);
+  transform: translateY(-180%); transition: transform .15s;
+}
+.skip-link:focus { transform: translateY(0); }
+main:focus { outline: none; }
 .topbar {
   max-width: 1240px; margin: 0 auto; padding: 28px 24px 12px;
   display: flex; align-items: center; justify-content: space-between; gap: 16px;

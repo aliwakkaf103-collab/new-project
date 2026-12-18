@@ -52,6 +52,18 @@ Evidence: the focused security suite passed **6 tests**; the complete Rex suite 
 
 Limits: deletion is local and does not erase external derivatives or prove secure deletion of backups/caches. Authentication rate-limit hashes are not a substitute for a production identity-deletion/recovery policy. Device accessibility/offline tests and clean-environment restore drills remain later F work.
 
+## Completed batch F3: local PWA accessibility and offline-shell contracts
+
+Implemented and tested together:
+
+1. Added a keyboard skip link and a focusable main landmark; retained Arabic RTL live regions and verified labeled visible inputs without positive tabindex values.
+2. Corrected warning-gold and focus-outline colors to meet the tested AA text and 3:1 non-text contrast thresholds on the shell backgrounds.
+3. Added local manifest assertions and a mocked service-worker contract test proving offline navigation falls back to the cached shell while `/api/` requests are not intercepted. No push subscription or external delivery was added.
+
+Evidence: the focused PWA suite passed **3 tests**; the complete Rex suite passed **190 tests**; the full repository run passed **1577 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: these are static and mocked-browser contracts, not a declared-device keyboard/screen-reader/contrast matrix or a real install/push-limit test. Production key rotation/recovery and clean-environment encrypted-restore drills remain later F work.
+
 ## Completed batch: task and reminder lifecycle (schema v6)
 
 Implemented and focused-tested together:
@@ -184,7 +196,7 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 ### F — Security, PWA, portability, and acceptance evidence
 
 - External/cache/backup erasure assurance and clean-environment restore drills (F1 authentication rate limits, CSRF/CORS/header evidence, and F2 local derived-store deletion are complete above).
-- Keyboard/screen-reader/contrast checks, install/offline/push-limit tests on declared devices.
+- Real keyboard/screen-reader/contrast and install/offline/push-limit tests on declared devices (F3 local markup, contrast, manifest, and mocked offline-shell contracts are complete above).
 - Production key rotation/recovery, deletion/expiry verification, and clean-environment encrypted-restore drills remain outside the optional encryption batch; authenticated backup envelopes and offline SQLCipher migration are implemented locally.
 - End-to-end synthetic acceptance evidence with numerator, denominator, environment, data type, and date.
 
