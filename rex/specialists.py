@@ -7,10 +7,11 @@ executes a tool, creates an approval, contacts a provider, or changes user data.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any
 
-from .store import StoreError, canonical_json
+from .store import StoreError
 from .tools import (
     READ_ONLY_TOOLS,
     TOOL_DEFINITIONS,
@@ -63,8 +64,11 @@ def safety_specialist(tool: Any, arguments: Any) -> SpecialistVerdict:
     if tool not in READ_ONLY_TOOLS | WRITE_TOOLS:
         return _rejected("safety", "tool has no declared local execution class", requires_approval)
     try:
-        size = len(canonical_json(arguments).encode("utf-8"))
-    except (TypeError, ValueError, UnicodeEncodeError):
+        size = len(json.dumps(
+            arguments, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8"))
+    except (TypeError, ValueError, UnicodeEncodeError, OverflowError):
         return _rejected("safety", "proposal arguments are not valid bounded JSON", requires_approval)
     if size > MAX_PROPOSAL_BYTES:
         return _rejected("safety", "proposal exceeds the review size bound", requires_approval)
@@ -98,24 +102,32 @@ def mutual_review(
     tool: Any, verdicts: tuple[SpecialistVerdict, SpecialistVerdict]
 ) -> dict[str, Any]:
     """Combine two verdicts; any disagreement or veto rejects the proposal."""
+    if len(verdicts) != 2 or any(
+        not isinstance(verdict, SpecialistVerdict) for verdict in verdicts
+    ):
+        raise SpecialistError("exactly one safety and one domain verdict are required")
     by_id = {verdict.specialist: verdict for verdict in verdicts}
-    if len(verdicts) != 2 or set(by_id) != set(SPECIALIST_IDS):
+    if set(by_id) != set(SPECIALIST_IDS):
         raise SpecialistError("exactly one safety and one domain verdict are required")
     safety = by_id["safety"]
     domain = by_id["domain"]
     expected_approval = isinstance(tool, str) and tool in WRITE_TOOLS
     consistency_findings = []
     approval_requirements_agree = (
-        safety.requires_approval == expected_approval
+        isinstance(safety.requires_approval, bool)
+        and isinstance(domain.requires_approval, bool)
+        and safety.requires_approval == expected_approval
         and domain.requires_approval == expected_approval
     )
     if not approval_requirements_agree:
         consistency_findings.append("specialists disagree about approval requirements")
     if domain.approved and domain.normalized_arguments is None:
         consistency_findings.append("domain approval has no validated arguments")
+    elif domain.approved and not isinstance(domain.normalized_arguments, dict):
+        consistency_findings.append("domain approval has invalid validated arguments")
     approved = (
-        safety.approved
-        and domain.approved
+        safety.approved is True
+        and domain.approved is True
         and not consistency_findings
         and isinstance(tool, str)
         and tool in TOOL_DEFINITIONS
@@ -154,9 +166,16 @@ def mutual_review(
 
 
 def review_local_proposal(tool: Any, arguments: Any, now: float) -> dict[str, Any]:
-    """Run both local reviews unconditionally and return a review-only result."""
-    safety = safety_specialist(tool, arguments)
-    domain = domain_specialist(tool, arguments, now)
+    """Run both helpers; a broken helper is a veto, never a pass."""
+    requires_approval = isinstance(tool, str) and tool in WRITE_TOOLS
+    try:
+        safety = safety_specialist(tool, arguments)
+    except Exception as exc:
+        safety = _rejected("safety", f"safety review failed: {exc}"[:200], requires_approval)
+    try:
+        domain = domain_specialist(tool, arguments, now)
+    except Exception as exc:
+        domain = _rejected("domain", f"domain review failed: {exc}"[:200], requires_approval)
     return mutual_review(tool, (safety, domain))
 
 

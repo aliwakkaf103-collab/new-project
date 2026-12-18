@@ -38,7 +38,15 @@ from .google_readonly import (
     google_scope_manifest,
     synthetic_fixture_evidence,
 )
-from .integration_factory import create_integration, integration_factory_catalog
+from .integration_factory import (
+    FACTORY_ACTION_PREFIX,
+    create_integration,
+    factory_action,
+    factory_payload,
+    factory_proposal_dict,
+    integration_factory_catalog,
+    run_factory_approval,
+)
 from .integrations import (
     PROVIDER_LABELS,
     SCENARIOS,
@@ -327,6 +335,12 @@ class SpecialistReviewIn(BaseModel):
     model_config = {"extra": "forbid"}
 
 
+class FactoryProposalIn(BaseModel):
+    provider: str = Field(min_length=1, max_length=60)
+    scenario: str = Field(default="complete", min_length=1, max_length=60)
+    model_config = {"extra": "forbid"}
+
+
 class SnoozeIn(BaseModel):
     minutes: int
 
@@ -541,6 +555,36 @@ def create_app(
     def authentication_key(request: Request, name: str) -> str:
         host = request.client.host if request.client is not None else None
         return auth_rate_key(host, name)
+
+    def get_factory_approval(user_id: str, approval_id: str) -> dict[str, Any]:
+        approval = store.get_approval(user_id, approval_id)
+        if approval is None or not approval["action"].startswith(FACTORY_ACTION_PREFIX):
+            raise HTTPException(status_code=404, detail="factory proposal not found")
+        payload = approval["payload"]
+        if not isinstance(payload, dict) or set(payload) != {"provider", "scenario"}:
+            raise HTTPException(status_code=422, detail="invalid factory proposal")
+        try:
+            expected_action = factory_action(payload.get("provider"))
+            expected_payload = factory_payload(
+                payload.get("provider"), payload.get("scenario")
+            )
+        except IntegrationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if approval["action"] != expected_action or payload != expected_payload:
+            raise HTTPException(status_code=422, detail="invalid factory proposal")
+        return approval
+
+    def factory_response(approval: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "proposal": factory_proposal_dict(approval),
+            "approval": approval,
+            "mode": "simulation", "live": False, "external_action": False,
+        }
+
+    def factory_executor(now: float):
+        def run(action: str, payload: dict[str, Any]) -> dict[str, Any]:
+            return run_factory_approval(action, payload, now)
+        return run
 
     def ensure_authentication_allowed(request: Request, name: str) -> None:
         retry_after = store.auth_rate_retry_after(
@@ -1674,6 +1718,43 @@ def create_app(
         """Synthetic fixture evidence: local fixtures are the only data source."""
         return synthetic_fixture_evidence(clock())
 
+    @router.post("/api/integrations/factory/proposals", status_code=201)
+    def create_factory_proposal(
+        payload: FactoryProposalIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        approval_payload = factory_payload(payload.provider, payload.scenario)
+        approval = store.create_approval(
+            context.user_id, factory_action(payload.provider), approval_payload, clock()
+        )
+        return factory_response(approval)
+
+    @router.post("/api/integrations/factory/proposals/{proposal_id}/approve")
+    def approve_factory_proposal(
+        proposal_id: str, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        get_factory_approval(context.user_id, proposal_id)
+        approval = store.approve(context.user_id, proposal_id, clock())
+        return factory_response(approval)
+
+    @router.post("/api/integrations/factory/proposals/{proposal_id}/execute")
+    def execute_factory_proposal(
+        proposal_id: str, payload: ApprovalExecuteIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        get_factory_approval(context.user_id, proposal_id)
+        now = clock()
+        result = store.execute_approval(
+            context.user_id, proposal_id, payload.payload, now,
+            executor=factory_executor(now),
+        )
+        approval = store.get_approval(context.user_id, proposal_id) or {"payload": payload.payload, "status": result["status"], "id": proposal_id}
+        return {
+            **result,
+            "proposal": factory_proposal_dict(approval),
+            "approval": approval,
+            "mode": "simulation", "live": False,
+        }
+
     @router.get("/api/integrations/factory/{provider}")
     def factory_simulated_provider(
         provider: str,
@@ -1855,7 +1936,14 @@ def create_app(
         payload: ApprovalExecuteIn,
         context: AuthContext = Depends(write_user),
     ) -> dict[str, Any]:
-        return store.execute_approval(context.user_id, approval_id, payload.payload, clock())
+        now = clock()
+        approval = store.get_approval(context.user_id, approval_id)
+        executor = None
+        if approval is not None and approval["action"].startswith(FACTORY_ACTION_PREFIX):
+            executor = factory_executor(now)
+        return store.execute_approval(
+            context.user_id, approval_id, payload.payload, now, executor=executor
+        )
 
     @router.get("/api/audit")
     def audit(context: AuthContext = Depends(current_user)) -> dict[str, Any]:

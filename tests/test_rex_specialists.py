@@ -1,11 +1,14 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+import pytest
 from fastapi.testclient import TestClient
 
+import rex.specialists as specialists_module
 from rex.app import create_app
 from rex.specialists import (
     MAX_PROPOSAL_BYTES,
+    SpecialistError,
     SpecialistVerdict,
     mutual_review,
     review_local_proposal,
@@ -108,3 +111,62 @@ def test_specialist_api_requires_auth_csrf_and_has_no_side_effects(tmp_path):
         assert rejected.status_code == 200
         assert rejected.json()["review_approved"] is False
         assert rejected.json()["normalized"] is None
+
+
+def test_reviewer_failure_is_a_veto_and_other_helper_still_runs(monkeypatch):
+    calls = []
+
+    def broken_safety(tool, arguments):
+        del tool, arguments
+        calls.append("safety")
+        raise RuntimeError("safety unavailable")
+
+    def domain_ok(tool, arguments, now):
+        del tool, arguments, now
+        calls.append("domain")
+        return SpecialistVerdict(
+            "domain", True, ("domain passed",), {"query": "x"}, False
+        )
+
+    monkeypatch.setattr(specialists_module, "safety_specialist", broken_safety)
+    monkeypatch.setattr(specialists_module, "domain_specialist", domain_ok)
+    result = specialists_module.review_local_proposal(
+        "memory.search", {"query": "x"}, NOW
+    )
+    assert calls == ["safety", "domain"]
+    assert result["review_approved"] is False
+    assert result["normalized"] is None
+    assert result["cross_review"]["safety_veto"] is True
+    assert result["cross_review"]["domain_veto"] is False
+    assert any("safety review failed" in finding for finding in result["findings"])
+
+
+def test_mutual_review_rejects_forged_or_inconsistent_verdicts():
+    safety = SpecialistVerdict("safety", True, requires_approval=False)
+    forged = SpecialistVerdict(
+        "domain", True, ("forged approval",), "not-an-object", False
+    )
+    result = mutual_review("memory.search", (safety, forged))
+    assert result["review_approved"] is False
+    assert result["normalized"] is None
+    assert any("invalid validated arguments" in finding for finding in result["findings"])
+
+    disagreement = SpecialistVerdict(
+        "domain", True, ("approval mismatch",), {"query": "x"}, True
+    )
+    result = mutual_review("memory.search", (safety, disagreement))
+    assert result["review_approved"] is False
+    assert result["cross_review"]["approval_requirement_agreement"] is False
+
+    with pytest.raises(SpecialistError):
+        mutual_review("memory.search", (safety, safety))
+
+
+def test_specialist_rejects_non_json_numbers_without_execution():
+    result = review_local_proposal(
+        "memory.search", {"query": float("nan")}, NOW
+    )
+    assert result["review_approved"] is False
+    assert result["executed"] is False
+    assert result["approval_created"] is False
+    assert any("not valid bounded JSON" in finding for finding in result["findings"])

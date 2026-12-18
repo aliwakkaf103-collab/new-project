@@ -562,6 +562,7 @@ Evidence (local Python 3.11 venv, `tests/test_rex_*.py` glob):
 - Rex suite `tests/test_rex_*.py`: **263 passed / 36.07s** (255 at the previous batch + 5 new + 3 from merged PR #15);
 - full repository `pytest -q`: **1650 passed, 10 skipped, 16 deselected, 0 failed / 122.86s** (1642 at the previous batch + 8);
 - ruff check clean, bandit on `rex/google_readonly.py` clean, `py_compile` clean, `git diff --check` clean.
+- Post-merge with PR #17 (specialist/factory approval proofs, resolved by keeping both additive sides): Rex suite **270 passed / 34.88s**, full repository **1657 passed, 10 skipped, 16 deselected, 0 failed / 119.71s**, ruff/bandit/py_compile/`git diff --check` clean — the exact combined state pushed for PR #18.
 
 Not done here (honest limits): no OAuth flow, no credential or environment
 lookup, no network request, no real account linking, and no write/send/delete
@@ -570,3 +571,10 @@ sources only — it is not an accuracy, account, or live-integration claim; the
 three `.readonly` scopes are proposals for a future explicitly approved batch,
 not a statement that a Google OAuth client or consent screen exists. Instinct
 coordinates merges; activation remains gated on Ali's explicit approval.
+
+## Completed batch: specialist evidence and approval-gated synthetic factory proposals
+
+- Specialist review now preserves both helper verdicts and cross-review evidence in service proposal responses. Reviewer exceptions become explicit vetoes while the other helper still runs; inconsistent approval requirements, malformed normalized arguments, and non-JSON numeric proposal values fail closed without execution or approval creation.
+- Factory proposals reuse the existing owner-scoped approval store. `POST /api/integrations/factory/proposals` creates a pending, exact-payload proposal; approval is a separate CSRF-protected human action; execution requires the approved status and exact payload, consumes the approval once, and returns only validated synthetic fixture data. Owner isolation, payload tampering, replay, unknown providers/scenarios, unsafe adapter metadata, and the generic approval execution route are covered by regressions.
+- Evidence on 2026-12-18 UTC: the complete Rex suite passed **265 tests in 38.11s**; the full repository run passed **1652 tests, 10 skipped, 16 deselected, 30 warnings in 130.08s**. Ruff, Bandit, Python compilation, Node syntax checks, and `git diff --check` passed. Full-run log: `/tmp/specialist-factory-rebased-final.log`.
+- Limits: this is deterministic local review and simulated fixture-fetch evidence only. No live provider/model/notification call, external delivery, real account connection, measured specialist quality, deployment, or merge was performed.
