@@ -3447,7 +3447,8 @@ class Store(
         """Consume an exact approval, optionally running an allowlisted local executor.
 
         Existing non-tool cards remain explicit simulations. Tool cards require the
-        caller to supply the local tool runner; the callback executes inside this
+        caller to supply the local tool runner; an optional simulation callback may
+        produce synthetic data for non-tool cards. Callbacks execute inside this
         transaction so a failed write does not consume the approval.
         """
         now = time.time() if now is None else now
@@ -3512,6 +3513,10 @@ class Store(
                         )
                     # The executor uses _manage_transaction=False for local writes.
                     # Any exception rolls back both the mutation and approval use.
+                    result = executor(row["action"], payload)
+                elif executor is not None and row["action"].startswith("integration_factory:"):
+                    # Only the factory's synthetic fixture callback is eligible
+                    # for non-tool cards. Ordinary simulation cards remain inert.
                     result = executor(row["action"], payload)
                 self.db.execute(
                     "UPDATE approvals SET status='used',used_at=? WHERE id=? AND user_id=?",

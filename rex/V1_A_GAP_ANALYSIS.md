@@ -510,3 +510,10 @@ durable transcript store exists (so no deletion flow is needed or faked); the
 D1 correction-pattern detector stays documented as not implemented. Channel
 and voice activation remain gated on Ali's explicit approval; Instinct
 coordinates merges.
+
+## Completed batch: specialist evidence and approval-gated synthetic factory proposals
+
+- Specialist review now preserves both helper verdicts and cross-review evidence in service proposal responses. Reviewer exceptions become explicit vetoes while the other helper still runs; inconsistent approval requirements, malformed normalized arguments, and non-JSON numeric proposal values fail closed without execution or approval creation.
+- Factory proposals reuse the existing owner-scoped approval store. `POST /api/integrations/factory/proposals` creates a pending, exact-payload proposal; approval is a separate CSRF-protected human action; execution requires the approved status and exact payload, consumes the approval once, and returns only validated synthetic fixture data. Owner isolation, payload tampering, replay, unknown providers/scenarios, unsafe adapter metadata, and the generic approval execution route are covered by regressions.
+- Evidence on 2026-12-18 UTC: the complete Rex suite passed **265 tests in 38.11s**; the full repository run passed **1652 tests, 10 skipped, 16 deselected, 30 warnings in 130.08s**. Ruff, Bandit, Python compilation, Node syntax checks, and `git diff --check` passed. Full-run log: `/tmp/specialist-factory-rebased-final.log`.
+- Limits: this is deterministic local review and simulated fixture-fetch evidence only. No live provider/model/notification call, external delivery, real account connection, measured specialist quality, deployment, or merge was performed.
