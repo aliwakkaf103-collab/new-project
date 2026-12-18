@@ -12,6 +12,8 @@ from .scheduling import DEFAULT_TIMEZONE, ScheduleError, get_zone, resolve_local
 MAX_CALENDAR_EVENTS_PER_USER = 500
 MAX_CALENDAR_BUFFER_MINUTES = 1440
 MAX_CALENDAR_EVENT_SECONDS = 366 * 24 * 60 * 60
+MAX_CALENDAR_CONFLICT_REPORT_ITEMS = 100
+MAX_CALENDAR_CONFLICT_PREVIEW_ITEMS = 100
 
 
 class CalendarError(ValueError):
@@ -39,6 +41,17 @@ def _text(value: Any, label: str, maximum: int, *, required: bool = False) -> st
 def _buffer(value: Any, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_CALENDAR_BUFFER_MINUTES:
         raise CalendarError(f"invalid {label}")
+    return value
+
+
+def _calendar_conflict_limit(value: Any, maximum: int) -> int:
+    if (
+        isinstance(value, bool) or not isinstance(value, int)
+        or not 1 <= value <= maximum
+    ):
+        raise CalendarError(
+            "invalid calendar conflict limit", "invalid_calendar_conflict_limit"
+        )
     return value
 
 
@@ -98,9 +111,92 @@ class CalendarMixin:
             "SELECT * FROM calendar_events WHERE user_id=? AND id=?", (user_id, event_id)
         ).fetchone()
 
+    def _calendar_candidate(
+        self, user_id: str, values: dict[str, Any], event_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate a complete create/update candidate without writing it."""
+        allowed = {
+            "title", "start_at", "end_at", "timezone", "location", "description",
+            "status", "buffer_before_minutes", "buffer_after_minutes",
+        }
+        if not isinstance(values, dict) or any(key not in allowed for key in values):
+            raise CalendarError("invalid calendar update")
+        row = self._calendar_row(user_id, event_id) if event_id is not None else None
+        if event_id is not None and row is None:
+            raise CalendarError("event not found", "not_found")
+
+        def value(key: str, default: Any) -> Any:
+            if key in values:
+                return values[key]
+            return row[key] if row is not None else default
+
+        timezone_name = value("timezone", DEFAULT_TIMEZONE)
+        _zone(timezone_name)
+        start = _timestamp(value("start_at", None), timezone_name, "event start")
+        end = _timestamp(value("end_at", None), timezone_name, "event end")
+        if end <= start or end - start > MAX_CALENDAR_EVENT_SECONDS:
+            raise CalendarError("invalid event duration")
+        status = value("status", "confirmed")
+        if not isinstance(status, str) or status not in {"confirmed", "cancelled"}:
+            raise CalendarError("invalid event status")
+        candidate = {
+            "title": _text(value("title", None), "event title", 200, required=True),
+            "start_at": start,
+            "end_at": end,
+            "timezone": timezone_name,
+            "location": _text(value("location", ""), "event location", 500),
+            "description": _text(value("description", ""), "event description", 5000),
+            "status": status,
+            "buffer_before_minutes": _buffer(
+                value("buffer_before_minutes", 0), "buffer before"
+            ),
+            "buffer_after_minutes": _buffer(
+                value("buffer_after_minutes", 0), "buffer after"
+            ),
+        }
+        candidate["start_local"] = _local_label(start, timezone_name)
+        candidate["end_local"] = _local_label(end, timezone_name)
+        return candidate
+
+    def preview_calendar_event(
+        self, user_id: str, values: dict[str, Any], event_id: str | None = None,
+        *, limit: int = MAX_CALENDAR_CONFLICT_PREVIEW_ITEMS,
+    ) -> dict[str, Any]:
+        """Return a bounded conflict preview without inserting or auditing."""
+        limit = _calendar_conflict_limit(limit, MAX_CALENDAR_CONFLICT_PREVIEW_ITEMS)
+        with self.lock:
+            candidate = self._calendar_candidate(user_id, values, event_id)
+            # One extra row distinguishes an exact-limit result from a partial
+            # one.  Real writes still use the unbounded internal helper below.
+            conflicts = [] if candidate["status"] == "cancelled" else self._calendar_conflicts_locked(
+                user_id, candidate["start_at"], candidate["end_at"],
+                candidate["buffer_before_minutes"], candidate["buffer_after_minutes"],
+                exclude_id=event_id, limit=limit + 1,
+            )
+        truncated = len(conflicts) > limit
+        returned = conflicts[:limit]
+        item = {**candidate, "id": event_id} if event_id is not None else candidate
+        return {
+            "item": item,
+            "conflicts": returned,
+            "count": len(returned),
+            "total_count": None if truncated else len(conflicts),
+            "total_count_exact": not truncated,
+            "limit": limit,
+            "truncated": truncated,
+            "partial": truncated,
+            "has_conflicts": bool(conflicts),
+            "requires_confirmation": bool(conflicts),
+            "mutated": False,
+            "mode": "local_preview",
+            "live": False,
+            "external_action": False,
+        }
+
     def _calendar_conflicts_locked(
         self, user_id: str, start_at: float, end_at: float,
         buffer_before: int, buffer_after: int, exclude_id: str | None = None,
+        *, limit: int | None = None,
     ) -> list[dict[str, Any]]:
         effective_start = start_at - buffer_before * 60
         effective_end = end_at + buffer_after * 60
@@ -119,6 +215,8 @@ class CalendarMixin:
                     "start_at": row["start_at"], "end_at": row["end_at"],
                     "overlap_seconds": max(0.0, min(effective_end, other_end) - max(effective_start, other_start)),
                 })
+                if limit is not None and len(conflicts) >= limit:
+                    return conflicts
         return conflicts
 
     def create_calendar_event(
@@ -128,23 +226,22 @@ class CalendarMixin:
         now: float | None = None, *, confirm_conflicts: bool = False,
     ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
-        title = _text(title, "event title", 200, required=True)
-        location = _text(location, "event location", 500)
-        description = _text(description, "event description", 5000)
-        _zone(timezone_name)
-        start = _timestamp(start_at, timezone_name, "event start")
-        end = _timestamp(end_at, timezone_name, "event end")
-        if end <= start or end - start > MAX_CALENDAR_EVENT_SECONDS:
-            raise CalendarError("invalid event duration")
-        before = _buffer(buffer_before_minutes, "buffer before")
-        after = _buffer(buffer_after_minutes, "buffer after")
+        candidate = self._calendar_candidate(user_id, {
+            "title": title, "start_at": start_at, "end_at": end_at,
+            "timezone": timezone_name, "location": location, "description": description,
+            "buffer_before_minutes": buffer_before_minutes,
+            "buffer_after_minutes": buffer_after_minutes,
+        })
         with self.lock, self.db:
             count = self.db.execute(
                 "SELECT COUNT(*) FROM calendar_events WHERE user_id=?", (user_id,)
             ).fetchone()[0]
             if count >= MAX_CALENDAR_EVENTS_PER_USER:
                 raise CalendarError("calendar event limit reached")
-            conflicts = self._calendar_conflicts_locked(user_id, start, end, before, after)
+            conflicts = self._calendar_conflicts_locked(
+                user_id, candidate["start_at"], candidate["end_at"],
+                candidate["buffer_before_minutes"], candidate["buffer_after_minutes"],
+            )
             if conflicts and confirm_conflicts is not True:
                 raise CalendarError("calendar conflict requires confirmation", "conflict")
             event_id = secrets.token_urlsafe(12)
@@ -155,8 +252,12 @@ class CalendarMixin:
                     buffer_before_minutes,buffer_after_minutes,created_at,updated_at
                 ) VALUES(?,?,?,?,?,?,?,?, 'confirmed',?,?,?,?)
                 """,
-                (event_id, user_id, title, start, end, timezone_name, location, description,
-                 before, after, now, now),
+                (
+                    event_id, user_id, candidate["title"], candidate["start_at"],
+                    candidate["end_at"], candidate["timezone"], candidate["location"],
+                    candidate["description"], candidate["buffer_before_minutes"],
+                    candidate["buffer_after_minutes"], now, now,
+                ),
             )
             self._audit_locked(user_id, "calendar.created", {"event_id": event_id}, now)
             row = self._calendar_row(user_id, event_id)
@@ -172,32 +273,12 @@ class CalendarMixin:
         now: float | None = None, *, confirm_conflicts: bool = False,
     ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
-        allowed = {
-            "title", "start_at", "end_at", "timezone", "location", "description",
-            "status", "buffer_before_minutes", "buffer_after_minutes",
-        }
-        if not isinstance(changes, dict) or any(key not in allowed for key in changes):
-            raise CalendarError("invalid calendar update")
         with self.lock, self.db:
-            row = self._calendar_row(user_id, event_id)
-            if row is None:
-                raise CalendarError("event not found", "not_found")
-            title = _text(changes.get("title", row["title"]), "event title", 200, required=True)
-            location = _text(changes.get("location", row["location"]), "event location", 500)
-            description = _text(changes.get("description", row["description"]), "event description", 5000)
-            timezone_name = changes.get("timezone", row["timezone"])
-            _zone(timezone_name)
-            start = _timestamp(changes.get("start_at", row["start_at"]), timezone_name, "event start")
-            end = _timestamp(changes.get("end_at", row["end_at"]), timezone_name, "event end")
-            if end <= start or end - start > MAX_CALENDAR_EVENT_SECONDS:
-                raise CalendarError("invalid event duration")
-            before = _buffer(changes.get("buffer_before_minutes", row["buffer_before_minutes"]), "buffer before")
-            after = _buffer(changes.get("buffer_after_minutes", row["buffer_after_minutes"]), "buffer after")
-            status = changes.get("status", row["status"])
-            if status not in {"confirmed", "cancelled"}:
-                raise CalendarError("invalid event status")
-            conflicts = [] if status == "cancelled" else self._calendar_conflicts_locked(
-                user_id, start, end, before, after, exclude_id=event_id
+            candidate = self._calendar_candidate(user_id, changes, event_id)
+            conflicts = [] if candidate["status"] == "cancelled" else self._calendar_conflicts_locked(
+                user_id, candidate["start_at"], candidate["end_at"],
+                candidate["buffer_before_minutes"], candidate["buffer_after_minutes"],
+                exclude_id=event_id,
             )
             if conflicts and confirm_conflicts is not True:
                 raise CalendarError("calendar conflict requires confirmation", "conflict")
@@ -207,10 +288,17 @@ class CalendarMixin:
                     description=?,status=?,buffer_before_minutes=?,buffer_after_minutes=?,updated_at=?
                 WHERE user_id=? AND id=?
                 """,
-                (title, start, end, timezone_name, location, description, status, before, after,
-                 now, user_id, event_id),
+                (
+                    candidate["title"], candidate["start_at"], candidate["end_at"],
+                    candidate["timezone"], candidate["location"], candidate["description"],
+                    candidate["status"], candidate["buffer_before_minutes"],
+                    candidate["buffer_after_minutes"], now, user_id, event_id,
+                ),
             )
-            self._audit_locked(user_id, "calendar.updated", {"event_id": event_id, "status": status}, now)
+            self._audit_locked(
+                user_id, "calendar.updated",
+                {"event_id": event_id, "status": candidate["status"]}, now,
+            )
             updated = self._calendar_row(user_id, event_id)
             return {"item": self._event_dict(updated), "conflicts": conflicts}
 
@@ -270,6 +358,132 @@ class CalendarMixin:
             "items": items, "view": view, "timezone": timezone_name,
             "start_at": range_start, "end_at": range_end,
         }
+
+    def calendar_conflict_report(
+        self, user_id: str, limit: int = MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
+    ) -> dict[str, Any]:
+        """Return at most ``limit`` unique confirmed-event conflict pairs.
+
+        The scan stops at the first pair beyond the limit, so a dense calendar
+        does not materialize a quadratic response.  ``total_count`` is exact
+        only for a complete scan; partial results explicitly set both
+        ``partial`` and ``truncated`` and leave the total unknown.
+        """
+        limit = _calendar_conflict_limit(limit, MAX_CALENDAR_CONFLICT_REPORT_ITEMS)
+        with self.lock:
+            # The existing per-owner event cap is also a hard scan bound.  One
+            # extra row detects legacy or manually populated over-cap data.
+            raw_rows = self.db.execute(
+                """
+                SELECT * FROM calendar_events
+                WHERE user_id=? AND status='confirmed' ORDER BY start_at,id
+                LIMIT ?
+                """,
+                (user_id, MAX_CALENDAR_EVENTS_PER_USER + 1),
+            ).fetchall()
+            event_scan_truncated = len(raw_rows) > MAX_CALENDAR_EVENTS_PER_USER
+            rows = raw_rows[:MAX_CALENDAR_EVENTS_PER_USER]
+            conflicts: list[dict[str, Any]] = []
+            conflict_truncated = False
+            stop = False
+            for index, row in enumerate(rows):
+                effective_start = row["start_at"] - row["buffer_before_minutes"] * 60
+                effective_end = row["end_at"] + row["buffer_after_minutes"] * 60
+                for other in rows[index + 1:]:
+                    other_start = other["start_at"] - other["buffer_before_minutes"] * 60
+                    other_end = other["end_at"] + other["buffer_after_minutes"] * 60
+                    if effective_start >= other_end or effective_end <= other_start:
+                        continue
+                    if len(conflicts) >= limit:
+                        # A further pair proves truncation without counting or
+                        # retaining the remaining quadratic pair set.
+                        conflict_truncated = True
+                        stop = True
+                        break
+                    events = [
+                        {
+                            "id": row["id"], "title": row["title"],
+                            "start_at": row["start_at"], "end_at": row["end_at"],
+                        },
+                        {
+                            "id": other["id"], "title": other["title"],
+                            "start_at": other["start_at"], "end_at": other["end_at"],
+                        },
+                    ]
+                    events.sort(key=lambda event: event["id"])
+                    conflicts.append({
+                        "event_ids": [event["id"] for event in events],
+                        "events": events,
+                        "overlap_seconds": max(
+                            0.0,
+                            min(effective_end, other_end)
+                            - max(effective_start, other_start),
+                        ),
+                    })
+                if stop:
+                    break
+        partial = conflict_truncated or event_scan_truncated
+        return {
+            "items": conflicts,
+            "count": len(conflicts),
+            "total_count": None if partial else len(conflicts),
+            "total_count_exact": not partial,
+            "limit": limit,
+            "truncated": partial,
+            "partial": partial,
+            "conflict_truncated": conflict_truncated,
+            "event_scan_truncated": event_scan_truncated,
+            "events_scanned": len(rows),
+            "event_scan_limit": MAX_CALENDAR_EVENTS_PER_USER,
+        }
+
+    def simulate_calendar_sync(
+        self, user_id: str, scenario: str = "complete", now: float | None = None,
+        timezone_name: str = DEFAULT_TIMEZONE, *,
+        conflict_limit: int = MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
+    ) -> dict[str, Any]:
+        """Dry-run owner events against the existing synthetic calendar fixture."""
+        from .calendar_preparation import CALENDAR_SYNC_SCENARIOS
+        from .calendar_preparation import simulate_calendar_sync as build_simulation
+        from .integrations import fetch_provider
+
+        if scenario not in CALENDAR_SYNC_SCENARIOS:
+            raise CalendarError("unknown calendar sync scenario", "invalid_calendar_sync")
+        now = float(time.time() if now is None else now)
+        if not math.isfinite(now) or now < 0:
+            raise CalendarError("invalid simulation time", "invalid_calendar_sync")
+        _zone(timezone_name)
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM calendar_events WHERE user_id=? ORDER BY start_at,id",
+                (user_id,),
+            ).fetchall()
+            local_events = [self._event_dict(row) for row in rows]
+            conflict_report = self.calendar_conflict_report(
+                user_id, limit=conflict_limit
+            )
+            local_conflicts = conflict_report["items"]
+        # fetch_provider is the repository's local synthetic fixture factory;
+        # it has no HTTP client and is not a live calendar connection.
+        fixture = fetch_provider("calendar", scenario, now)
+        result = build_simulation(
+            local_events, fixture, scenario=scenario, default_timezone=timezone_name,
+        )
+        result["local_conflicts"] = local_conflicts
+        result["local_conflicts_meta"] = {
+            key: value for key, value in conflict_report.items() if key != "items"
+        }
+        result["local_conflicts_truncated"] = conflict_report["truncated"]
+        result["local_conflicts_partial"] = conflict_report["partial"]
+        partial_reasons = list(result.get("partial_reasons", []))
+        if conflict_report["conflict_truncated"]:
+            partial_reasons.append("local_conflict_report_truncated")
+        if conflict_report["event_scan_truncated"]:
+            partial_reasons.append("local_conflict_event_scan_truncated")
+        result["partial"] = bool(partial_reasons)
+        result["truncated"] = conflict_report["truncated"]
+        result["partial_reasons"] = partial_reasons
+        return result
 
     def invitation_draft(
         self, user_id: str, event_id: str, recipient: str = "", message: str = "",

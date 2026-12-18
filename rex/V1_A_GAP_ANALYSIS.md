@@ -101,6 +101,21 @@ Evidence: the focused calendar/security/portability set passed **14 tests**; the
 
 Limits: this is a local calendar API/store increment, not a synced Google Calendar integration or sent invitation. Grouped notification digests/frequency caps were addressed in E2; the later E3 batch adds local missed-promise prompts.
 
+## Completed batch E1b: simulation-only calendar sync preparation
+
+Implemented and tested together:
+
+1. Added a versioned, provider-agnostic local sync contract with owner scope, canonical UTC/IANA event fields, deterministic content fingerprints, exact sync-key/content matching, and explicit review for changed or ambiguous matches. Missing fixture rows never imply deletion.
+2. Added deterministic timezone/DST evidence from the installed local IANA `zoneinfo` data: normal times, fold selection, nearest-valid-minute gap resolution, second-refined offset transitions, and DST-sensitive local day ranges (including 23/25-hour and half-hour variants). Midnight gaps resolve forward within the same date for day-range evidence. The evidence is not a provider timezone response or a downloaded tzdata claim.
+3. Added owner-scoped, buffer-aware conflict reports and non-persisting create/update conflict previews. Previews share the existing candidate validation and conflict semantics with real local writes, exclude cancelled/self/other-owner events, and do not insert rows or audit events.
+4. Added synthetic-fixture dry runs for complete, partial, rate-limited, and unavailable scenarios. They return explicit would-create/would-import/review/non-action labels with no persistence, network, real account data, or external action. Added owner-scoped event read/cancel APIs and regression coverage for tenant isolation, CSRF, malformed fixtures, and duplicate matches.
+5. Kept the existing `calendar_events` table and calendar backup format unchanged. No OAuth flow, credential lookup, HTTP/provider client, real account linking, remote write/delete/send, or live calendar synchronization was added.
+6. Bounded conflict responses at 100 report/preview items and 500 confirmed events scanned, with pairwise early termination. Added bounded `limit`/`conflict_limit` controls, `partial`/`truncated` flags, exact-only totals, and simulation metadata/reasons; partial totals remain `null` instead of being guessed. Added exact-limit, cap-plus-one, dense-calendar, event-scan, and API validation boundary tests.
+
+Evidence: the new focused calendar-preparation suite passed **15 tests**; the combined calendar/scheduling/recurrence focused set passed **32 tests**. The full repository run passed **1691 passed, 10 skipped, 16 deselected, 30 warnings in 138.46s**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. Full-run log: `/tmp/calendar-conflict-caps-full.log`. A 500-event synthetic probe returned 100 report items (26,723 JSON bytes) and 100 simulation conflict items (81,928 JSON bytes), with both paths marked partial.
+
+Limits: this is preparation and local simulation only. A future live read or write requires a separately approved provider contract, explicit owner consent, least-privilege scope review, credential/network/retention/recovery controls, and new tests; it is not enabled by this batch.
+
 ## Completed batch E2a: grouped inbox and consented per-type controls
 
 Implemented and tested together:

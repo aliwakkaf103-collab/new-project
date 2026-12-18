@@ -16,7 +16,13 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .calendar import CalendarError
+from .calendar import (
+    MAX_CALENDAR_CONFLICT_PREVIEW_ITEMS,
+    MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
+    CalendarError,
+)
+from .calendar_preparation import calendar_sync_contract
+from .calendar_preparation import calendar_timezone_evidence as build_timezone_evidence
 from .channels import channels_catalog, telegram_readiness
 from .documents import (
     DEFAULT_FILE_RETENTION_SECONDS,
@@ -299,6 +305,34 @@ class CalendarEventPatch(BaseModel):
 class CalendarInvitationIn(BaseModel):
     recipient: str = Field(default="", max_length=200)
     message: str = Field(default="", max_length=1000)
+    model_config = {"extra": "forbid"}
+
+
+class CalendarConflictPreviewIn(BaseModel):
+    event_id: str | None = Field(default=None, max_length=180)
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    start_at: str | float | None = None
+    end_at: str | float | None = None
+    timezone: str | None = Field(default=None, max_length=100)
+    location: str | None = Field(default=None, max_length=500)
+    description: str | None = Field(default=None, max_length=5000)
+    status: str | None = None
+    buffer_before_minutes: int | None = Field(default=None, ge=0, le=1440)
+    buffer_after_minutes: int | None = Field(default=None, ge=0, le=1440)
+    conflict_limit: int = Field(
+        default=MAX_CALENDAR_CONFLICT_PREVIEW_ITEMS,
+        ge=1, le=MAX_CALENDAR_CONFLICT_PREVIEW_ITEMS,
+    )
+    model_config = {"extra": "forbid"}
+
+
+class CalendarSyncSimulationIn(BaseModel):
+    scenario: str = Field(default="complete", max_length=40)
+    timezone: str = Field(default=DEFAULT_TIMEZONE, max_length=100)
+    conflict_limit: int = Field(
+        default=MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
+        ge=1, le=MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
+    )
     model_config = {"extra": "forbid"}
 
 
@@ -741,7 +775,12 @@ def create_app(
     @app.exception_handler(CalendarError)
     async def calendar_error(_request: Request, exc: CalendarError) -> JSONResponse:
         status = 404 if exc.code == "not_found" else (
-            409 if exc.code in {"conflict", "confirmation_required"} else 400
+            409 if exc.code in {"conflict", "confirmation_required"} else (
+                422 if exc.code in {
+                    "invalid_calendar_sync", "invalid_timezone_evidence",
+                    "invalid_calendar_conflict_limit",
+                } else 400
+            )
         )
         return _json_error(status, str(exc), exc.code)
 
@@ -1203,6 +1242,57 @@ def create_app(
             context.user_id, payload.batch_id, clock(), confirm=payload.confirm
         )
 
+    @router.get("/api/calendar/sync/contracts")
+    def calendar_sync_contracts(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Disabled local sync contract; no provider or account is connected."""
+        return calendar_sync_contract()
+
+    @router.get("/api/calendar/timezone/evidence")
+    def calendar_timezone_evidence(
+        timezone: str = Query(default=DEFAULT_TIMEZONE, max_length=100),
+        year: int = Query(default=2026, ge=2000, le=2100),
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return build_timezone_evidence(timezone, year)
+
+    @router.get("/api/calendar/conflicts")
+    def calendar_conflicts(
+        limit: int = Query(
+            default=MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
+            ge=1, le=MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
+        ),
+        context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return {
+            **store.calendar_conflict_report(context.user_id, limit=limit),
+            "live": False, "external_action": False,
+        }
+
+    @router.post("/api/calendar/conflicts/preview")
+    def preview_calendar_conflicts(
+        payload: CalendarConflictPreviewIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        values = payload.model_dump(exclude_unset=True)
+        values.pop("conflict_limit", None)
+        event_id = values.pop("event_id", None)
+        return store.preview_calendar_event(
+            context.user_id, values, event_id, limit=payload.conflict_limit
+        )
+
+    @router.post("/api/calendar/sync/simulate")
+    def simulate_calendar_sync(
+        payload: CalendarSyncSimulationIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Synthetic-fixture dry run only; no event or remote state is changed."""
+        return store.simulate_calendar_sync(
+            context.user_id, scenario=payload.scenario, now=clock(),
+            timezone_name=payload.timezone, conflict_limit=payload.conflict_limit,
+        )
+
     @router.get("/api/calendar/events")
     def calendar_events(
         date: str | None = None, view: str = "agenda",
@@ -1230,6 +1320,26 @@ def create_app(
                 now=clock(), confirm_conflicts=payload.confirm_conflicts,
             ),
             "live": False, "external_action": False,
+        }
+
+    @router.get("/api/calendar/events/{event_id}")
+    def get_calendar_event(
+        event_id: str, context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        item = store.get_calendar_event(context.user_id, event_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="event not found")
+        return {"item": item, "live": False, "external_action": False}
+
+    @router.post("/api/calendar/events/{event_id}/cancel")
+    def cancel_calendar_event(
+        event_id: str, context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        result = store.update_calendar_event(
+            context.user_id, event_id, {"status": "cancelled"}, clock()
+        )
+        return {
+            **result, "mode": "local_mock", "live": False, "external_action": False,
         }
 
     @router.patch("/api/calendar/events/{event_id}")
