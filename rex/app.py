@@ -179,6 +179,19 @@ class PersonalizationActionIn(BaseModel):
     model_config = {"extra": "forbid"}
 
 
+class PersonalizationApplyIn(BaseModel):
+    confirm: bool = False
+    consent: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class PersonalizationCorrectionIn(BaseModel):
+    category: str = Field(default="personalization", min_length=1, max_length=80)
+    key: str = Field(min_length=1, max_length=120)
+    value: str = Field(min_length=1, max_length=200)
+    model_config = {"extra": "forbid"}
+
+
 class PersonalPromiseIn(BaseModel):
     category: str = Field(min_length=1, max_length=80)
     title: str = Field(min_length=1, max_length=500)
@@ -827,6 +840,29 @@ def create_app(
             "mode": "local_mock", "live": False, "external_action": False,
         }
 
+    @router.get("/api/personalization/corrections")
+    def personalization_corrections(
+        context: AuthContext = Depends(current_user)
+    ) -> dict[str, Any]:
+        return {
+            "items": store.list_personalization_correction_patterns(context.user_id),
+            "live": False, "external_action": False,
+        }
+
+    @router.post("/api/personalization/corrections")
+    def record_personalization_correction(
+        payload: PersonalizationCorrectionIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        result = store.record_personalization_correction(
+            context.user_id, payload.category, payload.key, payload.value, clock()
+        )
+        return {
+            "pattern": result["pattern"],
+            "proposal": result["proposal"],
+            "proposal_created": result["proposal_created"],
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
     @router.get("/api/personalization/proposals")
     def personalization_proposals(
         status: str | None = None, context: AuthContext = Depends(current_user)
@@ -850,14 +886,15 @@ def create_app(
 
     @router.post("/api/personalization/proposals/{proposal_id}/apply")
     def apply_personalization_proposal(
-        proposal_id: str, payload: PersonalizationActionIn,
+        proposal_id: str, payload: PersonalizationApplyIn,
         context: AuthContext = Depends(write_user),
     ) -> dict[str, Any]:
         if not payload.confirm:
             raise HTTPException(status_code=409, detail="explicit proposal confirmation is required")
         return {
             **store.apply_personalization_proposal(
-                context.user_id, proposal_id, clock(), confirm=payload.confirm
+                context.user_id, proposal_id, clock(), confirm=payload.confirm,
+                consent=payload.consent,
             ),
             "mode": "local_mock", "live": False, "external_action": False,
         }

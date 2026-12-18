@@ -111,8 +111,20 @@ State-changing API calls require the `X-Rex-CSRF` header returned by login/signu
 
 ### D1 — offline personalization proposals and rollback
 
-- No automatic preference learning is performed by `RexService.chat`; proposal creation
-  requires an explicit caller request and `consent: true`.
+- No automatic preference learning is performed by `RexService.chat`; manual proposal
+  creation requires an explicit caller request and `consent: true`.
+- `GET|POST /api/personalization/corrections` records only explicit preference
+  corrections. It never counts imports, undo, restores, model writes, or memory/goal/
+  task corrections. The same canonical preference key **and** canonical corrected value
+  must occur twice within 30 days; Arabic/English key and value aliases are deduplicated.
+  Different values have independent windows. A repeated pair creates an owner-scoped
+  proposal with `consent: false`; it does not write a preference. Applying that proposal
+  requires both `consent: true` and `confirm: true`. A pending proposal suppresses
+  duplicates for the same pair.
+- Explicitly preference-marked chat forms such as `صحح تفضيل نبرة: رسمي` /
+  `correct preference tone: formal` use the same detector. Unmarked memory/goal/task
+  corrections retain their current behavior and never feed it; suggestions such as
+  `اقترح نبرة` do not learn.
 - `/api/personalization/proposals` records only local `personalization` preferences for
   `tone`, `language`, and `response_length`. Values are allowlisted; Arabic aliases
   `رسمي`, `مختصرة`, `مفصل`, `عربي`, `انجليزي`, `تلقائي`, and `عادي` are normalized.
@@ -120,19 +132,23 @@ State-changing API calls require the `X-Rex-CSRF` header returned by login/signu
   supported. Unsupported values are rejected rather than interpreted by a model.
 - A proposal captures the previous value, previous consent, and previous confirmation
   timestamp. Apply, rollback, and discard each require a separate JSON body with
-  `confirm: true`; omitting it produces HTTP 409. Only the proposal owner can apply,
-  roll back, or discard it. Applied changes affect preference storage only, not chat or
-  external behavior by themselves.
+  `confirm: true`; omitting it produces HTTP 409. Detector-created proposals additionally
+  require `consent: true` in the apply body; manually created consented proposals retain
+  the existing apply contract. Only the proposal owner can apply, roll back, or discard
+  it. Applied changes affect preference storage only, not chat or external behavior by
+  themselves.
 - Rollback restores the captured value and consent; if no preference existed before the
   proposal, rollback removes the newly created preference. A proposal has one terminal
   transition: `proposed` -> `applied` -> `rolled_back`, or `proposed` -> `rejected`.
-- At most 100 proposal records per owner are retained; personal preference bounds remain
-  unchanged. This is deterministic local workflow state, not a language-model preference
-  optimizer and not evidence that a live model consumed the preference.
-- Offline export includes proposal state and rollback metadata. Restore validates the
-  complete backup before mutation, replaces owner-scoped proposal records, and generates
-  fresh local proposal ids. It never accepts another owner's user id or external delivery.
-  Account deletion includes proposal rows in its preview and final owner-scoped cleanup.
+- At most 100 proposal records and 100 correction-pattern rows per owner are retained;
+  personal preference bounds remain unchanged. This is deterministic local workflow state,
+  not a language-model preference optimizer and not evidence that a live model consumed
+  the preference.
+- Offline export includes proposal state, rollback metadata, and correction-pattern state.
+  Restore validates the complete backup before mutation, replaces owner-scoped proposal
+  and pattern records, and generates fresh local proposal ids while remapping pattern
+  references. It never accepts another owner's user id or external delivery. Account
+  deletion includes both tables in its preview and final owner-scoped cleanup.
 
 ### D2 — bounded follow-up resolution, negation, and ambiguity
 

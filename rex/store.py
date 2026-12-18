@@ -571,6 +571,19 @@ class Store(
                 );
                 CREATE INDEX IF NOT EXISTS personalization_proposals_user
                     ON personalization_proposals(user_id,status,created_at);
+                CREATE TABLE IF NOT EXISTS personalization_correction_patterns(
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    category TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    correction_count INTEGER NOT NULL DEFAULT 0,
+                    last_value TEXT NOT NULL,
+                    proposal_id TEXT REFERENCES personalization_proposals(id) ON DELETE SET NULL,
+                    first_corrected_at REAL NOT NULL,
+                    last_corrected_at REAL NOT NULL,
+                    PRIMARY KEY(user_id,category,key,last_value)
+                );
+                CREATE INDEX IF NOT EXISTS personalization_correction_patterns_user
+                    ON personalization_correction_patterns(user_id,last_corrected_at);
                 CREATE TABLE IF NOT EXISTS personal_promises(
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -4539,6 +4552,7 @@ class Store(
             },
             "conversation_preferences": conversation_preferences,
             "personalization_proposals": self.export_personalization_proposals(user_id),
+            "personalization_correction_patterns": self.export_personalization_correction_patterns(user_id),
             "conversation_turns": [
                 {
                     "role": row["role"], "content": row["content"],
@@ -4573,7 +4587,8 @@ class Store(
                 "approvals", "long_tasks", "notifications", "files", "goals",
                 "conversation_turns", "brief_outbox", "people",
                 "personal_preferences", "personal_promises", "calendar_events",
-                "notification_type_preferences", "personalization_proposals"
+                "notification_type_preferences", "personalization_proposals",
+                "personalization_correction_patterns"
             )
         }
         if any(not isinstance(items, list) or len(items) > 1000 for items in sections.values()):
@@ -4638,6 +4653,11 @@ class Store(
             personalization_proposals = self.validate_personalization_proposals_backup(
                 sections["personalization_proposals"]
             )
+            personalization_correction_patterns = (
+                self.validate_personalization_correction_patterns_backup(
+                    sections["personalization_correction_patterns"], personalization_proposals
+                )
+            )
         except PersonalizationError as exc:
             raise StoreError(str(exc)) from exc
         preferences = (
@@ -4654,6 +4674,7 @@ class Store(
             self.db.execute("DELETE FROM person_aliases WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM person_registry WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM personal_preferences WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM personalization_correction_patterns WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM personalization_proposals WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM personal_promises WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM notifications WHERE user_id=?", (user_id,))
@@ -5093,7 +5114,12 @@ class Store(
                     ),
                 )
             self.restore_provenance_locked(user_id, provenance)
-            self.restore_personalization_proposals_locked(user_id, personalization_proposals)
+            proposal_ids = self.restore_personalization_proposals_locked(
+                user_id, personalization_proposals
+            )
+            self.restore_personalization_correction_patterns_locked(
+                user_id, personalization_correction_patterns, proposal_ids
+            )
             self.restore_calendar_locked(user_id, calendar_events)
             self.restore_notification_controls_locked(user_id, notification_controls)
             counts = {
@@ -5117,6 +5143,10 @@ class Store(
                 counts["notification_type_preferences"] = len(notification_controls)
             if personalization_proposals:
                 counts["personalization_proposals"] = len(personalization_proposals)
+            if personalization_correction_patterns:
+                counts["personalization_correction_patterns"] = len(
+                    personalization_correction_patterns
+                )
             self._audit_locked(user_id, "backup.restored", counts, now)
         return counts
 

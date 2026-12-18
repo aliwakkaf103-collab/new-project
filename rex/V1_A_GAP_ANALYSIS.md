@@ -315,17 +315,26 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
   previous value/consent/confirmation time, and `proposed`, `applied`, `rolled_back`, or
   `rejected` status.
 - Added owner-scoped list/create plus confirmed apply/rollback/discard routes under
-  `/api/personalization/proposals`. All mutations require `confirm: true` and explicit
-  initial consent. Values are allowlisted; arbitrary model-generated values are rejected.
+  `/api/personalization/proposals`. Manual creation requires explicit initial consent;
+  all apply/rollback/discard mutations require `confirm: true`. Detector-created proposals
+  start with `consent: false` and require both `consent: true` and `confirm: true` to apply.
+  Values are allowlisted; arbitrary model-generated values are rejected.
+- Added explicit `GET|POST /api/personalization/corrections`. Only the same canonical
+  preference key and canonical corrected value repeated within 30 days trigger a proposal;
+  aliases are deduplicated, different values are independent, and imports/undo/restores/
+  model writes/memory corrections are excluded. Narrow explicit chat preference corrections
+  use the same path without changing existing memory correction behavior.
 - Apply/rollback operate only on preference rows; they do not mutate model configuration,
   issue a notification, contact a provider, or claim external delivery. Rollback restores
   captured prior state or removes a preference that did not previously exist.
-- Backups validate and restore proposal/rollback metadata with fresh local ids. Account
-  deletion preview and final cleanup include proposal rows. Existing owner-scoped bounds
-  and immediate/enabled preferences remain unchanged.
-- Bounds: 100 proposal records per owner; 200-character input values and 180-character
-  proposal identifiers. No model-based semantic parsing or external preference service is
-  claimed. D2 provides only the bounded follow-up grammar documented in `rex/README.md`;
+- Backups validate and restore proposal/rollback metadata and correction patterns with
+  fresh local ids and remapped references before mutation. Account deletion preview and
+  final cleanup include both owner-scoped tables. Existing immediate/enabled preferences
+  remain unchanged.
+- Bounds: 100 proposal records and 100 correction-pattern rows per owner; 200-character
+  input values and 180-character proposal identifiers. No model-based semantic parsing or
+  external preference service is claimed. D2 provides only the bounded follow-up grammar
+  documented in `rex/README.md`;
   general NLP and unrestricted ambiguous-intent resolution remain outside this batch.
 
 ## D2 — bounded follow-up resolution and ambiguity handling
