@@ -30,7 +30,7 @@ READ_ONLY_TOOLS = {
     "conversation.preferences", "memory.history", "task.history",
     "goal.history", "longtask.detail", "audit.list",
     "task.detail", "goal.detail", "memory.detail", "file.detail",
-    "notification.detail",
+    "notification.detail", "approval.detail", "brief.outbox",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -146,6 +146,14 @@ TOOL_DEFINITIONS = {
     "notification.detail": {
         "title": "عرض تفاصيل إشعار محلي", "kind": "read",
         "description": "عرض إشعار مملوك واحد بأي حالة (عنوان وموعد وحالة وتاريخ تأجيل محدود) دون مفاتيح داخلية؛ قراءة فقط لا تؤجّل ولا تعلّم مقروءًا.",
+    },
+    "approval.detail": {
+        "title": "عرض تفاصيل طلب موافقة محلي", "kind": "read",
+        "description": "عرض طلب موافقة مملوك واحد (إجراء وحالة فعّالة وانتهاء وملخص حجج محدود ومقصوص) دون بصمة أو مفاتيح داخلية؛ قراءة فقط لا توافق ولا ترفض ولا تنفّذ.",
+    },
+    "brief.outbox": {
+        "title": "عرض سجل موجزات محلية", "kind": "read",
+        "description": "عرض أحدث سجلات الموجز المحلي المملوكة (حالة وموعد واستلام) بحد أقصى محدود ودون معرّفات؛ لا إرسال خارجي ولا محتوى موجز محفوظ.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -398,6 +406,22 @@ def _file_selector(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
     raise ToolError(f"{tool} needs exactly one of file_id, name, query")
 
 
+def _approval_selector(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one selector: known approval_id, or action query as said.
+
+    Same discipline as the other selectors: never an invented id; an
+    action query resolves locally to one owned approval, and an
+    ambiguous query fails closed instead of describing the wrong card.
+    """
+    keys = set(arguments)
+    if keys == {"approval_id"}:
+        return {"approval_id": _string(
+            arguments.get("approval_id"), "approval_id", 180)}
+    if keys == {"query"}:
+        return {"query": _string(arguments.get("query"), "query", 200)}
+    raise ToolError(f"{tool} needs exactly one of approval_id, query")
+
+
 def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
     if not isinstance(arguments, dict):
         raise ToolError("tool arguments must be an object")
@@ -539,6 +563,20 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         # Read-only detail: one owned notification selector only, any
         # status; never snoozes or marks read.
         return _notification_selector(tool, arguments)
+    if tool == "approval.detail":
+        # Read-only detail: one owned approval selector only; the
+        # model can never approve, reject, or execute through a read.
+        return _approval_selector(tool, arguments)
+    if tool == "brief.outbox":
+        # Read-only delivery ledger: status word + bounded limit only.
+        # No brief content exists in the outbox to widen into.
+        if not set(arguments) <= {"status", "limit"}:
+            raise ToolError("invalid brief.outbox arguments")
+        status = arguments.get("status", "all")
+        if status not in {"pending", "claimed", "all"}:
+            raise ToolError("invalid brief.outbox status")
+        limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
+        return {"status": status, "limit": limit}
     if tool == "audit.list":
         # Read-only audit slice: optional event query + bounded limit
         # only. Hashes and raw event data never leave the store.
@@ -1362,6 +1400,64 @@ def _resolve_file(store: Store, user_id: str,
     return matches[0]
 
 
+def _resolve_approval(store: Store, user_id: str,
+                      selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one owned approval, fail closed on missing/ambiguous."""
+    approval_id = selector.get("approval_id")
+    if approval_id:
+        row = store.get_approval(user_id, approval_id)
+        if row is None:
+            raise ToolError("approval not found for this user", "not_found")
+        return row
+    wanted = normalise_text(selector.get("query") or "")
+    if not wanted:
+        raise ToolError("approval selector is empty")
+    rows = store.list_approvals(user_id)
+    exact = [r for r in rows if normalise_text(r.get("action", "")) == wanted]
+    matches = exact or [
+        r for r in rows if wanted in normalise_text(r.get("action", ""))]
+    if len(matches) != 1:
+        raise ToolError(
+            f"approval selector matched {len(matches)} owned approvals",
+            "ambiguous_approval" if matches else "not_found",
+        )
+    return matches[0]
+
+
+# Payload keys that never leave through an approval detail read: pinned
+# internal ids/keys and anything secret-shaped. Everything else is a
+# bounded scalar summary so the owner can tell what a card would do.
+_APPROVAL_SUMMARY_HIDDEN = {
+    "idempotency_key", "history_id", "occurrence_key", "user_id",
+}
+
+
+def _approval_argument_summary(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        return {}
+    summary: dict[str, Any] = {}
+    for key in sorted(payload)[:20]:
+        if not isinstance(key, str) or key in _APPROVAL_SUMMARY_HIDDEN:
+            continue
+        lowered = key.casefold()
+        if key.endswith("_id") or any(
+                word in lowered for word in
+                ("password", "token", "secret", "credential", "hash")):
+            continue
+        value = payload[key]
+        if isinstance(value, str):
+            summary[key] = value[:200]
+        elif isinstance(value, bool) or value is None:
+            summary[key] = value
+        elif isinstance(value, (int, float)) and math.isfinite(value):
+            summary[key] = value
+        elif isinstance(value, list):
+            summary[key] = {"items": len(value)}
+        elif isinstance(value, dict):
+            summary[key] = {"fields": len(value)}
+    return summary
+
+
 def execute_local_tool(
     store: Store,
     user_id: str,
@@ -1855,6 +1951,46 @@ def execute_local_tool(
                 for h in history[-20:] if isinstance(h, dict)
             ],
             "history_total": len(history),
+            "citation_scope": "owner_only",
+        }
+    elif tool == "approval.detail":
+        # One owned approval in any status; effective status (a
+        # pending card past expiry is expired, never actionable), a
+        # bounded argument summary, and no payload hash, pinned ids,
+        # or secret-shaped fields. Never approves or executes.
+        row = _resolve_approval(store, user_id, args)
+        effective = row.get("status")
+        if effective == "pending" and (row.get("expires_at") or 0) <= now:
+            effective = "expired"
+        result = {
+            "id": row["id"], "action": row["action"],
+            "status": effective,
+            "actionable": effective == "pending",
+            "created_at": row.get("created_at"),
+            "expires_at": row.get("expires_at"),
+            "used_at": row.get("used_at"),
+            "arguments": _approval_argument_summary(row.get("payload")),
+            "citation_scope": "owner_only",
+        }
+    elif tool == "brief.outbox":
+        # Delivery ledger metadata only: status/due/created/claimed,
+        # no ids and no brief content (none is stored). Local only;
+        # nothing is claimed, sent, or marked by this read.
+        rows = store.list_brief_outbox(user_id, 1000)
+        if args["status"] != "all":
+            rows = [r for r in rows if r.get("status") == args["status"]]
+        result = {
+            "items": [
+                {"status": r.get("status"),
+                 "due_at": r.get("due_at"),
+                 "created_at": r.get("created_at"),
+                 "claimed_at": r.get("claimed_at")}
+                for r in rows[:args["limit"]]
+            ],
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
+            "delivery": "local_outbox",
+            "external_delivery": False,
             "citation_scope": "owner_only",
         }
     elif tool == "audit.list":
