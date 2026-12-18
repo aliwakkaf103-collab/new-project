@@ -636,3 +636,68 @@ Per-chat consent exists as a fail-closed policy block, not a stored record.
 Group-visibility and identity isolation (CHAN-Z02) remain unproven until an
 explicitly approved test-bot batch. Instinct coordinates merges; activation
 remains gated on Ali's explicit approval.
+
+## Completed batch: durable WhatsApp consent preparation (store design, withdrawal evidence, template lifecycle)
+
+Deepens the disabled WhatsApp surface around durable consent — as a **design**,
+**evidence**, and **lifecycle** batch. Simulation only: no table is created, no
+row is written, no credential is read, no network is used, and no message is
+sent (`messages_sent: 0` everywhere).
+
+- **Owner/purpose-bound consent store design**
+  (`GET /api/channels/whatsapp/consent-design`): a future schema with two
+  tables — `whatsapp_consent` (current state per exact
+  owner/purpose/contact triple; CHECK-allowlisted `purpose` and `surface`;
+  `opted_in IN (0,1)`; synthetic contact labels, never phone numbers) and
+  `whatsapp_consent_event` (append-only before/after audit) — plus three
+  indexes led by `UNIQUE (owner_user_id, purpose, contact_label)` so consent
+  for one owner or purpose can never satisfy another. Invariants: owner +
+  purpose + contact required on every row, unknown values fail closed,
+  withdrawal updates only the exact triple and appends an event, opted-out
+  rows are retained as revocation evidence, suppression reads the same triple
+  before any send (CHAN-A06). The design is executable: `validate_consent_row`
+  rejects rows missing the triple, phone-shaped owners or labels, unknown
+  purpose/surface/fields, non-boolean `opted_in`, and non-finite/bool
+  timestamps. Migration v7→v8 is `designed_not_applied`; `implemented: false`,
+  `durable_records_written: 0`; blockers: owner approval (CHAN-A06), store
+  implementation + migration tested in its own batch, evidence re-run against
+  the real store, zero-spend review.
+- **Withdrawal propagation evidence**
+  (`GET /api/channels/whatsapp/withdrawal-evidence`): five deterministic
+  scenarios over synthetic consent and queues — (1) scoped triple suppression
+  suppresses exactly the two matching entries and keeps the four
+  cross-owner/cross-purpose/cross-contact entries with
+  `external_delivery: false`; (2) queue entry missing owner → `invalid_queue`;
+  (3) missing purpose → `invalid_queue`; (4) record missing contact label →
+  `invalid_contact_label`; (5) opted-in record → `invalid_consent`. All five
+  `passed` (`all_passed: true`), `fail_closed_incidents: 4`,
+  `messages_suppressed: 2`, `messages_remaining: 4`, byte-identical across
+  runs at a fixed clock.
+- **Template lifecycle**
+  (`GET /api/channels/whatsapp/template-lifecycle`,
+  `POST .../template-lifecycle/transition`): seven designed states
+  (`draft, validated, approval_pending, approved, active, paused, retired`)
+  with a transition map; **current states are measured**, not asserted — each
+  shipped template is run through local `validate_template` with shipped
+  sample variables and lands at `validated` (none approved, none active).
+  `active` is unreachable: `transition_template` refuses every `-> active`
+  with `activation_blocked` regardless of the approval flag; `approval_pending
+  -> approved` requires the explicit simulated approval flag and reports
+  `activated: false`; `retired` is terminal; illegal/no-op/unknown-state/
+  unknown-template transitions all fail closed. Every result is a simulated
+  label with `sending: false`, `messages_sent: 0`.
+
+Evidence (local Python 3.11 venv, `tests/test_rex_*.py` glob):
+- targeted `tests/test_rex_whatsapp_durable.py` + `tests/test_rex_whatsapp.py`: **17 passed / 0.87s** (6 new durable-consent regression tests + 11 existing WhatsApp tests unchanged);
+- Rex suite `tests/test_rex_*.py`: **282 passed / 33.62s** (276 at the previous batch + 6 new);
+- full repository `pytest -q`: **1669 passed, 10 skipped, 16 deselected, 0 failed / 125.65s** (1663 at the previous batch + 6);
+- ruff check clean, bandit on `rex/whatsapp_durable.py` clean, `py_compile` clean, `git diff --check` clean.
+
+Not done here (honest limits): no durable store is implemented or migrated —
+this is design plus fail-closed row validation, not a database; evidence runs
+against synthetic in-memory queues only and is not a delivery or audit-trail
+claim about a real store; lifecycle transitions are labels, never publication
+or sending; no credential or network is touched. The durable store
+implementation, migration, and re-run of this evidence against it remain
+explicit activation blockers (CHAN-A06). Instinct coordinates merges;
+activation remains gated on Ali's explicit approval.
