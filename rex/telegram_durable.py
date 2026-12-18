@@ -10,6 +10,7 @@ consent write.
 """
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from .telegram import TelegramPreparationError
@@ -19,6 +20,11 @@ TELEGRAM_CONSENT_MAX_ID_LENGTH = 100
 TELEGRAM_CONSENT_MAX_PENDING = 50
 TELEGRAM_CONSENT_MAX_EVENTS = 50
 TELEGRAM_DUPLICATE_EVENT_KINDS = ("opt_in", "stop")
+# Consent timestamps are Unix seconds.  The upper bound is 2100-01-01 UTC:
+# generous for a consent record, finite enough that NaN/infinity/absurd
+# future values can never be designed into a durable row.
+TELEGRAM_CONSENT_MIN_TIMESTAMP = 0.0
+TELEGRAM_CONSENT_MAX_TIMESTAMP = 4_102_444_800.0
 
 # Store design for the per-chat consent flow the command catalog already
 # documents (/start records intent, /stop revokes it — both "not stored"
@@ -60,25 +66,45 @@ _CONSENT_NON_ACTIONS = (
 )
 
 
+def _is_forbidden_id_character(ch: str) -> bool:
+    """Whitespace, controls, and invisible/format characters are not ids.
+
+    Beyond C0/DEL this rejects C1 controls, any Unicode whitespace anywhere
+    (including NBSP and other space separators), zero-width characters,
+    bidi controls/marks, word joiners, soft hyphen, and BOM — variants
+    that render like a clean id but would key a distinct consent/dedup row.
+    """
+    code = ord(ch)
+    if ch.isspace() or code < 32 or 127 <= code <= 159:
+        return True
+    if code in {0x00AD, 0x061C, 0x180E, 0xFEFF}:
+        return True
+    return (
+        0x200B <= code <= 0x200F
+        or 0x202A <= code <= 0x202E
+        or 0x2060 <= code <= 0x2064
+        or 0x2066 <= code <= 0x206F
+    )
+
+
 def _is_valid_id(value: Any) -> bool:
     """Single source of truth for identifier validity across this module.
 
-    An id must be a bounded, non-blank string with no leading/trailing
-    whitespace (so padded variants cannot process as distinct events or
-    poison the dedup set) and no control characters.
+    An id must be a bounded, non-empty string with no whitespace, control,
+    zero-width, or bidi/format characters anywhere, so padded or visually
+    confusable variants cannot process as distinct events or poison the
+    dedup set.
     """
     if not isinstance(value, str) or not 1 <= len(value) <= TELEGRAM_CONSENT_MAX_ID_LENGTH:
         return False
-    if not value.strip() or value != value.strip():
-        return False
-    return not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    return not any(_is_forbidden_id_character(ch) for ch in value)
 
 
 def _require_id(value: Any, field: str) -> str:
     if not _is_valid_id(value):
         raise TelegramPreparationError(
             f"{field} must be a bounded, whitespace-free, "
-            "control-character-free non-empty string"
+            "control-character-free, format-character-free non-empty string"
         )
     return value
 
@@ -86,7 +112,15 @@ def _require_id(value: Any, field: str) -> str:
 def _require_timestamp(now: Any) -> float:
     if isinstance(now, bool) or not isinstance(now, (int, float)):
         raise TelegramPreparationError("a valid timestamp is required")
-    return float(now)
+    try:
+        value = float(now)
+    except OverflowError:
+        raise TelegramPreparationError("a valid timestamp is required") from None
+    if not math.isfinite(value) or not (
+        TELEGRAM_CONSENT_MIN_TIMESTAMP <= value <= TELEGRAM_CONSENT_MAX_TIMESTAMP
+    ):
+        raise TelegramPreparationError("a valid timestamp is required")
+    return value
 
 
 def telegram_consent_design() -> dict[str, Any]:
@@ -160,16 +194,18 @@ def telegram_stop_propagation(
     _require_id(chat_id, "chat_id")
     _require_id(owner_user_id, "owner_user_id")
     _require_id(sender_user_id, "sender_user_id")
-    _require_timestamp(now)
+    revoked_at = _require_timestamp(now)
     if not isinstance(pending_message_ids, (list, tuple)):
         raise TelegramPreparationError("pending_message_ids must be a list")
     if len(pending_message_ids) > TELEGRAM_CONSENT_MAX_PENDING:
         raise TelegramPreparationError(
             f"at most {TELEGRAM_CONSENT_MAX_PENDING} pending messages may be suppressed"
         )
-    pending: list[str] = []
-    for raw in pending_message_ids:
-        pending.append(_require_id(raw, "pending_message_id"))
+    # A repeated pending id is one message: suppress (and count) it once,
+    # preserving first-seen order for deterministic evidence.
+    pending = list(dict.fromkeys(
+        _require_id(raw, "pending_message_id") for raw in pending_message_ids
+    ))
 
     if sender_user_id != owner_user_id:
         raise TelegramPreparationError(
@@ -182,7 +218,7 @@ def telegram_stop_propagation(
         {"step": "owner_binding_checked", "owner_user_id": owner_user_id,
          "sender_user_id": sender_user_id, "status": "matched"},
         {"step": "consent_revoked", "state_before": "opted_in",
-         "state_after": "opted_out", "revoked_at": float(now),
+         "state_after": "opted_out", "revoked_at": revoked_at,
          "store": "designed_not_applied", "durable_records_written": 0,
          "status": "simulated"},
         {"step": "pending_outbound_suppressed", "message_ids": pending,
@@ -255,7 +291,7 @@ def telegram_duplicate_guard(
                 "consent_write": 0,
                 "reason": (
                     "event_id must be a bounded, whitespace-free, "
-                    "control-character-free string"
+                    "control-character-free, format-character-free string"
                 ),
             })
             rejected_invalid += 1
@@ -375,6 +411,8 @@ def telegram_consent_evidence(now: float) -> dict[str, Any]:
 
 __all__ = [
     "TELEGRAM_CONSENT_DDL",
+    "TELEGRAM_CONSENT_MAX_TIMESTAMP",
+    "TELEGRAM_CONSENT_MIN_TIMESTAMP",
     "TELEGRAM_CONSENT_STATES",
     "TELEGRAM_DEDUP_DDL",
     "TELEGRAM_DUPLICATE_EVENT_KINDS",

@@ -1,3 +1,4 @@
+import math
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -86,6 +87,24 @@ def test_consent_row_validates_owner_binding_and_state():
         telegram_consent_row("synthetic-chat", "owner-1 ", "opted_in", now=NOW)
     with pytest.raises(TelegramPreparationError):
         telegram_consent_row("synthetic\u0001chat", "owner-1", "opted_in", now=NOW)
+    # C1 controls, internal whitespace, and invisible/format characters are
+    # confusable id variants, never distinct consent rows.
+    for bad_id in (
+        "synthetic\u0085chat",   # C1 control (NEL)
+        "synthetic\u009bchat",   # C1 control (CSI)
+        "synthetic chat",        # internal space
+        "synthetic\u00a0chat",   # NBSP
+        "synthetic\u200bchat",   # zero-width space
+        "synthetic\u202echat",   # bidi override
+        "synthetic\u2060chat",   # word joiner
+        "\ufeffsynthetic-chat",  # BOM
+    ):
+        with pytest.raises(TelegramPreparationError):
+            telegram_consent_row(bad_id, "owner-1", "opted_in", now=NOW)
+    # Timestamps must be finite, non-negative Unix seconds within bounds.
+    for bad_now in (math.nan, math.inf, -math.inf, -1, 4_102_444_801, 10**400):
+        with pytest.raises(TelegramPreparationError):
+            telegram_consent_row("synthetic-chat", "owner-1", "opted_in", now=bad_now)
 
 
 def test_stop_propagation_revokes_suppresses_and_sends_nothing():
@@ -141,6 +160,18 @@ def test_stop_propagation_revokes_suppresses_and_sends_nothing():
         == stop
     )
 
+    # A repeated pending id is one message, suppressed and counted once.
+    deduped = telegram_stop_propagation(
+        chat_id="synthetic-chat",
+        owner_user_id="owner-1",
+        sender_user_id="owner-1",
+        pending_message_ids=["synthetic-msg-1", "synthetic-msg-2", "synthetic-msg-1"],
+        now=NOW,
+    )
+    assert deduped["messages_suppressed"] == 2
+    assert deduped["steps"][3]["message_ids"] == ["synthetic-msg-1", "synthetic-msg-2"]
+    assert deduped["steps"][3]["suppressed"] == 2
+
     # Owner-bound revocation: a non-owner sender fails closed.
     with pytest.raises(TelegramPreparationError) as mismatch:
         telegram_stop_propagation(
@@ -187,6 +218,18 @@ def test_stop_propagation_revokes_suppresses_and_sends_nothing():
             chat_id="synthetic-chat", owner_user_id="owner-1",
             sender_user_id="owner-1", now="now",
         )
+    with pytest.raises(TelegramPreparationError):
+        telegram_stop_propagation(
+            chat_id="synthetic-chat", owner_user_id="owner-1",
+            sender_user_id="owner-1",
+            pending_message_ids=["synthetic\u202emsg"], now=NOW,
+        )
+    for bad_now in (math.nan, math.inf, -1):
+        with pytest.raises(TelegramPreparationError):
+            telegram_stop_propagation(
+                chat_id="synthetic-chat", owner_user_id="owner-1",
+                sender_user_id="owner-1", now=bad_now,
+            )
 
 
 def test_duplicate_guard_skips_replays_and_never_double_writes():
@@ -304,7 +347,10 @@ def test_duplicate_guard_does_not_echo_invalid_kind_when_id_is_rejected_first():
         "kind": None,
         "action": "rejected_invalid",
         "consent_write": 0,
-        "reason": "event_id must be a bounded, whitespace-free, control-character-free string",
+        "reason": (
+            "event_id must be a bounded, whitespace-free, "
+            "control-character-free, format-character-free string"
+        ),
     }]
 
 
@@ -373,6 +419,22 @@ def test_duplicate_guard_rejects_invalid_event_identifiers():
     assert mixed["processed"] == 0
     assert mixed["rejected_invalid"] == 2
     assert mixed["consent_writes_designed"] == 0
+    # Visually confusable variants never process or poison the dedup set.
+    confusable = telegram_duplicate_guard(
+        owner_user_id="owner-1",
+        events=[
+            {"event_id": "synthetic\u0085u9", "kind": "opt_in"},
+            {"event_id": "synthetic\u200bu9", "kind": "opt_in"},
+            {"event_id": "synthetic\u202eu9", "kind": "opt_in"},
+            {"event_id": "synthetic u9", "kind": "opt_in"},
+            {"event_id": "synthetic-u9", "kind": "opt_in"},
+            {"event_id": "synthetic-u9", "kind": "opt_in"},
+        ],
+    )
+    assert confusable["processed"] == 1
+    assert confusable["skipped_duplicates"] == 1
+    assert confusable["rejected_invalid"] == 4
+    assert confusable["consent_writes_designed"] == 1
 
 
 def test_consent_evidence_is_complete_and_deterministic():
