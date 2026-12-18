@@ -310,6 +310,17 @@ class Store:
                     completed_at REAL
                 );
                 CREATE INDEX IF NOT EXISTS goals_user ON goals(user_id, status, updated_at);
+                CREATE TABLE IF NOT EXISTS goal_history(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    goal_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    before_snapshot TEXT,
+                    after_snapshot TEXT,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS goal_history_goal
+                    ON goal_history(user_id, goal_id, id);
                 CREATE TABLE IF NOT EXISTS approvals(
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1089,6 +1100,33 @@ class Store:
             result.append(item)
         return result
 
+    def list_goal_history(self, user_id: str, goal_id: str) -> list[dict[str, Any]]:
+        """Owner-scoped goal provenance rows, chronological.
+
+        Fails closed when the goal has no history for this user, so a
+        foreign or invented goal id can never read another owner's
+        history. Snapshots are decoded dicts or None.
+        """
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM goal_history WHERE user_id=? AND goal_id=? ORDER BY id",
+                (user_id, goal_id),
+            ).fetchall()
+        if not rows:
+            raise StoreError("goal history not found")
+        result = []
+        for row in rows:
+            item = dict(row)
+            for field in ("before_snapshot", "after_snapshot"):
+                raw = item.get(field)
+                if isinstance(raw, str):
+                    try:
+                        item[field] = json.loads(raw)
+                    except (ValueError, TypeError):
+                        item[field] = None
+            result.append(item)
+        return result
+
     def peek_memory_undo(
         self, user_id: str, key: str
     ) -> dict[str, Any] | None:
@@ -1398,6 +1436,31 @@ class Store:
             (
                 user_id,
                 task_id,
+                action,
+                canonical_json(before) if before is not None else None,
+                canonical_json(after) if after is not None else None,
+                now,
+            ),
+        )
+
+    def _record_goal_history(
+        self,
+        user_id: str,
+        goal_id: str,
+        action: str,
+        before: dict[str, Any] | None,
+        after: dict[str, Any] | None,
+        now: float,
+    ) -> None:
+        self.db.execute(
+            """
+            INSERT INTO goal_history(
+                user_id,goal_id,action,before_snapshot,after_snapshot,created_at
+            ) VALUES(?,?,?,?,?,?)
+            """,
+            (
+                user_id,
+                goal_id,
                 action,
                 canonical_json(before) if before is not None else None,
                 canonical_json(after) if after is not None else None,
@@ -3618,6 +3681,9 @@ class Store:
             row = self.db.execute(
                 "SELECT * FROM goals WHERE id=? AND user_id=?", (goal_id, user_id)
             ).fetchone()
+            self._record_goal_history(
+                user_id, goal_id, "created", None, self._goal_dict(row), now
+            )
         return self._goal_dict(row) or {}
 
     def get_goal(self, user_id: str, goal_id: str) -> dict[str, Any] | None:
@@ -3690,6 +3756,17 @@ class Store:
             row = self.db.execute(
                 "SELECT * FROM goals WHERE id=? AND user_id=?", (goal_id, user_id)
             ).fetchone()
+            if status == "completed" and current["status"] != "completed":
+                action = "completed"
+            elif status == "archived" and current["status"] != "archived":
+                action = "archived"
+            elif status == "active" and current["status"] != "active":
+                action = "reopened"
+            else:
+                action = "updated"
+            self._record_goal_history(
+                user_id, goal_id, action, current, self._goal_dict(row), now
+            )
         return self._goal_dict(row) or {}
 
     def complete_goal(
@@ -3703,9 +3780,13 @@ class Store:
     def delete_goal(self, user_id: str, goal_id: str, now: float | None = None) -> bool:
         now = time.time() if now is None else now
         with self.lock, self.db:
+            before = self.get_goal(user_id, goal_id)
             cur = self.db.execute("DELETE FROM goals WHERE id=? AND user_id=?", (goal_id, user_id))
             if cur.rowcount:
                 self._audit_locked(user_id, "goal.deleted", {"goal_id": goal_id}, now)
+                self._record_goal_history(
+                    user_id, goal_id, "deleted", before, None, now
+                )
             return bool(cur.rowcount)
 
     # ---- scheduled local personal briefs -----------------------------------
@@ -4241,6 +4322,26 @@ class Store:
             {key: row[key] for key in notification_fields}
             for row in self.list_notifications(user_id)
         ]
+        with self.lock:
+            goal_history_rows = self.db.execute(
+                """
+                SELECT goal_id,action,before_snapshot,after_snapshot,created_at
+                FROM goal_history WHERE user_id=? ORDER BY id
+                """,
+                (user_id,),
+            ).fetchall()
+        goal_history = [
+            {
+                "goal_id": row["goal_id"],
+                "action": row["action"],
+                "before_snapshot": json.loads(row["before_snapshot"])
+                if row["before_snapshot"] else None,
+                "after_snapshot": json.loads(row["after_snapshot"])
+                if row["after_snapshot"] else None,
+                "created_at": row["created_at"],
+            }
+            for row in goal_history_rows
+        ]
         goals = [
             {
                 "id": row["id"],
@@ -4296,6 +4397,7 @@ class Store:
             "notifications": notifications,
             "files": files,
             "goals": goals,
+            "goal_history": goal_history,
             "notification_preferences": {
                 key: preferences[key]
                 for key in (
@@ -4335,7 +4437,7 @@ class Store:
             name: data.get(name, [])
             for name in (
                 "memories", "memory_history", "memory_derivatives", "tasks", "task_history",
-                "approvals", "long_tasks", "notifications", "files", "goals",
+                "approvals", "long_tasks", "notifications", "files", "goals", "goal_history",
                 "conversation_turns", "brief_outbox"
             )
         }
@@ -4360,6 +4462,9 @@ class Store:
         ]
         files = [self._validate_backup_file(item) for item in sections["files"]]
         goals = [self._validate_backup_goal(item) for item in sections["goals"]]
+        goal_histories = [
+            self._validate_backup_goal_history(item) for item in sections["goal_history"]
+        ]
         conversation_turns = [
             self._validate_backup_conversation_turn(item) for item in sections["conversation_turns"]
         ]
@@ -4399,6 +4504,7 @@ class Store:
             self.db.execute("DELETE FROM approvals WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM long_tasks WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM files WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM goal_history WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM goals WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM conversation_turns WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM conversation_preferences WHERE user_id=?", (user_id,))
@@ -4792,7 +4898,11 @@ class Store:
                         item["size_bytes"], item["sha256"], "safe", canonical_json(item["overview"]),
                     ),
                 )
+            goal_id_map: dict[str, str] = {}
             for item in goals:
+                new_goal_id = _new_id()
+                if item.get("id"):
+                    goal_id_map[item["id"]] = new_goal_id
                 self.db.execute(
                     """
                     INSERT INTO goals(
@@ -4801,9 +4911,36 @@ class Store:
                     ) VALUES(?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
-                        _new_id(), user_id, item["title"], item["description"], item["target_at"],
+                        new_goal_id, user_id, item["title"], item["description"], item["target_at"],
                         item["status"], item["progress"], item["created_at"], item["updated_at"],
                         item["completed_at"],
+                    ),
+                )
+            for item in goal_histories:
+                mapped_goal_id = goal_id_map.get(item["goal_id"], item["goal_id"])
+
+                def _remap_goal_snapshot(snapshot):
+                    if not isinstance(snapshot, dict):
+                        return snapshot
+                    remapped = dict(snapshot)
+                    if remapped.get("id") in goal_id_map:
+                        remapped["id"] = goal_id_map[remapped["id"]]
+                    remapped["user_id"] = user_id
+                    return remapped
+
+                before = _remap_goal_snapshot(item["before_snapshot"])
+                after = _remap_goal_snapshot(item["after_snapshot"])
+                self.db.execute(
+                    """
+                    INSERT INTO goal_history(
+                        user_id,goal_id,action,before_snapshot,after_snapshot,created_at
+                    ) VALUES(?,?,?,?,?,?)
+                    """,
+                    (
+                        user_id, mapped_goal_id, item["action"],
+                        canonical_json(before) if before is not None else None,
+                        canonical_json(after) if after is not None else None,
+                        item["created_at"],
                     ),
                 )
             counts = {
@@ -5164,6 +5301,39 @@ class Store:
             "created_at": cls._number(item, "created_at"),
             "updated_at": cls._number(item, "updated_at"),
         }
+
+    @classmethod
+    def _validate_backup_goal_history(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid goal history backup")
+        action = item.get("action")
+        if action not in {"created", "updated", "completed", "archived", "reopened", "deleted"}:
+            raise StoreError("invalid goal history action")
+        return {
+            "goal_id": cls._text(item, "goal_id", 180),
+            "action": action,
+            "before_snapshot": cls._validate_backup_goal_snapshot(item.get("before_snapshot")),
+            "after_snapshot": cls._validate_backup_goal_snapshot(item.get("after_snapshot")),
+            "created_at": cls._number(item, "created_at"),
+        }
+
+    @classmethod
+    def _validate_backup_goal_snapshot(cls, item: Any) -> dict[str, Any] | None:
+        if item is None:
+            return None
+        if not isinstance(item, dict):
+            raise StoreError("invalid goal snapshot")
+        # Validate the goal fields without normalizing the snapshot away.
+        cls._goal_values(
+            item.get("title"), item.get("description", ""), item.get("target_at"),
+            item.get("status"), item.get("progress"), item.get("completed_at"),
+        )
+        goal_id = item.get("id")
+        if goal_id is not None and (
+            not isinstance(goal_id, str) or not goal_id or len(goal_id) > 180
+        ):
+            raise StoreError("invalid goal snapshot id")
+        return item
 
     @classmethod
     def _validate_backup_brief_schedule(cls, item: Any) -> dict[str, Any]:
