@@ -27,7 +27,7 @@ READ_ONLY_TOOLS = {
     "task.list", "goal.list", "brief.local", "notification.list",
     "memory.list", "file.list", "approval.list", "longtask.list",
     "brief.schedule", "occurrence.list", "notification.preferences",
-    "conversation.preferences",
+    "conversation.preferences", "memory.history",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -103,6 +103,10 @@ TOOL_DEFINITIONS = {
     "conversation.preferences": {
         "title": "عرض تفضيلات سياق المحادثة المحلية", "kind": "read",
         "description": "عرض حالة حفظ سياق المحادثة المحلي للمستخدم فقط (مفعّل/حد الرسائل/عدد المحفوظ) دون نص أي رسالة.",
+    },
+    "memory.history": {
+        "title": "عرض تاريخ ذاكرة محلية", "kind": "read",
+        "description": "عرض أحدث أحداث ذاكرة مملوكة واحدة بمفتاحها الدقيق (إجراء ووقت وقيم قبل/بعد مقصوصة ومصدر)، بحد أقصى محدود ودون معرّفات داخلية؛ قراءة فقط لا تصحّح ولا تحذف.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -417,6 +421,16 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             query = _string(query, "query", 200)
         limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
         return {"status": status, "query": query, "limit": limit}
+    if tool == "memory.history":
+        # Read-only provenance: exact owned key + bounded limit only.
+        # The model can never name another user, widen the projection,
+        # or turn a history read into a correction/deletion.
+        if not set(arguments) <= {"key", "limit"} or "key" not in arguments:
+            raise ToolError("memory.history needs key and optional limit only")
+        return {
+            "key": _string(arguments.get("key"), "key", 120),
+            "limit": _integer(arguments.get("limit", 20), "limit", 1, 20),
+        }
     if tool in {"brief.local", "brief.schedule", "notification.preferences",
                 "conversation.preferences"}:
         if arguments:
@@ -1350,6 +1364,45 @@ def execute_local_tool(
                 }
                 for r in rows[:args["limit"]]
             ],
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
+            "citation_scope": "owner_only",
+        }
+    elif tool == "memory.history":
+        # Latest bounded slice, presented chronologically. Values are
+        # previews (500 chars) so a long value can never blow the
+        # result bound; internal history ids / source turns stay out.
+        # list_memory_history is owner-scoped and fails closed when
+        # the key has no history for this user.
+        rows = store.list_memory_history(user_id, args["key"])
+        def _preview(snapshot):
+            if not isinstance(snapshot, dict):
+                return None, False
+            value = snapshot.get("value")
+            if not isinstance(value, str):
+                return None, False
+            return value[:500], len(value) > 500
+        items = []
+        for r in rows[-args["limit"]:]:
+            before, before_cut = _preview(r.get("before_snapshot"))
+            after, after_cut = _preview(r.get("after_snapshot"))
+            snap = r.get("after_snapshot") or r.get("before_snapshot") or {}
+            items.append({
+                "action": r.get("action"),
+                "created_at": r.get("created_at"),
+                "undone_at": r.get("undone_at"),
+                "before_value": before,
+                "after_value": after,
+                "values_truncated": before_cut or after_cut,
+                "revision": snap.get("revision") if isinstance(snap, dict) else None,
+                "source": snap.get("source") if isinstance(snap, dict) else None,
+                "origin": snap.get("origin") if isinstance(snap, dict) else None,
+                "category": snap.get("category") if isinstance(snap, dict) else None,
+                "review_reason": snap.get("review_reason") if isinstance(snap, dict) else None,
+            })
+        result = {
+            "key": args["key"],
+            "items": items,
             "total": len(rows),
             "truncated": len(rows) > args["limit"],
             "citation_scope": "owner_only",
