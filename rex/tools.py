@@ -26,6 +26,7 @@ READ_ONLY_TOOLS = {
     "memory.search", "file.search", "reminder.parse",
     "task.list", "goal.list", "brief.local", "notification.list",
     "memory.list", "file.list", "approval.list", "longtask.list",
+    "brief.schedule",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -36,7 +37,7 @@ WRITE_TOOLS = {
     "memory.remember", "memory.forget", "memory.undo",
     "notification.snooze", "notification.read",
     "longtask.create", "longtask.pause", "longtask.resume",
-    "longtask.cancel",
+    "longtask.cancel", "brief.schedule.set",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -82,6 +83,10 @@ TOOL_DEFINITIONS = {
     "longtask.list": {
         "title": "عرض المهام الطويلة المحلية", "kind": "read",
         "description": "عرض مهام المستخدم الطويلة المملوكة فقط (عنوان وحالة وتقدّم)، دون نص الخطوات.",
+    },
+    "brief.schedule": {
+        "title": "عرض جدولة الموجز المحلي", "kind": "read",
+        "description": "عرض جدولة موجز المستخدم المحلي فقط (مفعّلة/الفاصل/الموعد التالي)؛ لا إرسال خارجي.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -179,7 +184,16 @@ TOOL_DEFINITIONS = {
         "title": "إلغاء مهمة طويلة", "kind": "write",
         "description": "إلغاء مهمة طويلة غير منجزة ومملوكة بعد موافقة تطابق الحمولة تماماً؛ لا حذف.",
     },
+    "brief.schedule.set": {
+        "title": "ضبط جدولة الموجز المحلي", "kind": "write",
+        "description": "تفعيل أو إيقاف جدولة الموجز المحلي بفاصل محدود كما ذكره المستخدم بعد موافقة تطابق الحمولة تماماً؛ الموجز محلي ولا يُرسل خارجيًا.",
+    },
 }
+
+# Bounded brief intervals the model may propose (minutes): half-hourly
+# to weekly. Any other interval is rejected, never rounded into an
+# invented schedule (same discipline as notification.snooze options).
+BRIEF_INTERVAL_OPTIONS = (30, 60, 180, 360, 720, 1440, 10080)
 
 
 class ToolError(StoreError):
@@ -355,10 +369,32 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             query = _string(query, "query", 200)
         limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
         return {"status": status, "query": query, "limit": limit}
-    if tool == "brief.local":
+    if tool in {"brief.local", "brief.schedule"}:
         if arguments:
-            raise ToolError("brief.local takes no arguments")
+            raise ToolError(f"{tool} takes no arguments")
         return {}
+    if tool == "brief.schedule.set":
+        # Proposal form is {enabled} plus an optional interval the user
+        # stated; local review pins the exact interval (the current one
+        # when unstated) into the approval payload, and that normalized
+        # form is re-validated here at execution. The model can never
+        # name next_at, a user, or an unbounded interval.
+        if not {"enabled"} <= set(arguments) <= {"enabled", "interval_minutes"}:
+            raise ToolError(
+                "brief.schedule.set needs enabled and optional interval_minutes")
+        enabled = arguments.get("enabled")
+        if not isinstance(enabled, bool):
+            raise ToolError("brief.schedule.set enabled must be a boolean")
+        result = {"enabled": enabled}
+        if "interval_minutes" in arguments:
+            interval = arguments.get("interval_minutes")
+            if not isinstance(interval, int) or isinstance(interval, bool) \
+                    or interval not in BRIEF_INTERVAL_OPTIONS:
+                raise ToolError(
+                    "brief.schedule.set interval_minutes must be one of "
+                    + "/".join(str(o) for o in BRIEF_INTERVAL_OPTIONS))
+            result["interval_minutes"] = interval
+        return result
     if tool == "task.create":
         allowed = {
             "title", "due_at", "repeat_minutes", "recurrence", "timezone",
@@ -975,6 +1011,17 @@ def execute_local_tool(
             "live": False,
             "external_delivery": False,
         }
+    elif tool == "brief.schedule":
+        schedule = store.get_brief_schedule(user_id)
+        result = {
+            "enabled": bool(schedule.get("enabled")),
+            "interval_minutes": schedule.get("interval_minutes"),
+            "next_at": schedule.get("next_at"),
+            "updated_at": schedule.get("updated_at"),
+            "citation_scope": "owner_only",
+            "live": False,
+            "external_delivery": False,
+        }
     elif tool == "notification.list":
         rows = store.list_notifications(user_id)
         if args["status"] != "all":
@@ -1341,6 +1388,43 @@ def execute_local_tool(
             "value": memory.get("value"),
             "undone": True,
         }
+    elif tool == "brief.schedule.set":
+        # Execution requires the review-pinned form (exact interval);
+        # a bare {enabled} proposal can never guess the interval.
+        if "interval_minutes" not in args:
+            raise ToolError(
+                "brief.schedule.set needs a review-pinned interval_minutes",
+                "no_change")
+        current = store.get_brief_schedule(user_id)
+        if bool(current.get("enabled")) == args["enabled"] and \
+                current.get("interval_minutes") == args["interval_minutes"]:
+            raise ToolError("brief.schedule.set changes nothing", "no_change")
+        if args["enabled"]:
+            # First brief lands one interval after enabling, never
+            # immediately; shortening the interval while enabled may
+            # pull next_at earlier but never into the past.
+            horizon = now + args["interval_minutes"] * 60
+            existing_next = current.get("next_at")
+            if current.get("enabled") and isinstance(
+                    existing_next, (int, float)) and existing_next > now:
+                next_at = min(float(existing_next), horizon)
+            else:
+                next_at = horizon
+        else:
+            next_at = current.get("next_at")
+        updated = store.set_brief_schedule(
+            user_id, args["enabled"], args["interval_minutes"],
+            next_at=next_at, now=now,
+            _manage_transaction=manage_transaction,
+        )
+        result = {
+            "enabled": bool(updated.get("enabled")),
+            "interval_minutes": updated.get("interval_minutes"),
+            "next_at": updated.get("next_at"),
+            "updated_at": updated.get("updated_at"),
+            "live": False,
+            "external_delivery": False,
+        }
     elif tool == "memory.correct":
         # patch_memory fails closed when the key does not exist, so a
         # correction can never silently create a new memory; prior value
@@ -1365,7 +1449,8 @@ def execute_local_tool(
 
 
 __all__ = [
-    "OPEN_TASK_STATUSES", "READ_ONLY_TOOLS", "TOOL_DEFINITIONS",
+    "BRIEF_INTERVAL_OPTIONS", "OPEN_TASK_STATUSES", "READ_ONLY_TOOLS",
+    "TOOL_DEFINITIONS",
     "WRITE_TOOLS", "ToolError", "execute_local_tool", "normalize_tool_call",
     "resolve_active_goal", "resolve_archivable_goal",
     "resolve_cancellable_longtask", "resolve_open_task",

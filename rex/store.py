@@ -3671,7 +3671,11 @@ class Store:
     def set_brief_schedule(
         self, user_id: str, enabled: bool, interval_minutes: int = DEFAULT_BRIEF_INTERVAL,
         next_at: float | None = None, now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
+        # _manage_transaction=False lets an approval executor change the
+        # schedule inside the approval-consumption transaction, so the
+        # card and the change commit or roll back together.
         now = float(time.time() if now is None else now)
         if not isinstance(enabled, bool) or isinstance(interval_minutes, bool) or not isinstance(interval_minutes, int) or not 1 <= interval_minutes <= MAX_REPEAT_MINUTES:
             raise StoreError("invalid brief schedule")
@@ -3684,7 +3688,8 @@ class Store:
         if isinstance(next_at, bool) or not isinstance(next_at, (int, float)) or not math.isfinite(next_at):
             raise StoreError("invalid brief schedule time")
         next_at = float(next_at)
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             self.db.execute(
                 """
                 INSERT INTO brief_schedules(user_id,enabled,interval_minutes,next_at,updated_at)

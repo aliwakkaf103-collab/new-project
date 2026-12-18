@@ -598,6 +598,30 @@ class RexService:
                 + str(normalized["key"])]
             normalized = {"key": normalized["key"],
                           "history_id": peek["history_id"]}
+        if tool == "brief.schedule.set":
+            # Pin the exact interval into the approval payload (the
+            # current one when the user did not state a new interval)
+            # and reject a no-op visibly instead of a dead card. The
+            # current state goes into findings so the card shows what
+            # will actually change; delivery stays local-only.
+            try:
+                current = self.store.get_brief_schedule(user_id)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            interval = normalized.get(
+                "interval_minutes", current.get("interval_minutes"))
+            if bool(current.get("enabled")) == normalized["enabled"] and \
+                    current.get("interval_minutes") == interval:
+                item["review"]["findings"] = findings + [
+                    "brief.schedule.set changes nothing"]
+                return item, None
+            findings = findings + [
+                "brief.schedule.set current enabled="
+                + str(bool(current.get("enabled")))
+                + f" interval_minutes={current.get('interval_minutes')}"]
+            normalized = {"enabled": normalized["enabled"],
+                          "interval_minutes": interval}
         requires_approval = tool in WRITE_TOOLS
         item.update({
             "arguments": normalized,
