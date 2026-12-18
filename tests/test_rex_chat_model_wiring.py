@@ -97,3 +97,15 @@ def test_rate_limited_degrades_to_local():
     out = service.chat("u1", "شو الأخبار؟")
     assert out["mode"] == "local_mock" and out["live"] is False
     assert out["degradation_reason"] == "rate_limited_429"
+
+
+def test_goal_create_proposal_becomes_approval_card():
+    store = StubStore()
+    proposal = ToolProposal(
+        tool="goal.create", arguments={"title": "تعلم إنكليزي"},
+        reason_ar="هدف جديد", requires_approval=True)
+    service = RexService(store, clock=lambda: 1000.0,
+                         brain=live_brain(proposals=[proposal]))
+    out = service.chat("u1", "هدفي أتعلم إنكليزي")
+    assert out["approval_cards"][0]["executed"] is False
+    assert store.approvals[0]["action"] == "local_tool:goal.create"

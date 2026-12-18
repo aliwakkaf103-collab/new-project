@@ -295,13 +295,23 @@ def _groq_transport(endpoint: str, headers: dict, payload: dict,
         headers=headers,
         method="POST",
     )
+    # Never follow redirects with the credential header attached, and cap
+    # the response size: the endpoint is allowlisted, a redirect is not.
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            body = json.loads(response.read().decode("utf-8") or "{}")
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read(1_048_577)
+            if len(raw) > 1_048_576:
+                return 502, {}, {}
+            body = json.loads(raw.decode("utf-8") or "{}")
             return response.status, dict(response.headers), body
     except urllib.error.HTTPError as error:
         try:
-            body = json.loads(error.read().decode("utf-8") or "{}")
+            body = json.loads(error.read(65_536).decode("utf-8") or "{}")
         except (ValueError, UnicodeDecodeError):
             body = {}
         return error.code, dict(error.headers or {}), body
@@ -364,7 +374,7 @@ class RexService:
                     "approval_required": True,
                     "executed": False,
                 }
-                if proposal.tool in {"task.create", "goal.complete"}:
+                if proposal.requires_approval:
                     approval = self.store.create_approval(
                         user_id,
                         f"local_tool:{proposal.tool}",
