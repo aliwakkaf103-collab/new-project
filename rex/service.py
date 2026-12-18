@@ -335,6 +335,90 @@ class RexService:
                     env, "REX_GROQ_ZERO_RETENTION_CONFIRMED"),
             )
 
+    def _review_model_proposal(
+        self, user_id: str, proposal: Any, now: float
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Gate one model proposal through local review before any approval.
+
+        The model's own ``requires_approval`` flag is never trusted: the
+        local tool catalog decides.  Arguments are normalized by the same
+        validator the tool endpoint uses, so an approval created here can
+        actually match and execute later; proposals for tools with no
+        local executor, or with invalid arguments, are rejected visibly
+        instead of becoming dead approval cards.  When the specialist
+        helpers are present (``rex.specialists``), their mutual-veto
+        review runs first and its normalized arguments are used.
+        Imports are lazy because ``rex.tools`` imports this module.
+        """
+        tool = getattr(proposal, "tool", None)
+        arguments = getattr(proposal, "arguments", None)
+        item: dict[str, Any] = {
+            "tool": tool,
+            "arguments": arguments,
+            "reason_ar": getattr(proposal, "reason_ar", ""),
+            "requires_approval": False,
+            "executable_by_model": False,
+            "status": "rejected_local_review",
+            "review": {"approved": False, "findings": []},
+        }
+        try:
+            from .tools import WRITE_TOOLS, normalize_tool_call
+        except Exception:  # fail closed: no local review, no approval
+            item["review"]["findings"] = ["local tool review unavailable"]
+            return item, None
+        normalized: dict[str, Any] | None = None
+        findings: list[str] = []
+        try:
+            from .specialists import review_local_proposal
+        except ImportError:
+            review_local_proposal = None  # type: ignore[assignment]
+        if review_local_proposal is not None:
+            try:
+                review = review_local_proposal(tool, arguments, now)
+            except Exception as exc:  # a broken reviewer vetoes, never passes
+                item["review"]["findings"] = [f"specialist review failed: {exc}"[:200]]
+                return item, None
+            findings = [str(f)[:200] for f in review.get("findings", [])]
+            if not review.get("review_approved"):
+                item["review"]["findings"] = findings or ["specialist veto"]
+                return item, None
+            normalized = (review.get("normalized") or {}).get("arguments")
+            if not isinstance(normalized, dict):
+                item["review"]["findings"] = findings + [
+                    "specialist approval without normalized arguments"]
+                return item, None
+        else:
+            try:
+                _tool, normalized = normalize_tool_call(tool, arguments, now)
+            except Exception as exc:
+                item["review"]["findings"] = [str(exc)[:200]]
+                return item, None
+            findings = ["local tool argument validation passed"]
+        requires_approval = tool in WRITE_TOOLS
+        item.update({
+            "arguments": normalized,
+            "requires_approval": requires_approval,
+            "status": "pending_approval" if requires_approval else "read_only",
+            "review": {"approved": True, "findings": findings},
+        })
+        if not requires_approval:
+            return item, None
+        approval = self.store.create_approval(
+            user_id,
+            f"local_tool:{tool}",
+            {"tool": tool, "arguments": normalized},
+            now,
+        )
+        card = {
+            "tool": tool,
+            "arguments": normalized,
+            "reason_ar": item["reason_ar"],
+            "approval_required": True,
+            "executed": False,
+            "approval": approval,
+        }
+        return item, card
+
     def _model_fallback(self, user_id: str, text: str, now: float) -> dict[str, Any]:
         """Free-model path for non-command chat; honest local degradation."""
         local_text = (
@@ -358,30 +442,9 @@ class RexService:
         proposals: list[dict[str, Any]] = []
         approval_cards: list[dict[str, Any]] = []
         for proposal in getattr(result, "proposals", []) or []:
-            item = {
-                "tool": proposal.tool,
-                "arguments": proposal.arguments,
-                "reason_ar": proposal.reason_ar,
-                "requires_approval": bool(proposal.requires_approval),
-                "executable_by_model": False,
-            }
+            item, card = self._review_model_proposal(user_id, proposal, now)
             proposals.append(item)
-            if proposal.requires_approval:
-                card: dict[str, Any] = {
-                    "tool": proposal.tool,
-                    "arguments": proposal.arguments,
-                    "reason_ar": proposal.reason_ar,
-                    "approval_required": True,
-                    "executed": False,
-                }
-                if proposal.requires_approval:
-                    approval = self.store.create_approval(
-                        user_id,
-                        f"local_tool:{proposal.tool}",
-                        {"tool": proposal.tool, "arguments": proposal.arguments},
-                        now,
-                    )
-                    card["approval"] = approval
+            if card is not None:
                 approval_cards.append(card)
         return {
             "text": result.text,
