@@ -24,7 +24,7 @@ from .store import (
 READ_ONLY_TOOLS = {
     "memory.search", "file.search", "reminder.parse",
     "task.list", "goal.list", "brief.local", "notification.list",
-    "memory.list", "file.list",
+    "memory.list", "file.list", "approval.list", "longtask.list",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -71,6 +71,14 @@ TOOL_DEFINITIONS = {
     "file.list": {
         "title": "عرض الملفات المحلية", "kind": "read",
         "description": "عرض ملفات المستخدم المملوكة فقط (اسم ونوع وحجم)، دون محتوى أو بصمات داخلية.",
+    },
+    "approval.list": {
+        "title": "عرض طلبات الموافقة المحلية", "kind": "read",
+        "description": "عرض طلبات موافقة المستخدم المملوكة فقط (إجراء وحالة وانتهاء)، دون حمولة أو بصمة؛ لا موافقة ولا رفض من النموذج.",
+    },
+    "longtask.list": {
+        "title": "عرض المهام الطويلة المحلية", "kind": "read",
+        "description": "عرض مهام المستخدم الطويلة المملوكة فقط (عنوان وحالة وتقدّم)، دون نص الخطوات.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -281,6 +289,27 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             query = _string(query, "query", 200)
         limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
         return {"query": query, "limit": limit}
+    if tool in {"approval.list", "longtask.list"}:
+        # Read-only listing: status word + optional query + bounded
+        # limit only. The model can never name another user, approve or
+        # reject anything, or pull approval payloads / step text.
+        allowed_statuses = (
+            {"pending", "approved", "used", "expired", "invalidated", "all"}
+            if tool == "approval.list"
+            else {"pending", "running", "paused", "interrupted",
+                  "completed", "cancelled", "all"}
+        )
+        if not set(arguments) <= {"status", "query", "limit"}:
+            raise ToolError(f"invalid {tool} arguments")
+        status = arguments.get(
+            "status", "pending" if tool == "approval.list" else "all")
+        if status not in allowed_statuses:
+            raise ToolError(f"invalid {tool} status")
+        query = arguments.get("query")
+        if query is not None:
+            query = _string(query, "query", 200)
+        limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
+        return {"status": status, "query": query, "limit": limit}
     if tool == "brief.local":
         if arguments:
             raise ToolError("brief.local takes no arguments")
@@ -830,6 +859,60 @@ def execute_local_tool(
                     "size_bytes": r.get("size_bytes"),
                     "created_at": r.get("created_at"),
                     "safety_status": r.get("safety_status"),
+                }
+                for r in rows[:args["limit"]]
+            ],
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
+            "citation_scope": "owner_only",
+        }
+    elif tool == "approval.list":
+        # Effective status: a pending card past its expiry is expired,
+        # never presented as still actionable. Payload and payload_hash
+        # stay out of the projection entirely.
+        rows = []
+        for r in store.list_approvals(user_id):
+            effective = r.get("status")
+            if effective == "pending" and (r.get("expires_at") or 0) <= now:
+                effective = "expired"
+            rows.append({**r, "_effective": effective})
+        if args["status"] != "all":
+            rows = [r for r in rows if r["_effective"] == args["status"]]
+        if args["query"]:
+            wanted = normalise_text(args["query"])
+            rows = [r for r in rows
+                    if wanted in normalise_text(r.get("action", ""))]
+        result = {
+            "items": [
+                {
+                    "id": r["id"], "action": r["action"],
+                    "status": r["_effective"],
+                    "created_at": r.get("created_at"),
+                    "expires_at": r.get("expires_at"),
+                }
+                for r in rows[:args["limit"]]
+            ],
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
+            "citation_scope": "owner_only",
+        }
+    elif tool == "longtask.list":
+        rows = store.list_long_tasks(user_id)
+        if args["status"] != "all":
+            rows = [r for r in rows if r.get("status") == args["status"]]
+        if args["query"]:
+            wanted = normalise_text(args["query"])
+            rows = [r for r in rows
+                    if wanted in normalise_text(r.get("title", ""))]
+        result = {
+            "items": [
+                {
+                    "id": r["id"], "title": r["title"],
+                    "status": r["status"],
+                    "current_step": r.get("current_step", 0),
+                    "total_steps": r.get("total_steps", 0),
+                    "progress": r.get("progress", 0),
+                    "updated_at": r.get("updated_at"),
                 }
                 for r in rows[:args["limit"]]
             ],
