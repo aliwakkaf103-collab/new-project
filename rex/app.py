@@ -16,8 +16,12 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .calendar import CalendarError
 from .channels import channels_catalog, telegram_readiness
 from .documents import (
+    DEFAULT_FILE_RETENTION_SECONDS,
+    MAX_COMPARISON_CHANGES,
+    MAX_FILE_RETENTION_SECONDS,
     DocumentError,
     analyse_document,
     extract_document,
@@ -25,6 +29,9 @@ from .documents import (
     structural_overview,
     summarise_document,
 )
+from .documents import compare_documents as compare_inert_documents
+from .documents import convert_document as convert_inert_document
+from .documents import create_document as build_document
 from .google_readonly import google_readonly_plan
 from .integration_factory import create_integration, integration_factory_catalog
 from .integrations import (
@@ -34,8 +41,12 @@ from .integrations import (
     build_briefing,
     fetch_provider,
 )
+from .notifications import NotificationControlError
 from .personal import build_local_brief
+from .personalization import PersonalizationError
+from .provenance import ProvenanceError
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, parse_clock
+from .security import AccountError, auth_rate_key
 from .service import RexService, local_label, parse_datetime, parse_reminder
 from .specialists import review_local_proposal, specialist_catalog
 from .storage_crypto import ENCRYPTED_BACKUP_FORMAT
@@ -106,6 +117,101 @@ class MemoryDerivativeIn(BaseModel):
     kind: str = Field(min_length=1, max_length=30)
     reference_id: str = Field(min_length=1, max_length=180)
     title: str = Field(min_length=1, max_length=500)
+
+
+class PersonIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    aliases: list[str] = Field(default_factory=list, max_length=20)
+    model_config = {"extra": "forbid"}
+
+
+class PersonMergeIn(BaseModel):
+    target_id: str = Field(min_length=1, max_length=180)
+    source_ids: list[str] = Field(min_length=1, max_length=20)
+    confirm: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class PersonalPreferenceIn(BaseModel):
+    category: str = Field(min_length=1, max_length=80)
+    key: str = Field(min_length=1, max_length=120)
+    value: str = Field(min_length=1, max_length=10_000)
+    consent: bool = False
+    confirmed_at: float | None = None
+    model_config = {"extra": "forbid"}
+
+
+class PersonalizationProposalIn(BaseModel):
+    category: str = Field(default="personalization", min_length=1, max_length=80)
+    key: str = Field(min_length=1, max_length=120)
+    value: str = Field(min_length=1, max_length=200)
+    consent: bool = False
+    confirmed_at: float | None = None
+    model_config = {"extra": "forbid"}
+
+
+class PersonalizationActionIn(BaseModel):
+    confirm: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class PersonalPromiseIn(BaseModel):
+    category: str = Field(min_length=1, max_length=80)
+    title: str = Field(min_length=1, max_length=500)
+    consent: bool = False
+    confirmed_at: float | None = None
+    model_config = {"extra": "forbid"}
+
+
+class PromiseStatusIn(BaseModel):
+    status: str = Field(min_length=1, max_length=30)
+    confirm: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class ImportIn(BaseModel):
+    content: str = Field(min_length=1, max_length=1_000_000)
+    format: str = Field(default="json", pattern="^(json|jsonl)$")
+    model_config = {"extra": "forbid"}
+
+
+class ImportApplyIn(BaseModel):
+    batch_id: str = Field(min_length=1, max_length=180)
+    confirm: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class CalendarEventIn(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    start_at: str | float
+    end_at: str | float
+    timezone: str = Field(default=DEFAULT_TIMEZONE, max_length=100)
+    location: str = Field(default="", max_length=500)
+    description: str = Field(default="", max_length=5000)
+    buffer_before_minutes: int = Field(default=0, ge=0, le=1440)
+    buffer_after_minutes: int = Field(default=0, ge=0, le=1440)
+    confirm_conflicts: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class CalendarEventPatch(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    start_at: str | float | None = None
+    end_at: str | float | None = None
+    timezone: str | None = Field(default=None, max_length=100)
+    location: str | None = Field(default=None, max_length=500)
+    description: str | None = Field(default=None, max_length=5000)
+    status: str | None = None
+    buffer_before_minutes: int | None = Field(default=None, ge=0, le=1440)
+    buffer_after_minutes: int | None = Field(default=None, ge=0, le=1440)
+    confirm_conflicts: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class CalendarInvitationIn(BaseModel):
+    recipient: str = Field(default="", max_length=200)
+    message: str = Field(default="", max_length=1000)
+    model_config = {"extra": "forbid"}
 
 
 class TaskIn(BaseModel):
@@ -184,6 +290,17 @@ class NotificationPreferencesIn(BaseModel):
     quiet_end: str | None = None
 
 
+class NotificationTypePreferenceIn(BaseModel):
+    kind: str = Field(min_length=1, max_length=30)
+    enabled: bool
+    channel: str = Field(default="in_app", max_length=30)
+    channel_consent: bool = True
+    digest_after_minutes: int = Field(default=0, ge=0, le=10080)
+    frequency_cap: int = Field(default=0, ge=0, le=1000)
+    window_minutes: int = Field(default=60, ge=1, le=10080)
+    model_config = {"extra": "forbid"}
+
+
 class ChatIn(BaseModel):
     text: str = Field(min_length=1, max_length=4_000)
 
@@ -211,6 +328,46 @@ class FileIn(BaseModel):
     content_encoding: str = Field(default="utf8", pattern="^(utf8|base64)$")
 
 
+class DocumentCreateIn(BaseModel):
+    name: str = Field(min_length=1, max_length=180)
+    content: str = Field(min_length=1, max_length=7_100_000)
+    mime: str | None = Field(default=None, max_length=100)
+    format: str | None = Field(default=None, max_length=30)
+    content_encoding: str = Field(default="utf8", pattern="^(utf8|base64)$")
+    retain_extracted_text: bool = False
+    retention_seconds: int | None = Field(
+        default=DEFAULT_FILE_RETENTION_SECONDS, ge=1, le=MAX_FILE_RETENTION_SECONDS
+    )
+    model_config = {"extra": "forbid"}
+
+
+class DocumentConvertIn(BaseModel):
+    file_id: str = Field(min_length=1, max_length=180)
+    target_format: str = Field(min_length=1, max_length=30)
+    output_name: str | None = Field(default=None, max_length=180)
+    retain_extracted_text: bool = False
+    retention_seconds: int | None = Field(
+        default=DEFAULT_FILE_RETENTION_SECONDS, ge=1, le=MAX_FILE_RETENTION_SECONDS
+    )
+    model_config = {"extra": "forbid"}
+
+
+class DocumentCompareIn(BaseModel):
+    left_file_id: str = Field(min_length=1, max_length=180)
+    right_file_id: str = Field(min_length=1, max_length=180)
+    limit: int = Field(default=100, ge=1, le=MAX_COMPARISON_CHANGES)
+    model_config = {"extra": "forbid"}
+
+
+class FileRetentionIn(BaseModel):
+    retain_extracted_text: bool
+    retention_seconds: int | None = Field(
+        default=DEFAULT_FILE_RETENTION_SECONDS, ge=1, le=MAX_FILE_RETENTION_SECONDS
+    )
+    confirm: bool = False
+    model_config = {"extra": "forbid"}
+
+
 class RestoreIn(BaseModel):
     data: dict[str, Any]
     confirm: bool = False
@@ -229,6 +386,23 @@ class BriefScheduleIn(BaseModel):
     enabled: bool
     interval_minutes: int = Field(default=1440, ge=1, le=MAX_REPEAT_MINUTES)
     next_at: str | float | None = None
+
+
+def _save_inert_document(
+    store: Store, user_id: str, name: str, mime: str, prepared: dict[str, Any],
+    now: float, retain_extracted_text: bool, retention_seconds: int | None,
+) -> dict[str, Any]:
+    """Persist only validated inert content and bounded retention metadata."""
+    return store.add_file(
+        user_id, name, mime, prepared["content"], now,
+        content_encoding=prepared["content_encoding"], format_name=prepared["format"],
+        size_bytes=prepared["size_bytes"], sha256=prepared["sha256"],
+        safety_status=prepared["safety_status"], overview=structural_overview(prepared),
+        retention={
+            "retain_extracted_text": retain_extracted_text,
+            "retention_seconds": retention_seconds,
+        },
+    )
 
 
 @dataclass(frozen=True)
@@ -300,6 +474,21 @@ def create_app(
             raise HTTPException(status_code=403, detail="invalid CSRF token")
         return context
 
+    def authentication_key(request: Request, name: str) -> str:
+        host = request.client.host if request.client is not None else None
+        return auth_rate_key(host, name)
+
+    def ensure_authentication_allowed(request: Request, name: str) -> None:
+        retry_after = store.auth_rate_retry_after(
+            authentication_key(request, name), clock()
+        )
+        if retry_after is not None:
+            raise HTTPException(
+                status_code=429,
+                detail="too many authentication attempts; try again later",
+                headers={"Retry-After": str(retry_after)},
+            )
+
     def session_response(request: Request, auth: dict[str, str], payload: dict[str, Any]) -> JSONResponse:
         response = JSONResponse(payload)
         forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip()
@@ -357,6 +546,38 @@ def create_app(
     async def store_error(_request: Request, exc: StoreError) -> JSONResponse:
         return _json_error(400, str(exc))
 
+    @app.exception_handler(ProvenanceError)
+    async def provenance_error(_request: Request, exc: ProvenanceError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else (
+            409 if exc.code in {"consent_required", "confirmation_required", "duplicate_identity", "identity_conflict", "import_already_applied"} else 400
+        )
+        return _json_error(status, str(exc), exc.code)
+
+    @app.exception_handler(PersonalizationError)
+    async def personalization_error(_request: Request, exc: PersonalizationError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else (
+            409 if exc.code in {"consent_required", "confirmation_required", "invalid_state"} else 400
+        )
+        return _json_error(status, str(exc), exc.code)
+
+    @app.exception_handler(CalendarError)
+    async def calendar_error(_request: Request, exc: CalendarError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else (
+            409 if exc.code in {"conflict", "confirmation_required"} else 400
+        )
+        return _json_error(status, str(exc), exc.code)
+
+    @app.exception_handler(NotificationControlError)
+    async def notification_control_error(_request: Request, exc: NotificationControlError) -> JSONResponse:
+        return _json_error(400, str(exc), exc.code)
+
+    @app.exception_handler(AccountError)
+    async def account_error(_request: Request, exc: AccountError) -> JSONResponse:
+        status = 404 if exc.code == "not_found" else (
+            409 if exc.code in {"confirmation_required", "incomplete_deletion"} else 400
+        )
+        return _json_error(status, str(exc), exc.code)
+
     @app.exception_handler(IntegrationError)
     async def integration_error(_request: Request, exc: IntegrationError) -> JSONResponse:
         return _json_error(422, str(exc), "invalid_integration_request")
@@ -397,14 +618,28 @@ def create_app(
         name = payload.name.strip()
         if not name:
             raise HTTPException(status_code=422, detail="name is required")
-        auth = store.create_user(name, payload.password, clock())
+        key = authentication_key(request, name)
+        ensure_authentication_allowed(request, name)
+        now = clock()
+        try:
+            auth = store.create_user(name, payload.password, now)
+        except sqlite3.IntegrityError:
+            store.record_auth_failure(key, now)
+            raise
+        store.reset_auth_rate_limit(key)
         return session_response(request, auth, auth_payload(auth))
 
     @router.post("/api/auth/login")
     def login(payload: AuthIn, request: Request) -> JSONResponse:
-        auth = store.login(payload.name.strip(), payload.password, clock())
+        name = payload.name.strip()
+        key = authentication_key(request, name)
+        ensure_authentication_allowed(request, name)
+        now = clock()
+        auth = store.login(name, payload.password, now)
         if auth is None:
+            store.record_auth_failure(key, now)
             raise HTTPException(status_code=401, detail="invalid name or password")
+        store.reset_auth_rate_limit(key)
         return session_response(request, auth, auth_payload(auth))
 
     @router.post("/api/auth/logout")
@@ -424,6 +659,24 @@ def create_app(
             "live": False,
             "backup_encrypted": store.storage_key is not None,
         }
+
+    @router.get("/api/account/deletion-preview")
+    def account_deletion_preview(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return store.preview_account_deletion(context.user_id)
+
+    @router.delete("/api/account")
+    def delete_account(
+        request: Request, confirm: bool = False,
+        context: AuthContext = Depends(write_user),
+    ) -> JSONResponse:
+        user = store.user(context.user_id)
+        result = store.delete_user(context.user_id, clock(), confirm=confirm)
+        store.reset_auth_rate_limit(authentication_key(request, user["name"]))
+        response = JSONResponse({
+            **result, "mode": "local_mock", "live": False, "external_action": False,
+        })
+        response.delete_cookie(COOKIE, path="/")
+        return response
 
     @router.get("/api/memories")
     def memories(
@@ -515,6 +768,242 @@ def create_app(
         if not deleted:
             raise HTTPException(status_code=404, detail="memory not found")
         return {"ok": True, "deleted": True, "mode": "local_mock", "live": False}
+
+    @router.get("/api/people")
+    def people(
+        query: str | None = None, context: AuthContext = Depends(current_user)
+    ) -> dict[str, Any]:
+        return {"items": store.list_people(context.user_id, query=query)}
+
+    @router.post("/api/people", status_code=201)
+    def create_person(
+        payload: PersonIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            "item": store.create_person(
+                context.user_id, payload.name, payload.aliases, clock()
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.post("/api/people/merge")
+    def merge_people(
+        payload: PersonMergeIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            **store.merge_people(
+                context.user_id, payload.target_id, payload.source_ids,
+                clock(), confirm=payload.confirm,
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.get("/api/personalization/proposals")
+    def personalization_proposals(
+        status: str | None = None, context: AuthContext = Depends(current_user)
+    ) -> dict[str, Any]:
+        return {
+            "items": store.list_personalization_proposals(context.user_id, status),
+            "live": False, "external_action": False,
+        }
+
+    @router.post("/api/personalization/proposals", status_code=201)
+    def create_personalization_proposal(
+        payload: PersonalizationProposalIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            "proposal": store.create_personalization_proposal(
+                context.user_id, payload.category, payload.key, payload.value,
+                payload.consent, payload.confirmed_at, clock(),
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.post("/api/personalization/proposals/{proposal_id}/apply")
+    def apply_personalization_proposal(
+        proposal_id: str, payload: PersonalizationActionIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        if not payload.confirm:
+            raise HTTPException(status_code=409, detail="explicit proposal confirmation is required")
+        return {
+            **store.apply_personalization_proposal(
+                context.user_id, proposal_id, clock(), confirm=payload.confirm
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.post("/api/personalization/proposals/{proposal_id}/rollback")
+    def rollback_personalization_proposal(
+        proposal_id: str, payload: PersonalizationActionIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        if not payload.confirm:
+            raise HTTPException(status_code=409, detail="explicit rollback confirmation is required")
+        return {
+            **store.rollback_personalization_proposal(
+                context.user_id, proposal_id, clock(), confirm=payload.confirm
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.post("/api/personalization/proposals/{proposal_id}/discard")
+    def discard_personalization_proposal(
+        proposal_id: str, payload: PersonalizationActionIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        if not payload.confirm:
+            raise HTTPException(status_code=409, detail="explicit discard confirmation is required")
+        return {
+            "proposal": store.discard_personalization_proposal(
+                context.user_id, proposal_id, clock(), confirm=payload.confirm
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.get("/api/preferences")
+    def personal_preferences(
+        category: str | None = None, context: AuthContext = Depends(current_user)
+    ) -> dict[str, Any]:
+        return {"items": store.list_personal_preferences(context.user_id, category)}
+
+    @router.post("/api/preferences", status_code=201)
+    def save_personal_preference(
+        payload: PersonalPreferenceIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            "item": store.set_personal_preference(
+                context.user_id, payload.category, payload.key, payload.value,
+                payload.consent, payload.confirmed_at, clock(),
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.delete("/api/preferences/{category}/{key}")
+    def delete_personal_preference(
+        category: str, key: str, confirm: bool = False,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        deleted = store.delete_personal_preference(
+            context.user_id, category, key, clock(), confirm=confirm
+        )
+        if not deleted:
+            raise HTTPException(status_code=404, detail="preference not found")
+        return {"ok": True, "mode": "local_mock", "live": False}
+
+    @router.get("/api/promises")
+    def personal_promises(
+        category: str | None = None, status: str | None = None,
+        context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return {
+            "items": store.list_promises(context.user_id, category, status),
+            "external_action": False,
+        }
+
+    @router.post("/api/promises", status_code=201)
+    def create_personal_promise(
+        payload: PersonalPromiseIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            "item": store.create_promise(
+                context.user_id, payload.category, payload.title,
+                payload.consent, payload.confirmed_at, clock(),
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.patch("/api/promises/{promise_id}")
+    def update_personal_promise(
+        promise_id: str, payload: PromiseStatusIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        return {
+            "item": store.set_promise_status(
+                context.user_id, promise_id, payload.status, clock(), confirm=payload.confirm
+            ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.post("/api/import/preview")
+    def preview_import(
+        payload: ImportIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return store.preview_import(
+            context.user_id, payload.content, payload.format, clock()
+        )
+
+    @router.post("/api/import/apply")
+    def apply_import(
+        payload: ImportApplyIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return store.apply_import(
+            context.user_id, payload.batch_id, clock(), confirm=payload.confirm
+        )
+
+    @router.get("/api/calendar/events")
+    def calendar_events(
+        date: str | None = None, view: str = "agenda",
+        timezone: str = DEFAULT_TIMEZONE,
+        context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return {
+            **store.list_calendar_events(
+                context.user_id, date=date, view=view, timezone_name=timezone, now=clock()
+            ),
+            "live": False, "external_action": False,
+        }
+
+    @router.post("/api/calendar/events", status_code=201)
+    def create_calendar_event(
+        payload: CalendarEventIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {
+            **store.create_calendar_event(
+                context.user_id, payload.title, payload.start_at, payload.end_at,
+                timezone_name=payload.timezone, location=payload.location,
+                description=payload.description,
+                buffer_before_minutes=payload.buffer_before_minutes,
+                buffer_after_minutes=payload.buffer_after_minutes,
+                now=clock(), confirm_conflicts=payload.confirm_conflicts,
+            ),
+            "live": False, "external_action": False,
+        }
+
+    @router.patch("/api/calendar/events/{event_id}")
+    def update_calendar_event(
+        event_id: str, payload: CalendarEventPatch,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        changes = payload.model_dump(exclude_unset=True)
+        confirm = changes.pop("confirm_conflicts", False)
+        return {
+            **store.update_calendar_event(
+                context.user_id, event_id, changes, clock(), confirm_conflicts=confirm
+            ),
+            "live": False, "external_action": False,
+        }
+
+    @router.delete("/api/calendar/events/{event_id}")
+    def delete_calendar_event(
+        event_id: str, confirm: bool = False,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        deleted = store.delete_calendar_event(
+            context.user_id, event_id, clock(), confirm=confirm
+        )
+        if not deleted:
+            raise HTTPException(status_code=404, detail="event not found")
+        return {"ok": True, "deleted": True, "external_action": False}
+
+    @router.post("/api/calendar/events/{event_id}/invitation-draft")
+    def calendar_invitation_draft(
+        event_id: str, payload: CalendarInvitationIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        return store.invitation_draft(
+            context.user_id, event_id, payload.recipient, payload.message, clock()
+        )
 
     @router.get("/api/tasks")
     def tasks(
@@ -663,15 +1152,38 @@ def create_app(
         return {
             "items": items,
             "unread_count": sum(row["status"] == "unread" for row in items),
+            "groups": store.group_notifications(context.user_id),
             "channel": "in_app",
             "quiet": store.notification_quiet_status(context.user_id, clock()),
             "live": False,
+        }
+
+    @router.get("/api/notification-type-preferences")
+    def notification_type_preferences(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {
+            "items": store.get_notification_type_preferences(context.user_id),
+            "live": False, "external_action": False,
+        }
+
+    @router.post("/api/notification-type-preferences")
+    def update_notification_type_preference(
+        payload: NotificationTypePreferenceIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        return {
+            "item": store.update_notification_type_preference(
+                context.user_id, payload.kind, payload.enabled, payload.channel,
+                payload.channel_consent, payload.digest_after_minutes,
+                payload.frequency_cap, payload.window_minutes, clock(),
+            ),
+            "live": False, "external_action": False,
         }
 
     @router.get("/api/notification-preferences")
     def get_notification_preferences(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
         return {
             "item": store.get_notification_preferences(context.user_id),
+            "types": store.get_notification_type_preferences(context.user_id),
             "quiet": store.notification_quiet_status(context.user_id, clock()),
             "live": False,
         }
@@ -696,6 +1208,7 @@ def create_app(
         )
         return {
             "item": row,
+            "types": store.get_notification_type_preferences(context.user_id),
             "quiet": store.notification_quiet_status(context.user_id, clock()),
             "live": False,
         }
@@ -1144,9 +1657,136 @@ def create_app(
             counts = store.restore_data(context.user_id, payload.data, clock())
         return {"ok": True, "restored": counts, "live": False}
 
+    @router.post("/api/documents/compare")
+    def compare_stored_documents(
+        payload: DocumentCompareIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        left = store.get_file(context.user_id, payload.left_file_id, clock())
+        right = store.get_file(context.user_id, payload.right_file_id, clock())
+        if left is None or right is None:
+            raise HTTPException(status_code=404, detail="comparison file not found")
+        report = compare_inert_documents(
+            left["name"], left["mime"], left["content"],
+            right["name"], right["mime"], right["content"],
+            left_content_encoding=left.get("content_encoding") or "utf8",
+            right_content_encoding=right.get("content_encoding") or "utf8",
+            limit=payload.limit, left_file_id=left["id"], right_file_id=right["id"],
+        )
+        store.record_event(
+            context.user_id, "document.compared",
+            {"left_file_id": left["id"], "right_file_id": right["id"],
+             "left_sha256": left["sha256"], "right_sha256": right["sha256"],
+             "change_count": report["change_count"], "truncated": report["truncated"]}, clock(),
+        )
+        return {**report, "external_action": False}
+
+    @router.post("/api/documents/convert", status_code=201)
+    def convert_stored_document(
+        payload: DocumentConvertIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        source = store.get_file(context.user_id, payload.file_id, clock())
+        if source is None:
+            raise HTTPException(status_code=404, detail="source file not found")
+        converted = convert_inert_document(
+            source["name"], source["mime"], source["content"], payload.target_format,
+            content_encoding=source.get("content_encoding") or "utf8",
+            output_name=payload.output_name,
+        )
+        row = _save_inert_document(
+            store, context.user_id, converted["name"], converted["mime"], converted,
+            clock(), payload.retain_extracted_text, payload.retention_seconds,
+        )
+        store.record_event(
+            context.user_id, "document.converted",
+            {"source_file_id": source["id"], "file_id": row["id"],
+             "source_sha256": source["sha256"], "target_format": row["format"]}, clock(),
+        )
+        return {
+            "item": {key: value for key, value in row.items() if key != "content"},
+            "source": {"file_id": source["id"], "sha256": source["sha256"]},
+            "conversion": {
+                "method": converted["conversion_method"],
+                "semantic_preservation": converted["semantic_preservation"],
+            },
+            "retention": {
+                "retain_extracted_text": row["retain_extracted_text"],
+                "retention_expires_at": row["retention_expires_at"],
+            },
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.post("/api/documents/create", status_code=201)
+    def create_inert_document(
+        payload: DocumentCreateIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        try:
+            prepared = build_document(
+                payload.name, payload.content, format_name=payload.format,
+                mime=payload.mime, content_encoding=payload.content_encoding,
+            )
+        except DocumentError as exc:
+            store.record_event(
+                context.user_id, "file.rejected",
+                {"name_sha256": hashlib.sha256(payload.name.encode("utf-8")).hexdigest(),
+                 "code": exc.code}, clock(),
+            )
+            raise
+        row = _save_inert_document(
+            store, context.user_id, payload.name, prepared["mime"],
+            prepared, clock(), payload.retain_extracted_text, payload.retention_seconds,
+        )
+        store.record_event(
+            context.user_id, "document.created",
+            {"file_id": row["id"], "format": row["format"],
+             "retain_extracted_text": row["retain_extracted_text"]}, clock(),
+        )
+        return {
+            "item": {key: value for key, value in row.items() if key != "content"},
+            "overview": row.get("overview") or {},
+            "safety": {"status": row["safety_status"], "active_content": False},
+            "retention": {
+                "retain_extracted_text": row["retain_extracted_text"],
+                "retention_expires_at": row["retention_expires_at"],
+            },
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.post("/api/files/{file_id}/retention")
+    def update_file_retention(
+        file_id: str, payload: FileRetentionIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        if not payload.confirm:
+            raise HTTPException(status_code=409, detail="explicit retention confirmation is required")
+        row = store.set_file_retention(
+            context.user_id, file_id, payload.retain_extracted_text,
+            payload.retention_seconds, clock(), confirm=payload.confirm,
+        )
+        if row is None:
+            raise HTTPException(status_code=404, detail="file not found")
+        return {
+            "item": {key: value for key, value in row.items() if key != "content"},
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.get("/api/files/{file_id}/retained-text")
+    def retained_file_text(
+        file_id: str, context: AuthContext = Depends(current_user)
+    ) -> dict[str, Any]:
+        value = store.get_retained_file_text(context.user_id, file_id, clock())
+        if value is None:
+            raise HTTPException(status_code=404, detail="retained text not found")
+        return {**value, "data_only": True, "live": False, "external_action": False}
+
+    @router.post("/api/files/retention/cleanup")
+    def cleanup_file_retention(context: AuthContext = Depends(write_user)) -> dict[str, Any]:
+        return {
+            "cleared": store.purge_expired_retention(context.user_id, clock()),
+            "live": False, "external_action": False,
+        }
+
     @router.get("/api/files")
     def files(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
-        return {"items": store.list_files(context.user_id)}
+        return {"items": store.list_files(context.user_id, clock())}
 
     @router.post("/api/files", status_code=201)
     def add_file(payload: FileIn, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
@@ -1205,7 +1845,7 @@ def create_app(
     def analyse_file(
         file_id: str, context: AuthContext = Depends(write_user)
     ) -> dict[str, Any]:
-        row = store.get_file(context.user_id, file_id)
+        row = store.get_file(context.user_id, file_id, clock())
         if row is None:
             raise HTTPException(status_code=404, detail="file not found")
         result = analyse_document(
@@ -1222,7 +1862,7 @@ def create_app(
 
     @router.post("/api/files/{file_id}/extract")
     def extract_file(file_id: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
-        row = store.get_file(context.user_id, file_id)
+        row = store.get_file(context.user_id, file_id, clock())
         if row is None:
             raise HTTPException(status_code=404, detail="file not found")
         result = extract_document(
@@ -1239,7 +1879,7 @@ def create_app(
     def summarise_file(
         file_id: str, max_items: int = 5, context: AuthContext = Depends(write_user)
     ) -> dict[str, Any]:
-        row = store.get_file(context.user_id, file_id)
+        row = store.get_file(context.user_id, file_id, clock())
         if row is None:
             raise HTTPException(status_code=404, detail="file not found")
         try:
@@ -1260,7 +1900,7 @@ def create_app(
 
     @router.get("/api/files/{file_id}")
     def get_file(file_id: str, context: AuthContext = Depends(current_user)) -> dict[str, Any]:
-        row = store.get_file(context.user_id, file_id)
+        row = store.get_file(context.user_id, file_id, clock())
         if row is None:
             raise HTTPException(status_code=404, detail="file not found")
         # JSON encoding keeps file content inert; it is never rendered as HTML.

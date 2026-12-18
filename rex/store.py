@@ -21,6 +21,16 @@ from contextlib import nullcontext, suppress
 from pathlib import Path
 from typing import Any, Callable
 
+from .calendar import CalendarError, CalendarMixin
+from .documents import (
+    DEFAULT_FILE_RETENTION_SECONDS,
+    MAX_FILE_RETENTION_SECONDS,
+    MAX_RETAINED_EXTRACTED_CHARS,
+)
+from .importer import ImportMixin
+from .notifications import NotificationControlError, NotificationMixin
+from .personalization import PersonalizationError, PersonalizationMixin
+from .provenance import ProvenanceError, ProvenanceMixin
 from .scheduling import (
     DEFAULT_TIMEZONE,
     RECURRENCE_KINDS,
@@ -31,6 +41,7 @@ from .scheduling import (
     parse_recurrence_anchor,
     quiet_info,
 )
+from .security import SecurityMixin
 from .storage_crypto import (
     StorageError,
     database_kind,
@@ -44,7 +55,7 @@ SESSION_TTL = 8 * 60 * 60
 APPROVAL_TTL = 15 * 60
 MAX_REPEAT_MINUTES = 7 * 24 * 60
 LONG_TASK_STATUSES = {"pending", "running", "paused", "interrupted", "completed", "cancelled"}
-NOTIFICATION_STATUSES = {"unread", "snoozed", "read", "cancelled"}
+NOTIFICATION_STATUSES = {"unread", "snoozed", "digest", "read", "cancelled"}
 GOAL_STATUSES = {"active", "completed", "archived"}
 SNOOZE_OPTIONS = (5, 15, 30, 60)
 MAX_FILES_PER_USER = 1000
@@ -132,11 +143,15 @@ def _file_as_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
         return None
     result = dict(row)
     raw_overview = result.pop("overview_json", None)
+    result.pop("retained_text_json", None)
     try:
         overview = json.loads(raw_overview) if raw_overview else {}
     except (TypeError, json.JSONDecodeError):
         overview = {}
     result["overview"] = overview if isinstance(overview, dict) else {}
+    if "retain_extracted_text" in result:
+        result["retain_extracted_text"] = bool(result["retain_extracted_text"])
+    result["retained_text_available"] = bool(row.keys() and "retained_text_json" in row.keys() and row["retained_text_json"])
     return result
 
 
@@ -153,7 +168,10 @@ LEFT JOIN task_metadata ON task_metadata.task_id=tasks.id
 """
 
 
-class Store:
+class Store(
+    ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, NotificationMixin,
+    PersonalizationMixin,
+):
     """A small, thread-safe store for the local V1-A journeys.
 
     A single connection is guarded by an reentrant lock.  File-backed databases use
@@ -341,7 +359,10 @@ class Store:
                     size_bytes INTEGER NOT NULL DEFAULT 0,
                     sha256 TEXT,
                     safety_status TEXT NOT NULL DEFAULT 'safe',
-                    overview_json TEXT NOT NULL DEFAULT '{}'
+                    overview_json TEXT NOT NULL DEFAULT '{}',
+                    retain_extracted_text INTEGER NOT NULL DEFAULT 0,
+                    retention_expires_at REAL,
+                    retained_text_json TEXT
                 );
                 CREATE TABLE IF NOT EXISTS long_tasks(
                     id TEXT PRIMARY KEY,
@@ -411,6 +432,18 @@ class Store:
                     quiet_start INTEGER,
                     quiet_end INTEGER,
                     updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS notification_type_preferences(
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    channel TEXT NOT NULL DEFAULT 'in_app',
+                    channel_consent INTEGER NOT NULL DEFAULT 1,
+                    digest_after_minutes INTEGER NOT NULL DEFAULT 0,
+                    frequency_cap INTEGER NOT NULL DEFAULT 0,
+                    window_minutes INTEGER NOT NULL DEFAULT 60,
+                    updated_at REAL,
+                    PRIMARY KEY(user_id,kind)
                 );
                 CREATE TABLE IF NOT EXISTS conversation_preferences(
                     user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -483,6 +516,108 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS task_history_task
                     ON task_history(user_id, task_id, id);
+                CREATE TABLE IF NOT EXISTS person_registry(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    name_key TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    UNIQUE(user_id,name_key)
+                );
+                CREATE INDEX IF NOT EXISTS person_registry_user
+                    ON person_registry(user_id,name_key);
+                CREATE TABLE IF NOT EXISTS person_aliases(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    person_id TEXT NOT NULL REFERENCES person_registry(id) ON DELETE CASCADE,
+                    alias TEXT NOT NULL,
+                    alias_key TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    UNIQUE(user_id,alias_key)
+                );
+                CREATE INDEX IF NOT EXISTS person_aliases_person
+                    ON person_aliases(user_id,person_id,alias_key);
+                CREATE TABLE IF NOT EXISTS personal_preferences(
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    category TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    consent INTEGER NOT NULL DEFAULT 0,
+                    confirmed_at REAL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY(user_id,category,key)
+                );
+                CREATE INDEX IF NOT EXISTS personal_preferences_user
+                    ON personal_preferences(user_id,category);
+                CREATE TABLE IF NOT EXISTS personalization_proposals(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    category TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    before_value TEXT,
+                    before_consent INTEGER,
+                    before_confirmed_at REAL,
+                    before_exists INTEGER NOT NULL DEFAULT 0,
+                    after_value TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'proposed',
+                    consent INTEGER NOT NULL DEFAULT 0,
+                    confirmed_at REAL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    applied_at REAL,
+                    rolled_back_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS personalization_proposals_user
+                    ON personalization_proposals(user_id,status,created_at);
+                CREATE TABLE IF NOT EXISTS personal_promises(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    category TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    consent INTEGER NOT NULL DEFAULT 0,
+                    confirmed_at REAL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    completed_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS personal_promises_user
+                    ON personal_promises(user_id,category,status);
+                CREATE TABLE IF NOT EXISTS import_batches(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    preview_json TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    applied_at REAL,
+                    status TEXT NOT NULL DEFAULT 'preview'
+                );
+                CREATE INDEX IF NOT EXISTS import_batches_user
+                    ON import_batches(user_id,status,created_at);
+                CREATE TABLE IF NOT EXISTS calendar_events(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    start_at REAL NOT NULL,
+                    end_at REAL NOT NULL,
+                    timezone TEXT NOT NULL,
+                    location TEXT NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'confirmed',
+                    buffer_before_minutes INTEGER NOT NULL DEFAULT 0,
+                    buffer_after_minutes INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS calendar_events_user_time
+                    ON calendar_events(user_id,status,start_at,end_at);
+                CREATE TABLE IF NOT EXISTS auth_rate_limits(
+                    key_hash TEXT PRIMARY KEY,
+                    window_start REAL NOT NULL,
+                    failures INTEGER NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 """
             )
             file_metadata_columns = {
@@ -492,6 +627,14 @@ class Store:
                 self.db.execute(
                     "ALTER TABLE file_metadata ADD COLUMN overview_json TEXT NOT NULL DEFAULT '{}'"
                 )
+            if "retain_extracted_text" not in file_metadata_columns:
+                self.db.execute(
+                    "ALTER TABLE file_metadata ADD COLUMN retain_extracted_text INTEGER NOT NULL DEFAULT 0"
+                )
+            if "retention_expires_at" not in file_metadata_columns:
+                self.db.execute("ALTER TABLE file_metadata ADD COLUMN retention_expires_at REAL")
+            if "retained_text_json" not in file_metadata_columns:
+                self.db.execute("ALTER TABLE file_metadata ADD COLUMN retained_text_json TEXT")
             task_columns = {
                 row["name"] for row in self.db.execute("PRAGMA table_info(tasks)").fetchall()
             }
@@ -853,6 +996,7 @@ class Store:
         category: Any = _UNSET, person: Any = _UNSET, source_turn: Any = _UNSET,
         origin: Any = _UNSET, consent: Any = _UNSET, confirmed_at: Any = _UNSET,
         reason: Any = _UNSET, _audit_event: str = "memory.saved",
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         """Save a value and retain an immutable snapshot of every prior state."""
         now = float(time.time() if now is None else now)
@@ -863,7 +1007,8 @@ class Store:
             raise StoreError("invalid memory fields")
         if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
             raise StoreError("invalid memory confidence")
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             before = self._memory_row_locked(user_id, key)
             prior = self._memory_snapshot(before) if before is not None else None
             category = (prior["category"] if prior else "fact") if category is _UNSET else category
@@ -1951,12 +2096,13 @@ class Store:
             try:
                 claimed: list[dict[str, Any]] = []
                 delivered: list[dict[str, Any]] = []
+                deferred: list[dict[str, Any]] = []
                 quiet = self.notification_quiet_status(user_id, now)
                 if quiet["quiet"]:
                     deferred_snoozed = self.db.execute(
                         """
                         SELECT * FROM notifications
-                        WHERE user_id=? AND status='snoozed' AND due_at<=?
+                        WHERE user_id=? AND status IN ('snoozed','digest') AND due_at<=?
                         ORDER BY due_at,created_at
                         """,
                         (user_id, now),
@@ -2000,6 +2146,84 @@ class Store:
                         "quiet_hours": True,
                         "remaining_due": len(deferred_tasks),
                     }
+
+                if not self.notification_type_enabled(user_id, "task"):
+                    deferred_snoozed = self.db.execute(
+                        """
+                        SELECT * FROM notifications
+                        WHERE user_id=? AND status IN ('snoozed','digest') AND due_at<=?
+                        ORDER BY due_at,created_at
+                        """,
+                        (user_id, now),
+                    ).fetchall()
+                    deferred_tasks = self.db.execute(
+                        """
+                        SELECT * FROM tasks
+                        WHERE user_id=? AND status='pending' AND due_at<=?
+                        ORDER BY due_at,created_at
+                        """,
+                        (user_id, now),
+                    ).fetchall()
+                    deferred = [
+                        {
+                            "kind": "notification", "id": row["id"], "task_id": row["task_id"],
+                            "title": row["title"], "due_at": row["due_at"],
+                            "deliver_at": None, "reason": "type_disabled",
+                        }
+                        for row in deferred_snoozed
+                    ] + [
+                        {
+                            "kind": "task", "id": row["id"], "task_id": row["id"],
+                            "title": row["title"], "due_at": row["due_at"],
+                            "deliver_at": None, "reason": "type_disabled",
+                        }
+                        for row in deferred_tasks
+                    ]
+                    self.db.commit()
+                    return {
+                        "claimed": [], "notifications": [], "deferred": deferred,
+                        "quiet_hours": False, "remaining_due": len(deferred_tasks),
+                    }
+
+                digest_rows = self.db.execute(
+                    """
+                    SELECT * FROM notifications
+                    WHERE user_id=? AND status='digest' AND due_at<=?
+                    ORDER BY due_at,created_at
+                    """,
+                    (user_id, now),
+                ).fetchall()
+                for row in digest_rows:
+                    cursor = self.db.execute(
+                        """
+                        UPDATE notifications
+                        SET status='unread',read_at=NULL,snoozed_until=NULL
+                        WHERE id=? AND user_id=? AND status='digest'
+                        """,
+                        (row["id"], user_id),
+                    )
+                    if cursor.rowcount != 1:
+                        continue
+                    self.db.execute(
+                        """
+                        INSERT INTO notification_history(
+                            notification_id,user_id,action,original_due_at,due_at,created_at
+                        ) VALUES(?,?,?,?,?,?)
+                        """,
+                        (
+                            row["id"], user_id, "digest_delivered",
+                            row["original_due_at"], row["due_at"], now,
+                        ),
+                    )
+                    self._audit_locked(
+                        user_id, "reminder.digest_delivered",
+                        {"notification_id": row["id"], "task_id": row["task_id"]}, now,
+                    )
+                    updated = self.db.execute(
+                        "SELECT * FROM notifications WHERE id=? AND user_id=?",
+                        (row["id"], user_id),
+                    ).fetchone()
+                    delivered.append(self._notification_dict(updated))
 
                 snoozed = self.db.execute(
                     """
@@ -2047,6 +2271,10 @@ class Store:
                     ).fetchone()
                     delivered.append(self._notification_dict(updated))
 
+                notification_control = self.get_notification_type_preference(user_id, "task")
+                digest_after = int(notification_control["digest_after_minutes"])
+                frequency_cap = int(notification_control["frequency_cap"])
+                window_minutes = int(notification_control["window_minutes"])
                 rows = self.db.execute(
                     """
                     SELECT * FROM tasks
@@ -2065,14 +2293,36 @@ class Store:
                         """,
                         (user_id, occurrence_key),
                     ).fetchone()
+                    if existing is None and frequency_cap > 0:
+                        recent = self.db.execute(
+                            """
+                            SELECT COUNT(*) AS count FROM notifications
+                            WHERE user_id=? AND status!='cancelled' AND created_at>=?
+                            """,
+                            (user_id, now - window_minutes * 60),
+                        ).fetchone()["count"]
+                        if int(recent) >= frequency_cap:
+                            deferred.append({
+                                "kind": "task", "id": row["id"], "task_id": row["id"],
+                                "title": row["title"], "due_at": row["due_at"],
+                                "deliver_at": now + window_minutes * 60,
+                                "reason": "frequency_cap",
+                            })
+                            continue
                     notification_id = existing["id"] if existing else _new_id()
+                    notification_status = (
+                        "digest" if existing is None and digest_after > 0 else "unread"
+                    )
+                    notification_due = (
+                        now + digest_after * 60 if notification_status == "digest" else row["due_at"]
+                    )
                     if existing is None:
                         self.db.execute(
                             """
                             INSERT INTO notifications(
                                 id,user_id,task_id,occurrence_key,title,original_due_at,
                                 due_at,status,created_at,read_at,snoozed_until
-                            ) VALUES(?,?,?,?,?,?,?,'unread',?,NULL,NULL)
+                            ) VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL)
                             """,
                             (
                                 notification_id,
@@ -2081,7 +2331,8 @@ class Store:
                                 occurrence_key,
                                 row["title"],
                                 row["due_at"],
-                                row["due_at"],
+                                notification_due,
+                                notification_status,
                                 now,
                             ),
                         )
@@ -2099,7 +2350,15 @@ class Store:
                             "SELECT * FROM notifications WHERE id=? AND user_id=?",
                             (notification_id, user_id),
                         ).fetchone()
-                        delivered.append(self._notification_dict(notification))
+                        if notification_status == "digest":
+                            deferred.append({
+                                "kind": "notification", "id": notification_id,
+                                "task_id": row["id"], "title": row["title"],
+                                "due_at": row["due_at"], "deliver_at": notification_due,
+                                "reason": "digest",
+                            })
+                        else:
+                            delivered.append(self._notification_dict(notification))
 
                     if occurrence["status"] == "pending":
                         self.db.execute(
@@ -2163,7 +2422,7 @@ class Store:
                 return {
                     "claimed": claimed,
                     "notifications": delivered,
-                    "deferred": [],
+                    "deferred": deferred,
                     "quiet_hours": False,
                     "remaining_due": remaining_due,
                 }
@@ -3619,6 +3878,16 @@ class Store:
                     """,
                     (user_id,),
                 ).fetchall()
+                if not self.notification_type_enabled(user_id, "brief"):
+                    self.db.commit()
+                    return {
+                        "items": [],
+                        "deferred": [{
+                            "kind": "brief", "deliver_at": None, "reason": "type_disabled",
+                        }],
+                        "next_at": schedule["next_at"], "quiet_hours": False,
+                        "delivery": "local_outbox", "external_delivery": False, "live": False,
+                    }
                 quiet = self.notification_quiet_status(user_id, now)
                 if quiet["quiet"] and (schedule["next_at"] <= now or pending):
                     deferred_at = float(quiet["deliver_at"])
@@ -3723,13 +3992,136 @@ class Store:
                 raise
 
     # ---- user-owned inert files --------------------------------------------
+    @staticmethod
+    def _file_retention_seconds(value: Any) -> int:
+        if value is None:
+            return DEFAULT_FILE_RETENTION_SECONDS
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_FILE_RETENTION_SECONDS:
+            raise StoreError("invalid file retention window")
+        return value
+
+    @staticmethod
+    def _retained_text_json(value: Any) -> str:
+        if not isinstance(value, dict) or not isinstance(value.get("segments"), list):
+            raise StoreError("invalid retained document text")
+        text_characters = sum(
+            len(segment.get("text", ""))
+            for segment in value["segments"]
+            if isinstance(segment, dict) and isinstance(segment.get("text", ""), str)
+        )
+        if text_characters > MAX_RETAINED_EXTRACTED_CHARS:
+            raise StoreError("retained document text exceeds the retention limit")
+        encoded = canonical_json(value)
+        if len(encoded) > MAX_RETAINED_EXTRACTED_CHARS * 4:
+            raise StoreError("retained document metadata exceeds the retention limit")
+        return encoded
+
+    def purge_expired_retention(self, user_id: str, now: float | None = None) -> int:
+        """Clear expired derived text while preserving the inert source file."""
+        now = float(time.time() if now is None else now)
+        with self.lock, self.db:
+            cursor = self.db.execute(
+                """
+                UPDATE file_metadata
+                SET retain_extracted_text=0,retention_expires_at=NULL,retained_text_json=NULL
+                WHERE retain_extracted_text=1 AND retention_expires_at<=?
+                    AND file_id IN (SELECT id FROM files WHERE user_id=?)
+                """,
+                (now, user_id),
+            )
+            if cursor.rowcount:
+                self._audit_locked(
+                    user_id, "file.retention_expired", {"cleared": cursor.rowcount}, now
+                )
+            return cursor.rowcount
+
+    def get_retained_file_text(
+        self, user_id: str, file_id: str, now: float | None = None
+    ) -> dict[str, Any] | None:
+        now = float(time.time() if now is None else now)
+        self.purge_expired_retention(user_id, now)
+        with self.lock:
+            row = self.db.execute(
+                """
+                SELECT file_metadata.retained_text_json,file_metadata.retention_expires_at
+                FROM file_metadata JOIN files ON files.id=file_metadata.file_id
+                WHERE files.user_id=? AND files.id=? AND file_metadata.retain_extracted_text=1
+                """,
+                (user_id, file_id),
+            ).fetchone()
+        if row is None or not row["retained_text_json"]:
+            return None
+        try:
+            value = json.loads(row["retained_text_json"])
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise StoreError("invalid retained document text") from exc
+        self._retained_text_json(value)
+        return {"segments": value["segments"], "retention_expires_at": row["retention_expires_at"]}
+
+    def set_file_retention(
+        self, user_id: str, file_id: str, retain_extracted_text: bool,
+        retention_seconds: int | None = DEFAULT_FILE_RETENTION_SECONDS,
+        now: float | None = None, *, confirm: bool = False,
+    ) -> dict[str, Any] | None:
+        if confirm is not True:
+            raise StoreError("confirmed file retention change required")
+        if not isinstance(retain_extracted_text, bool):
+            raise StoreError("invalid file retention choice")
+        now = float(time.time() if now is None else now)
+        row = self.get_file(user_id, file_id, now=now)
+        if row is None:
+            return None
+        if retain_extracted_text:
+            ttl = self._file_retention_seconds(retention_seconds)
+            from .documents import extract_document
+
+            extracted = extract_document(
+                file_id, row["name"], row["mime"], row["content"],
+                content_encoding=row.get("content_encoding") or "utf8",
+            )
+            retained_json = self._retained_text_json({"segments": extracted["segments"]})
+            expires_at = now + ttl
+        else:
+            retained_json = None
+            expires_at = None
+        with self.lock, self.db:
+            self.db.execute(
+                """
+                UPDATE file_metadata
+                SET retain_extracted_text=?,retention_expires_at=?,retained_text_json=?
+                WHERE file_id=? AND file_id IN (SELECT id FROM files WHERE user_id=?)
+                """,
+                (int(retain_extracted_text), expires_at, retained_json, file_id, user_id),
+            )
+            self._audit_locked(
+                user_id, "file.retention_updated",
+                {"file_id": file_id, "retain_extracted_text": retain_extracted_text,
+                 "retention_expires_at": expires_at}, now,
+            )
+        return self.get_file(user_id, file_id, now=now)
+
     def add_file(
         self, user_id: str, name: str, mime: str, content: str, now: float | None = None,
         *, content_encoding: str = "utf8", format_name: str = "text",
         size_bytes: int | None = None, sha256: str | None = None,
         safety_status: str = "safe", overview: dict[str, Any] | None = None,
+        retention: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        now = time.time() if now is None else now
+        now = float(time.time() if now is None else now)
+        if retention is None:
+            retention = {}
+        if not isinstance(retention, dict) or set(retention) - {
+            "retain_extracted_text", "retention_seconds", "retained_text", "retention_expires_at"
+        }:
+            raise StoreError("invalid file retention")
+        retain_extracted = retention.get("retain_extracted_text", False)
+        if not isinstance(retain_extracted, bool):
+            raise StoreError("invalid file retention choice")
+        retained_text = retention.get("retained_text")
+        retention_expires_at = retention.get("retention_expires_at")
+        retention_seconds = retention.get("retention_seconds")
+        if not retain_extracted and (retained_text is not None or retention_expires_at is not None):
+            raise StoreError("retention metadata requires retained text")
         if not isinstance(content, str) or content_encoding not in {"utf8", "base64"}:
             raise StoreError("invalid file content")
         if format_name not in {"text", "markdown", "csv", "json", "pdf", "docx", "xlsx"}:
@@ -3763,6 +4155,27 @@ class Store:
         if actual_hash != hashlib.sha256(raw).hexdigest():
             raise StoreError("file hash does not match content")
         file_id = _new_id()
+        retained_json = None
+        if retain_extracted:
+            if retained_text is None:
+                if retention_expires_at is not None:
+                    raise StoreError("retention expiry is managed by the retention window")
+                ttl = self._file_retention_seconds(retention_seconds)
+                from .documents import extract_document
+
+                extracted = extract_document(
+                    file_id, name, mime, content, content_encoding=content_encoding
+                )
+                retained_text = {"segments": extracted["segments"]}
+                retention_expires_at = now + ttl
+            if (
+                isinstance(retention_expires_at, bool)
+                or not isinstance(retention_expires_at, (int, float))
+                or not math.isfinite(retention_expires_at)
+                or retention_expires_at <= now
+            ):
+                raise StoreError("file retention expiry must be in the future")
+            retained_json = self._retained_text_json(retained_text)
         with self.lock, self.db:
             usage = self.db.execute(
                 """
@@ -3781,24 +4194,30 @@ class Store:
             self.db.execute(
                 """
                 INSERT INTO file_metadata(
-                    file_id,format,content_encoding,size_bytes,sha256,safety_status,overview_json
-                ) VALUES(?,?,?,?,?,?,?)
+                    file_id,format,content_encoding,size_bytes,sha256,safety_status,overview_json,
+                    retain_extracted_text,retention_expires_at,retained_text_json
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     file_id, format_name, content_encoding, actual_size, actual_hash,
-                    safety_status, overview_text,
+                    safety_status, overview_text, int(retain_extracted),
+                    retention_expires_at if retain_extracted else None, retained_json,
                 ),
             )
             self._audit_locked(
                 user_id,
                 "file.added",
-                {"file_id": file_id, "format": format_name, "sha256": actual_hash},
+                {"file_id": file_id, "format": format_name, "sha256": actual_hash,
+                 "retain_extracted_text": retain_extracted,
+                 "retention_expires_at": retention_expires_at if retain_extracted else None},
                 now,
             )
             row = self.get_file(user_id, file_id)
         return dict(row) if row else {}
 
-    def list_files(self, user_id: str) -> list[dict[str, Any]]:
+    def list_files(self, user_id: str, now: float | None = None) -> list[dict[str, Any]]:
+        if now is not None:
+            self.purge_expired_retention(user_id, now)
         with self.lock:
             rows = self.db.execute(
                 """
@@ -3806,7 +4225,8 @@ class Store:
                     file_metadata.format,file_metadata.content_encoding,
                     file_metadata.size_bytes,file_metadata.size_bytes AS size,
                     file_metadata.sha256,file_metadata.safety_status,
-                    file_metadata.overview_json
+                    file_metadata.overview_json,file_metadata.retain_extracted_text,
+                    file_metadata.retention_expires_at,file_metadata.retained_text_json
                 FROM files
                 LEFT JOIN file_metadata ON file_metadata.file_id=files.id
                 WHERE files.user_id=? ORDER BY files.created_at DESC
@@ -3815,14 +4235,19 @@ class Store:
             ).fetchall()
         return [_file_as_dict(row) or {} for row in rows]
 
-    def get_file(self, user_id: str, file_id: str) -> dict[str, Any] | None:
+    def get_file(
+        self, user_id: str, file_id: str, now: float | None = None
+    ) -> dict[str, Any] | None:
+        if now is not None:
+            self.purge_expired_retention(user_id, now)
         with self.lock:
             row = self.db.execute(
                 """
                 SELECT files.*,file_metadata.format,file_metadata.content_encoding,
                     file_metadata.size_bytes,file_metadata.size_bytes AS size,
                     file_metadata.sha256,file_metadata.safety_status,
-                    file_metadata.overview_json
+                    file_metadata.overview_json,file_metadata.retain_extracted_text,
+                    file_metadata.retention_expires_at,file_metadata.retained_text_json
                 FROM files
                 LEFT JOIN file_metadata ON file_metadata.file_id=files.id
                 WHERE files.id=? AND files.user_id=?
@@ -4051,8 +4476,8 @@ class Store:
             for row in self.list_goals(user_id)
         ]
         files = []
-        for metadata in self.list_files(user_id):
-            row = self.get_file(user_id, metadata["id"])
+        for metadata in self.list_files(user_id, now=now):
+            row = self.get_file(user_id, metadata["id"], now=now)
             if row is None:
                 continue
             files.append({
@@ -4067,6 +4492,8 @@ class Store:
                 "safety_status": row["safety_status"] or "safe",
                 "overview": row.get("overview") or {},
                 "created_at": row["created_at"],
+                "retain_extracted_text": bool(row.get("retain_extracted_text", False)),
+                "retention_expires_at": row.get("retention_expires_at"),
             })
         preferences = self.get_notification_preferences(user_id)
         conversation_preferences = self.get_conversation_preferences(user_id)
@@ -4077,6 +4504,9 @@ class Store:
             ).fetchone()
         brief_schedule = self._brief_schedule_dict(brief_schedule_row) if brief_schedule_row else None
         brief_outbox = self.list_brief_outbox(user_id, MAX_BRIEF_OUTBOX)
+        provenance = self.export_provenance(user_id)
+        calendar = self.export_calendar(user_id)
+        notification_controls = self.export_notification_controls(user_id)
         return {
             "format": "rex-v1-backup",
             "version": 1,
@@ -4102,6 +4532,7 @@ class Store:
                 )
             },
             "conversation_preferences": conversation_preferences,
+            "personalization_proposals": self.export_personalization_proposals(user_id),
             "conversation_turns": [
                 {
                     "role": row["role"], "content": row["content"],
@@ -4117,6 +4548,9 @@ class Store:
                 }
                 for row in brief_outbox
             ],
+            **provenance,
+            **calendar,
+            **notification_controls,
         }
 
     def restore_data(self, user_id: str, data: dict[str, Any], now: float | None = None) -> dict[str, int]:
@@ -4131,7 +4565,9 @@ class Store:
             for name in (
                 "memories", "memory_history", "memory_derivatives", "tasks", "task_history",
                 "approvals", "long_tasks", "notifications", "files", "goals",
-                "conversation_turns", "brief_outbox"
+                "conversation_turns", "brief_outbox", "people",
+                "personal_preferences", "personal_promises", "calendar_events",
+                "notification_type_preferences", "personalization_proposals"
             )
         }
         if any(not isinstance(items, list) or len(items) > 1000 for items in sections.values()):
@@ -4174,8 +4610,30 @@ class Store:
         brief_due_times = [item["due_at"] for item in brief_outbox]
         if len(brief_due_times) != len(set(brief_due_times)):
             raise StoreError("duplicate brief due time in backup")
+        try:
+            provenance = self.validate_provenance_backup(
+                sections["people"], sections["personal_preferences"], sections["personal_promises"]
+            )
+        except ProvenanceError as exc:
+            raise StoreError(str(exc)) from exc
+        try:
+            calendar_events = self.validate_calendar_backup(sections["calendar_events"])
+        except CalendarError as exc:
+            raise StoreError(str(exc)) from exc
+        try:
+            notification_controls = self.validate_notification_controls_backup(
+                sections["notification_type_preferences"]
+            )
+        except NotificationControlError as exc:
+            raise StoreError(str(exc)) from exc
         if sum(item["size_bytes"] for item in files) > MAX_USER_FILE_BYTES:
             raise StoreError("backup file content exceeds the restore limit")
+        try:
+            personalization_proposals = self.validate_personalization_proposals_backup(
+                sections["personalization_proposals"]
+            )
+        except PersonalizationError as exc:
+            raise StoreError(str(exc)) from exc
         preferences = (
             self._validate_backup_preferences(data["notification_preferences"])
             if data.get("notification_preferences") is not None
@@ -4185,6 +4643,13 @@ class Store:
         if len(exported_task_ids) != len(set(exported_task_ids)):
             raise StoreError("duplicate task id in backup")
         with self.lock, self.db:
+            self.db.execute("DELETE FROM notification_type_preferences WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM calendar_events WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM person_aliases WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM person_registry WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM personal_preferences WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM personalization_proposals WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM personal_promises WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM notifications WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM task_history WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM memory_history WHERE user_id=?", (user_id,))
@@ -4572,6 +5037,23 @@ class Store:
                 )
             for file_index, item in enumerate(files):
                 file_id = restored_file_ids[file_index]
+                retain_extracted = bool(
+                    item["retain_extracted_text"]
+                    and item["retention_expires_at"] is not None
+                    and item["retention_expires_at"] > now
+                )
+                retained_json = None
+                if retain_extracted:
+                    from .documents import extract_document
+
+                    try:
+                        extracted = extract_document(
+                            file_id, item["name"], item["mime"], item["content"],
+                            content_encoding=item["content_encoding"],
+                        )
+                        retained_json = self._retained_text_json({"segments": extracted["segments"]})
+                    except Exception as exc:
+                        raise StoreError("could not restore retained document text") from exc
                 self.db.execute(
                     "INSERT INTO files(id,user_id,name,mime,content,created_at) VALUES(?,?,?,?,?,?)",
                     (file_id, user_id, item["name"], item["mime"], item["content"], item["created_at"]),
@@ -4579,12 +5061,15 @@ class Store:
                 self.db.execute(
                     """
                     INSERT INTO file_metadata(
-                        file_id,format,content_encoding,size_bytes,sha256,safety_status,overview_json
-                    ) VALUES(?,?,?,?,?,?,?)
+                        file_id,format,content_encoding,size_bytes,sha256,safety_status,overview_json,
+                        retain_extracted_text,retention_expires_at,retained_text_json
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         file_id, item["format"], item["content_encoding"],
                         item["size_bytes"], item["sha256"], "safe", canonical_json(item["overview"]),
+                        int(retain_extracted), item["retention_expires_at"] if retain_extracted else None,
+                        retained_json,
                     ),
                 )
             for item in goals:
@@ -4601,6 +5086,10 @@ class Store:
                         item["completed_at"],
                     ),
                 )
+            self.restore_provenance_locked(user_id, provenance)
+            self.restore_personalization_proposals_locked(user_id, personalization_proposals)
+            self.restore_calendar_locked(user_id, calendar_events)
+            self.restore_notification_controls_locked(user_id, notification_controls)
             counts = {
                 "memories": len(memories),
                 "tasks": len(tasks),
@@ -4612,6 +5101,16 @@ class Store:
                 "conversation_turns": len(conversation_turns),
                 "brief_outbox": len(brief_outbox),
             }
+            # Keep the established counts shape for older/empty backups.
+            for name in ("people", "personal_preferences", "personal_promises"):
+                if provenance[name]:
+                    counts[name] = len(provenance[name])
+            if calendar_events:
+                counts["calendar_events"] = len(calendar_events)
+            if notification_controls:
+                counts["notification_type_preferences"] = len(notification_controls)
+            if personalization_proposals:
+                counts["personalization_proposals"] = len(personalization_proposals)
             self._audit_locked(user_id, "backup.restored", counts, now)
         return counts
 
@@ -5070,6 +5569,19 @@ class Store:
             raise StoreError("file overview does not match backup content")
         if item.get("safety_status", "safe") != "safe":
             raise StoreError("quarantined files cannot be restored")
+        retain_extracted = item.get("retain_extracted_text", False)
+        if not isinstance(retain_extracted, bool):
+            raise StoreError("invalid file retention backup")
+        retention_expires_at = (
+            cls._number(item, "retention_expires_at", optional=True)
+            if "retention_expires_at" in item else None
+        )
+        created_at = cls._number(item, "created_at")
+        if retain_extracted:
+            if retention_expires_at is None or retention_expires_at <= created_at:
+                raise StoreError("retained file backup needs a valid future expiry")
+        elif retention_expires_at is not None:
+            raise StoreError("disabled file retention cannot have an expiry")
         file_id = item.get("id")
         if file_id is not None and (
             not isinstance(file_id, str) or not file_id or len(file_id) > 180
@@ -5085,7 +5597,9 @@ class Store:
             "size_bytes": prepared["size_bytes"],
             "sha256": prepared["sha256"],
             "overview": overview,
-            "created_at": cls._number(item, "created_at"),
+            "created_at": created_at,
+            "retain_extracted_text": retain_extracted,
+            "retention_expires_at": retention_expires_at,
         }
 
     @classmethod

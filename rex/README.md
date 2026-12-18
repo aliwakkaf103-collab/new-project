@@ -13,6 +13,9 @@ This directory is a new, reversible V1-A prototype. It does **not** replace or m
 - Deterministic Arabic/Arabizi relative-time reminders. Due reminders are claimed atomically and create durable, per-occurrence in-app notifications; retries and database reopen do not duplicate them. `none`, elapsed-minute `interval`, and local-calendar `daily`/`weekly` recurrence rules are supported; daily/weekly tasks retain a naive local anchor across DST, while fixed intervals retain elapsed-time semantics. Additional overdue occurrences remain queued for subsequent claims rather than being silently skipped. Bounded snooze options retain original due time and history. Per-user quiet hours defer due tasks and snoozed notifications until the next local window end, with deterministic DST gap/fold handling for the quiet window. Delivery is **local only**.
 - Inert TXT, Markdown, CSV, JSON, PDF, DOCX, and XLSX records with deterministic local analysis. Uploads use UTF-8 text or compact/whitespace-wrapped base64, are sniffed by content rather than extension alone, and are limited to 5 MiB raw bytes. ZIP/OLE/gzip/Rar/7z containers, macros, external OOXML relationships, XML entities, active PDF features, and archive-expansion limits are rejected before registration.
 - Structural PDF page, DOCX paragraph/table/section, and XLSX sheet/row/column overviews are persisted as bounded metadata without extracted page-text previews. Extraction returns verbatim passages with page, paragraph/table, line, or sheet/cell locators. Formulas remain inert text and are counted, never executed.
+- C1 bounded editable creation supports inert UTF-8 text, Markdown, CSV, and JSON up to 1 MiB, with JSON/CSV validation and Arabic content preservation. Optional extracted-text retention requires confirmation, has a bounded seven-day-default TTL (1 second to 365 days), and expiry clears only derived text while preserving the raw source file. Backup/restore recomputes retained text from the validated source.
+- C2 deterministic conversion supports the same bounded text formats, with line/row-aware CSV/JSON handling, 1 MiB output limits, Arabic preservation, and explicit rejection of binary or ambiguous conversions. It creates a separate inert file and never calls an external converter or executes document content; semantic preservation is not assessed.
+- C3 exact document comparison returns bounded cited segment diffs (500-character quotes, at most 200 changes), source hashes, and truncation metadata through an owner-scoped CSRF-protected API. It is not semantic entailment, translation, OCR, or a persistent comparison archive.
 - Local-only search across the current user's memories, tasks, file names, and file contents, with optional `file_id` scope, owner-only permission labels, verbatim (or bounded verbatim-window) quotes, citations, and Arabic normalization/root variants. There is no separate searchable text index and web search is disabled.
 - Deterministic extractive summaries with requested item bounds, source citations, key figures, recommendations, and heuristic numeric-contradiction flags. No model or external service is used.
 - Synthetic read-only Calendar/Gmail/Drive fixtures with complete, partial, rate-limited, and unavailable states, plus an honest simulated briefing that names missing sources and never invents failed data. The separate `/api/briefs/proactive` brief uses only local user data and is labeled `local_mock` / `live: false`.
@@ -39,7 +42,7 @@ REX_DATA_DIR=data/rex .venv/bin/uvicorn rex.app:get_app --factory --host 0.0.0.0
 
 Open `http://127.0.0.1:8000/` for a local run, or use the platform preview when the process is started through Arena. The server binds to `0.0.0.0`; browser code uses same-origin relative URLs.
 
-`REX_DATA_DIR` is a directory. SQLite creates `rex.db` inside it. The current schema remains v7; existing v4/v5/v6 rows are migrated in place, with one-time rows normalized to `none`, older recurring rows retained as fixed `interval` rules, and additive metadata/occurrence/history tables backfilled. Memory rows receive default provenance metadata; correction history and derivative tables are additive. The document batch adds an additive `file_metadata` table (including bounded structural overview JSON) and backfills existing text-file rows without rewriting their content or changing the schema version. The goals batch adds an additive `goals` table with the same backward-compatible v7 migration approach. The local-tools batch adds `long_task_tools` without changing the v7 schema version or altering existing text-step behavior. The conversation batch adds opt-in `conversation_preferences` and bounded `conversation_turns` tables with the same additive v7 approach. The scheduled-brief batch adds `brief_schedules` and a bounded `brief_outbox` delivery ledger without changing the v7 schema version. The existing `.gitignore` excludes `data/`; do not commit databases, exports, cookies, or real user content.
+`REX_DATA_DIR` is a directory. SQLite creates `rex.db` inside it. The current schema remains v7; existing v4/v5/v6 rows are migrated in place, with one-time rows normalized to `none`, older recurring rows retained as fixed `interval` rules, and additive metadata/occurrence/history tables backfilled. Memory rows receive default provenance metadata; correction history and derivative tables are additive. The document batch adds an additive `file_metadata` table (including bounded structural overview JSON) and backfills existing text-file rows without rewriting their content or changing the schema version. C1 adds nullable/boolean retention columns for optional derived-text TTL; legacy rows default to retention disabled. The goals batch adds an additive `goals` table with the same backward-compatible v7 migration approach. The local-tools batch adds `long_task_tools` without changing the v7 schema version or altering existing text-step behavior. The conversation batch adds opt-in `conversation_preferences` and bounded `conversation_turns` tables with the same additive v7 approach. The scheduled-brief batch adds `brief_schedules` and a bounded `brief_outbox` delivery ledger without changing the v7 schema version. The existing `.gitignore` excludes `data/`; do not commit databases, exports, cookies, or real user content.
 
 ### Optional encryption at rest
 
@@ -65,8 +68,8 @@ This is a **local foundation**, not a claim of complete V1-A, V1-B, or V1-C read
 
 - live web search, live voice, or a real provider integration. Chat is wired to the free-model brain (`rex/model_brain.py`) only as a fallback after deterministic local commands, and only when a credential is injected via the `REX_GROQ_API_KEY` environment variable together with `REX_GROQ_ZERO_RETENTION_CONFIRMED=true` and `REX_MODEL_PRIVATE_OPT_IN=true`; without them, or on provider error/429, chat degrades honestly to `local_mock` / `live: false`. The model only proposes tools; every proposal passes local review first (the specialist mutual veto when `rex/specialists.py` is present, otherwise the same argument normalization the tool endpoint uses), the local catalog — not the model — decides whether approval is required, and approval payloads carry the normalized arguments so an approved card can actually match and execute. Proposals for tools with no local executor yet (for example `goal.create` or `memory.correct`) or with invalid arguments are returned as `rejected_local_review` with findings and create no approval; write proposals that pass become approval cards and never execute directly. No paid fallback is used, and no superiority over other assistants is claimed without measured blind comparison;
 - autonomous specialist-agent orchestration or measured specialist quality; the implemented specialists are deterministic local review helpers with mutual veto, not independent model agents;
-- OCR for image-only PDFs, semantic/vector indexing, document translation, editable document creation, or file conversion; uploaded code and macros are rejected rather than executed. Long-task text steps remain simulations; only the declared read-only local tools execute there, and write tools require explicit approval;
-- automatic encryption migration without the documented offline procedure, production key rotation/recovery, retroactive encryption of legacy plaintext backups, user-selectable extracted-text retention, multipart upload endpoints, folder sharing, or production-grade malware scanning;
+- OCR for image-only PDFs, semantic/vector indexing, document translation, office/PDF creation, or binary/office/PDF conversion; uploaded code and macros are rejected rather than executed. C1–C3 are limited to the bounded editable text workflows and exact structural comparison described above. Long-task text steps remain simulations; only the declared read-only local tools execute there, and write tools require explicit approval;
+- automatic encryption migration without the documented offline procedure, production key rotation/recovery, retroactive encryption of legacy plaintext backups, automatic deletion of raw source files on retention expiry, multipart upload endpoints, folder sharing, or production-grade malware scanning;
 - real OAuth, Telegram, payment, booking, publishing, or external approval submission;
 - external notification channels, production-grade notification frequency caps, or live calendar/follow-up synchronization;
 - general ambiguous natural-language task-title resolution, L2 confirmation for deleting tasks with history, or conversation-promise tracking. Conversation follow-up support is limited to the deterministic opt-in subset described above, not general Arabic/Arabizi NLP;
@@ -99,7 +102,62 @@ The UI labels local answers `local_mock` / `live: false`; a live free-model answ
 - `GET|POST /api/approvals`, `POST /api/approvals/{id}/approve`, `POST /api/approvals/{id}/execute`
 - `GET /api/audit`, `GET /api/export`, `GET /api/export/encrypted`, `POST /api/restore` (exports are encrypted when `REX_STORAGE_KEY` is configured; restore accepts encrypted and legacy open JSON envelopes)
 - `GET|POST /api/files`, `GET|DELETE /api/files/{id}`; JSON upload fields are `name`, `mime`, `content`, and `content_encoding=utf8|base64` (5 MiB decoded limit)
+- `POST /api/documents/create`, `POST /api/documents/convert`, `POST /api/documents/compare` (bounded editable text/Markdown/CSV/JSON workflows, optional retention, and exact cited comparison), `POST /api/files/{id}/retention`, `GET /api/files/{id}/retained-text`, `POST /api/files/retention/cleanup`
 - `POST /api/files/{id}/analyse`, `POST /api/files/{id}/extract`, `POST /api/files/{id}/summarise` (alias `/summarize`; optional `max_items=1..20`)
 - `GET /api/search?q=...&file_id=...` (`file_id` is optional and restricts results to that owned file)
 
 State-changing API calls require the `X-Rex-CSRF` header returned by login/signup/`GET /api/me`.
+
+### D1 — offline personalization proposals and rollback
+
+- No automatic preference learning is performed by `RexService.chat`; proposal creation
+  requires an explicit caller request and `consent: true`.
+- `/api/personalization/proposals` records only local `personalization` preferences for
+  `tone`, `language`, and `response_length`. Values are allowlisted; Arabic aliases
+  `رسمي`, `مختصرة`, `مفصل`, `عربي`, `انجليزي`, `تلقائي`, and `عادي` are normalized.
+  `syrian`, `formal`, `concise`, `detailed`, `ar`, `en`, `auto`, and `normal` are also
+  supported. Unsupported values are rejected rather than interpreted by a model.
+- A proposal captures the previous value, previous consent, and previous confirmation
+  timestamp. Apply, rollback, and discard each require a separate JSON body with
+  `confirm: true`; omitting it produces HTTP 409. Only the proposal owner can apply,
+  roll back, or discard it. Applied changes affect preference storage only, not chat or
+  external behavior by themselves.
+- Rollback restores the captured value and consent; if no preference existed before the
+  proposal, rollback removes the newly created preference. A proposal has one terminal
+  transition: `proposed` -> `applied` -> `rolled_back`, or `proposed` -> `rejected`.
+- At most 100 proposal records per owner are retained; personal preference bounds remain
+  unchanged. This is deterministic local workflow state, not a language-model preference
+  optimizer and not evidence that a live model consumed the preference.
+- Offline export includes proposal state and rollback metadata. Restore validates the
+  complete backup before mutation, replaces owner-scoped proposal records, and generates
+  fresh local proposal ids. It never accepts another owner's user id or external delivery.
+  Account deletion includes proposal rows in its preview and final owner-scoped cleanup.
+
+### D2 — bounded follow-up resolution, negation, and ambiguity
+
+- D2 remains opt-in through conversation history and uses only the latest user turn plus
+  its immediately following local response. Clarification responses carry their candidate
+  context forward; a newer substantive response without candidates invalidates older
+  context. Candidate ids are checked against current rows owned by the same user.
+- Supported ellipsis forms include Arabic pronouns (`ها`, `ه`, `و`), explicit object
+  forms such as «أنجز الهدف» / «احذف الذاكرة», English `it`/`that`/`this` and object
+  forms, and first-through-fifth ordinal selection. A unique current candidate can be
+  completed, deleted, or corrected where the existing local store supports that action.
+  Reminder rescheduling/editing still requires an explicit clarification; it is not
+  silently inferred.
+- Negated local commands (`لا`, `ليس`, `ما` with a recognized command, `not`,
+  `don't`, and `do not` forms) are local no-ops with `changed: false`; they never fall
+  through to a model or execute a delete/edit. Explicit correction negation supports
+  forms such as «لا، English», «ليس، French», «غير صحيح: German», «مش هيك: Spanish»,
+  and `no: Italian`. Multiword correction values require a comma/colon so a negated
+  command cannot be mistaken for a replacement value. Negation inside a saved fact is
+  preserved as content.
+- Missing, stale, cross-owner, mixed-type, and multiple candidates return
+  `clarification: true` with an `ambiguity.reason` and at most five candidate summaries;
+  no first-row fallback or mutation occurs. Direct multi-match goal/memory commands use
+  the same structured ambiguity response. Ordinary questions such as «ما هي مهامي» are
+  not treated as negated commands.
+- This is a bounded deterministic command grammar, not complete Arabic/Arabizi NLP or
+  general ambiguous task-title resolution. Unknown wording remains unresolved and may
+  use the existing honest local/model fallback; no external delivery or autonomous
+  execution is added.

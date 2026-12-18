@@ -1,0 +1,362 @@
+"""Owner-scoped local calendar events; no provider or delivery client."""
+from __future__ import annotations
+
+import math
+import secrets
+import time
+from datetime import datetime, timedelta
+from typing import Any
+
+from .scheduling import DEFAULT_TIMEZONE, ScheduleError, get_zone, resolve_local
+
+MAX_CALENDAR_EVENTS_PER_USER = 500
+MAX_CALENDAR_BUFFER_MINUTES = 1440
+MAX_CALENDAR_EVENT_SECONDS = 366 * 24 * 60 * 60
+
+
+class CalendarError(ValueError):
+    def __init__(self, message: str, code: str = "invalid_calendar"):
+        super().__init__(message)
+        self.code = code
+
+
+def _zone(name: str):
+    try:
+        return get_zone(name)
+    except ScheduleError as exc:
+        raise CalendarError(str(exc)) from exc
+
+
+def _text(value: Any, label: str, maximum: int, *, required: bool = False) -> str:
+    if not isinstance(value, str):
+        raise CalendarError(f"invalid {label}")
+    result = value.strip()
+    if len(result) > maximum or (required and not result) or any(ord(char) < 32 for char in result):
+        raise CalendarError(f"invalid {label}")
+    return result
+
+
+def _buffer(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_CALENDAR_BUFFER_MINUTES:
+        raise CalendarError(f"invalid {label}")
+    return value
+
+
+def _timestamp(value: Any, timezone_name: str, label: str) -> float:
+    if isinstance(value, bool):
+        raise CalendarError(f"invalid {label}")
+    if isinstance(value, (int, float)):
+        result = float(value)
+    elif isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = resolve_local(parsed, _zone(timezone_name))
+            result = parsed.timestamp()
+        except (ValueError, OverflowError, OSError, ScheduleError) as exc:
+            raise CalendarError(f"invalid {label}") from exc
+    else:
+        raise CalendarError(f"invalid {label}")
+    if not math.isfinite(result):
+        raise CalendarError(f"invalid {label}")
+    return result
+
+
+def _backup_time(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise CalendarError(f"invalid backup {label}")
+    result = float(value)
+    if not math.isfinite(result) or result < 0:
+        raise CalendarError(f"invalid backup {label}")
+    return result
+
+
+def _local_label(timestamp: float, timezone_name: str) -> str:
+    return datetime.fromtimestamp(timestamp, _zone(timezone_name)).isoformat()
+
+
+class CalendarMixin:
+    """Persistent local events with explicit conflict and draft boundaries."""
+
+    @staticmethod
+    def _event_dict(row: Any) -> dict[str, Any]:
+        return {
+            "id": row["id"], "title": row["title"], "start_at": row["start_at"],
+            "end_at": row["end_at"], "timezone": row["timezone"],
+            "start_local": _local_label(row["start_at"], row["timezone"]),
+            "end_local": _local_label(row["end_at"], row["timezone"]),
+            "location": row["location"], "description": row["description"],
+            "status": row["status"], "buffer_before_minutes": row["buffer_before_minutes"],
+            "buffer_after_minutes": row["buffer_after_minutes"],
+            "created_at": row["created_at"], "updated_at": row["updated_at"],
+        }
+
+    def _calendar_row(self, user_id: str, event_id: str) -> Any:
+        if not isinstance(event_id, str) or not event_id:
+            raise CalendarError("event not found", "not_found")
+        return self.db.execute(
+            "SELECT * FROM calendar_events WHERE user_id=? AND id=?", (user_id, event_id)
+        ).fetchone()
+
+    def _calendar_conflicts_locked(
+        self, user_id: str, start_at: float, end_at: float,
+        buffer_before: int, buffer_after: int, exclude_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        effective_start = start_at - buffer_before * 60
+        effective_end = end_at + buffer_after * 60
+        conflicts = []
+        for row in self.db.execute(
+            "SELECT * FROM calendar_events WHERE user_id=? AND status='confirmed' ORDER BY start_at,id",
+            (user_id,),
+        ).fetchall():
+            if row["id"] == exclude_id:
+                continue
+            other_start = row["start_at"] - row["buffer_before_minutes"] * 60
+            other_end = row["end_at"] + row["buffer_after_minutes"] * 60
+            if effective_start < other_end and effective_end > other_start:
+                conflicts.append({
+                    "id": row["id"], "title": row["title"],
+                    "start_at": row["start_at"], "end_at": row["end_at"],
+                    "overlap_seconds": max(0.0, min(effective_end, other_end) - max(effective_start, other_start)),
+                })
+        return conflicts
+
+    def create_calendar_event(
+        self, user_id: str, title: str, start_at: Any, end_at: Any,
+        timezone_name: str = DEFAULT_TIMEZONE, location: str = "", description: str = "",
+        buffer_before_minutes: int = 0, buffer_after_minutes: int = 0,
+        now: float | None = None, *, confirm_conflicts: bool = False,
+    ) -> dict[str, Any]:
+        now = float(time.time() if now is None else now)
+        title = _text(title, "event title", 200, required=True)
+        location = _text(location, "event location", 500)
+        description = _text(description, "event description", 5000)
+        _zone(timezone_name)
+        start = _timestamp(start_at, timezone_name, "event start")
+        end = _timestamp(end_at, timezone_name, "event end")
+        if end <= start or end - start > MAX_CALENDAR_EVENT_SECONDS:
+            raise CalendarError("invalid event duration")
+        before = _buffer(buffer_before_minutes, "buffer before")
+        after = _buffer(buffer_after_minutes, "buffer after")
+        with self.lock, self.db:
+            count = self.db.execute(
+                "SELECT COUNT(*) FROM calendar_events WHERE user_id=?", (user_id,)
+            ).fetchone()[0]
+            if count >= MAX_CALENDAR_EVENTS_PER_USER:
+                raise CalendarError("calendar event limit reached")
+            conflicts = self._calendar_conflicts_locked(user_id, start, end, before, after)
+            if conflicts and confirm_conflicts is not True:
+                raise CalendarError("calendar conflict requires confirmation", "conflict")
+            event_id = secrets.token_urlsafe(12)
+            self.db.execute(
+                """
+                INSERT INTO calendar_events(
+                    id,user_id,title,start_at,end_at,timezone,location,description,status,
+                    buffer_before_minutes,buffer_after_minutes,created_at,updated_at
+                ) VALUES(?,?,?,?,?,?,?,?, 'confirmed',?,?,?,?)
+                """,
+                (event_id, user_id, title, start, end, timezone_name, location, description,
+                 before, after, now, now),
+            )
+            self._audit_locked(user_id, "calendar.created", {"event_id": event_id}, now)
+            row = self._calendar_row(user_id, event_id)
+            return {"item": self._event_dict(row), "conflicts": conflicts}
+
+    def get_calendar_event(self, user_id: str, event_id: str) -> dict[str, Any] | None:
+        with self.lock:
+            row = self._calendar_row(user_id, event_id)
+            return self._event_dict(row) if row is not None else None
+
+    def update_calendar_event(
+        self, user_id: str, event_id: str, changes: dict[str, Any],
+        now: float | None = None, *, confirm_conflicts: bool = False,
+    ) -> dict[str, Any]:
+        now = float(time.time() if now is None else now)
+        allowed = {
+            "title", "start_at", "end_at", "timezone", "location", "description",
+            "status", "buffer_before_minutes", "buffer_after_minutes",
+        }
+        if not isinstance(changes, dict) or any(key not in allowed for key in changes):
+            raise CalendarError("invalid calendar update")
+        with self.lock, self.db:
+            row = self._calendar_row(user_id, event_id)
+            if row is None:
+                raise CalendarError("event not found", "not_found")
+            title = _text(changes.get("title", row["title"]), "event title", 200, required=True)
+            location = _text(changes.get("location", row["location"]), "event location", 500)
+            description = _text(changes.get("description", row["description"]), "event description", 5000)
+            timezone_name = changes.get("timezone", row["timezone"])
+            _zone(timezone_name)
+            start = _timestamp(changes.get("start_at", row["start_at"]), timezone_name, "event start")
+            end = _timestamp(changes.get("end_at", row["end_at"]), timezone_name, "event end")
+            if end <= start or end - start > MAX_CALENDAR_EVENT_SECONDS:
+                raise CalendarError("invalid event duration")
+            before = _buffer(changes.get("buffer_before_minutes", row["buffer_before_minutes"]), "buffer before")
+            after = _buffer(changes.get("buffer_after_minutes", row["buffer_after_minutes"]), "buffer after")
+            status = changes.get("status", row["status"])
+            if status not in {"confirmed", "cancelled"}:
+                raise CalendarError("invalid event status")
+            conflicts = [] if status == "cancelled" else self._calendar_conflicts_locked(
+                user_id, start, end, before, after, exclude_id=event_id
+            )
+            if conflicts and confirm_conflicts is not True:
+                raise CalendarError("calendar conflict requires confirmation", "conflict")
+            self.db.execute(
+                """
+                UPDATE calendar_events SET title=?,start_at=?,end_at=?,timezone=?,location=?,
+                    description=?,status=?,buffer_before_minutes=?,buffer_after_minutes=?,updated_at=?
+                WHERE user_id=? AND id=?
+                """,
+                (title, start, end, timezone_name, location, description, status, before, after,
+                 now, user_id, event_id),
+            )
+            self._audit_locked(user_id, "calendar.updated", {"event_id": event_id, "status": status}, now)
+            updated = self._calendar_row(user_id, event_id)
+            return {"item": self._event_dict(updated), "conflicts": conflicts}
+
+    def delete_calendar_event(
+        self, user_id: str, event_id: str, now: float | None = None, *, confirm: bool = False,
+    ) -> bool:
+        if confirm is not True:
+            raise CalendarError("confirmed event deletion required", "confirmation_required")
+        now = float(time.time() if now is None else now)
+        with self.lock, self.db:
+            row = self._calendar_row(user_id, event_id)
+            if row is None:
+                return False
+            self.db.execute("DELETE FROM calendar_events WHERE user_id=? AND id=?", (user_id, event_id))
+            self._audit_locked(user_id, "calendar.deleted", {"event_id": event_id}, now)
+            return True
+
+    def list_calendar_events(
+        self, user_id: str, start_at: Any = None, end_at: Any = None, *,
+        date: str | None = None, view: str = "agenda", timezone_name: str = DEFAULT_TIMEZONE,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        if view not in {"day", "week", "agenda"}:
+            raise CalendarError("invalid calendar view")
+        now = float(time.time() if now is None else now)
+        zone = _zone(timezone_name)
+        if date is not None:
+            try:
+                day = datetime.strptime(date, "%Y-%m-%d").date()
+            except (TypeError, ValueError) as exc:
+                raise CalendarError("invalid calendar date") from exc
+            anchor = datetime.combine(day, datetime.min.time(), tzinfo=zone)
+        else:
+            anchor = datetime.fromtimestamp(now, zone).replace(hour=0, minute=0, second=0, microsecond=0)
+        if view == "week":
+            anchor -= timedelta(days=anchor.weekday())
+        days = 1 if view == "day" else 7
+        range_start = anchor.timestamp()
+        range_end = (anchor + timedelta(days=days)).timestamp()
+        if start_at is not None:
+            range_start = _timestamp(start_at, timezone_name, "range start")
+        if end_at is not None:
+            range_end = _timestamp(end_at, timezone_name, "range end")
+        if range_end <= range_start:
+            raise CalendarError("invalid calendar range")
+        with self.lock:
+            rows = self.db.execute(
+                """
+                SELECT * FROM calendar_events
+                WHERE user_id=? AND status='confirmed' AND start_at<? AND end_at>?
+                ORDER BY start_at,id
+                """,
+                (user_id, range_end, range_start),
+            ).fetchall()
+            items = [self._event_dict(row) for row in rows]
+        return {
+            "items": items, "view": view, "timezone": timezone_name,
+            "start_at": range_start, "end_at": range_end,
+        }
+
+    def invitation_draft(
+        self, user_id: str, event_id: str, recipient: str = "", message: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        now = float(time.time() if now is None else now)
+        recipient = _text(recipient, "invitation recipient", 200)
+        message = _text(message, "invitation message", 1000)
+        with self.lock:
+            row = self._calendar_row(user_id, event_id)
+            if row is None:
+                raise CalendarError("event not found", "not_found")
+            event = self._event_dict(row)
+        body = f"دعوة إلى: {event['title']}\n{event['start_local']} — {event['end_local']}"
+        if event["location"]:
+            body += f"\nالمكان: {event['location']}"
+        if message:
+            body += f"\n{message}"
+        self.record_event(
+            user_id, "calendar.invitation_drafted", {"event_id": event_id}, now,
+        )
+        return {
+            "to": recipient, "subject": f"دعوة: {event['title']}", "body": body,
+            "format": "text/plain", "send": False, "live": False, "external_action": False,
+        }
+
+    # ---- portable backup sections ----------------------------------------
+    def export_calendar(self, user_id: str) -> dict[str, list[dict[str, Any]]]:
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM calendar_events WHERE user_id=? ORDER BY created_at,id", (user_id,)
+            ).fetchall()
+        return {"calendar_events": [{
+            "title": row["title"], "start_at": row["start_at"], "end_at": row["end_at"],
+            "timezone": row["timezone"], "location": row["location"],
+            "description": row["description"], "status": row["status"],
+            "buffer_before_minutes": row["buffer_before_minutes"],
+            "buffer_after_minutes": row["buffer_after_minutes"],
+            "created_at": row["created_at"], "updated_at": row["updated_at"],
+        } for row in rows]}
+
+    def validate_calendar_backup(self, items: Any) -> list[dict[str, Any]]:
+        if not isinstance(items, list) or len(items) > MAX_CALENDAR_EVENTS_PER_USER:
+            raise CalendarError("invalid calendar backup")
+        result = []
+        for item in items:
+            if not isinstance(item, dict):
+                raise CalendarError("invalid calendar event backup")
+            start = _backup_time(item.get("start_at"), "event start")
+            end = _backup_time(item.get("end_at"), "event end")
+            if end <= start or end - start > MAX_CALENDAR_EVENT_SECONDS:
+                raise CalendarError("invalid event duration")
+            timezone_name = item.get("timezone", DEFAULT_TIMEZONE)
+            _zone(timezone_name)
+            status = item.get("status", "confirmed")
+            if status not in {"confirmed", "cancelled"}:
+                raise CalendarError("invalid event status")
+            result.append({
+                "title": _text(item.get("title"), "event title", 200, required=True),
+                "start_at": start, "end_at": end, "timezone": timezone_name,
+                "location": _text(item.get("location", ""), "event location", 500),
+                "description": _text(item.get("description", ""), "event description", 5000),
+                "status": status,
+                "buffer_before_minutes": _buffer(item.get("buffer_before_minutes", 0), "buffer before"),
+                "buffer_after_minutes": _buffer(item.get("buffer_after_minutes", 0), "buffer after"),
+                "created_at": _backup_time(item.get("created_at"), "event created_at"),
+                "updated_at": _backup_time(item.get("updated_at"), "event updated_at"),
+            })
+        return result
+
+    def restore_calendar_locked(self, user_id: str, events: list[dict[str, Any]]) -> None:
+        for item in events:
+            self.db.execute(
+                """
+                INSERT INTO calendar_events(
+                    id,user_id,title,start_at,end_at,timezone,location,description,status,
+                    buffer_before_minutes,buffer_after_minutes,created_at,updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (secrets.token_urlsafe(12), user_id, item["title"], item["start_at"],
+                 item["end_at"], item["timezone"], item["location"], item["description"],
+                 item["status"], item["buffer_before_minutes"], item["buffer_after_minutes"],
+                 item["created_at"], item["updated_at"]),
+            )
+
+
+__all__ = [
+    "CalendarError", "CalendarMixin", "MAX_CALENDAR_BUFFER_MINUTES",
+    "MAX_CALENDAR_EVENTS_PER_USER",
+]

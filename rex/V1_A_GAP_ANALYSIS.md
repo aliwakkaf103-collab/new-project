@@ -2,6 +2,169 @@
 
 This is a working inventory against the uploaded specification, not a claim that the prototype is tier-complete. Live providers, payments, publishing, real account access, and external approvals remain disabled.
 
+## Completed batch B1: owner-scoped provenance registry and consent records (additive v7 tables)
+
+Implemented and tested together:
+
+1. A local people registry with canonical names, normalized alias lookup, owner isolation, and duplicate-identity rejection.
+2. Confirmed local merges that retain aliases, canonicalize affected memory person labels, preserve correction history, and mark linked derivatives for review. Merges never contact an external service.
+3. Explicit-consent personal preferences and promises with category/status filters, bounded storage, metadata-only audit events, and confirmed local deletion/status changes.
+4. New additive SQLite tables; the established v7 schema version and existing memory rows are preserved.
+
+Evidence: the focused provenance suite passed **5 tests**; the complete Rex suite passed **176 tests**; the full repository run passed **1563 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: this is an API/store increment, not a new browser workflow. External or unregistered derivative purges remain later work; backup/restore coverage for people/preferences/promises is completed in F4 below. Open-format import preview/apply is covered in B2. No live model, linking, publishing, payment, or secret handling was added.
+
+## Completed batch B2: bounded open-format import preview and confirmed apply
+
+Implemented and tested together:
+
+1. Local JSON and JSONL parsing with a 1 MB content bound, 200-item bound, field validation, and Unicode-preserving Arabic values.
+2. Identity-based duplicate detection, existing-memory/task conflict reporting, explicit-consent blocking for memories, and pending-task-only import scope.
+3. Persistent preview batches and an explicitly confirmed, atomic local apply. Conflicts are skipped rather than overwritten; invalid or unsupported rows never execute.
+4. Existing memory/task validators and audit/history paths are reused; import preview metadata is not an external delivery or publishing action.
+
+Evidence: the combined provenance/import focused suite passed **10 tests**; the complete Rex suite passed **181 tests**; the full repository run passed **1568 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: occurrence/history import and automatic conflict resolution are not implemented. Transient import-batch preview metadata is intentionally not restored; provenance/consent backup sections are covered in F4. There is no browser import control or external derivative purge. No live provider, payment, secret, linking, or publishing path was added.
+
+## Completed batch F1: persistent authentication failure windows and security-header evidence
+
+Implemented and tested together:
+
+1. SQLite-backed authentication failure windows keyed by a hash of client host and normalized username; raw usernames and passwords are not stored in the rate-limit table.
+2. Five-failure/15-minute bound, generic 429 responses with `Retry-After`, window expiry, persistence across reopen, and reset after successful signup/login.
+3. Regression coverage for CSRF rejection, `no-store`, `nosniff`, `no-referrer`, and the deliberate absence of cross-origin CORS permission.
+
+Evidence: the focused security suite passed **4 tests**; the complete Rex suite passed **185 tests**; the full repository run passed **1572 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: this is a local prototype control, not production-grade distributed rate limiting. Device accessibility/offline tests, production key rotation/recovery, and clean-environment encrypted-restore drills remain later F work. Cross-origin CORS remains disabled by design.
+
+## Completed batch F2: confirmed account deletion across derived local stores
+
+Implemented and tested together:
+
+1. A deletion preview enumerates every owner-scoped table through parameterized schema inspection and constant SQL count queries; indirect rows use the existing foreign-key cascade boundary.
+2. Explicit confirmation is required. Deletion runs in one transaction, deletes the user, verifies no owner rows or foreign-key violations remain, and rolls back on an incomplete result.
+3. The API requires CSRF, clears the current session cookie, and returns `external_action: false`. Tests populate memories, tasks/notifications, goals, approvals, long tasks, files/metadata, conversation state, provenance, preferences, promises, and import previews, while preserving another user's data.
+
+Evidence: the focused security suite passed **6 tests**; the complete Rex suite passed **187 tests**; the full repository run passed **1574 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: deletion is local and does not erase external derivatives or prove secure deletion of backups/caches. Authentication rate-limit hashes are not a substitute for a production identity-deletion/recovery policy. Device accessibility/offline tests and clean-environment restore drills remain later F work.
+
+## Completed batch F3: local PWA accessibility and offline-shell contracts
+
+Implemented and tested together:
+
+1. Added a keyboard skip link and a focusable main landmark; retained Arabic RTL live regions and verified labeled visible inputs without positive tabindex values.
+2. Corrected warning-gold and focus-outline colors to meet the tested AA text and 3:1 non-text contrast thresholds on the shell backgrounds.
+3. Added local manifest assertions and a mocked service-worker contract test proving offline navigation falls back to the cached shell while `/api/` requests are not intercepted. No push subscription or external delivery was added.
+
+Evidence: the focused PWA suite passed **3 tests**; the complete Rex suite passed **190 tests**; the full repository run passed **1577 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: these are static and mocked-browser contracts, not a declared-device keyboard/screen-reader/contrast matrix or a real install/push-limit test. Production key rotation/recovery and clean-environment encrypted-restore drills remain later F work.
+
+## Completed batch F4: provenance-aware portable backup and fresh-store restore
+
+Implemented and tested together:
+
+1. Added additive, version-compatible `people`, `personal_preferences`, and `personal_promises` backup sections without user IDs, passwords, sessions, or database identifiers.
+2. Restore validates bounds, Arabic text, alias uniqueness, explicit consent, timestamps, and statuses before deleting anything; it reinserts fresh person/promise IDs inside the existing transaction.
+3. Fresh-store tests verify Arabic values, aliases, consent, memory person labels, another user's preservation, audit verification, legacy backups without the new sections, and atomic rejection of unconfirmed or duplicate records.
+
+Evidence: the focused portability/provenance/store set passed **16 tests**; the complete Rex suite passed **193 tests**; the full repository run passed **1580 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: transient import-preview batches are intentionally not restored. This is an open-format fresh-store drill, not a production key rotation/recovery certification. External/cache/backup secure erasure remains outside local deletion. F5 adds a synthetic fresh-process encrypted-restore drill below.
+
+## Completed batch F5: fresh-process encrypted recovery and expiry evidence
+
+Implemented and tested together:
+
+1. A subprocess opens a SQLCipher database with a synthetic test key, restores an authenticated Arabic memory/preference/person export into a new user, and verifies the recovered records without retaining the source process state.
+2. Session and approval expiry are checked after closing and reopening the database; expired approvals remain non-executable and are marked expired.
+3. Existing wrong-key/tamper rejection coverage remains intact; no production key rotation, credential recovery, or external service was added.
+
+Evidence: the focused recovery suite passed **2 tests**; the complete Rex suite passed **195 tests**; the full repository run passed **1582 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: this is one synthetic local recovery drill, not a production key rotation/recovery runbook, secure erasure certification, or declared-device acceptance matrix.
+
+## Completed batch E1: local calendar events, conflict buffers, and unsent invitation drafts
+
+Implemented and tested together:
+
+1. Added owner-scoped persistent calendar events with Arabic text, IANA time zones, day/week/agenda queries, editing, confirmed deletion, and bounded buffers.
+2. Buffer-aware overlap analysis requires explicit `confirm_conflicts` before saving a conflicting local event; cancelled events are excluded and updates do not conflict with themselves.
+3. Invitation drafts contain local event details but explicitly set `send: false`, `live: false`, and `external_action: false`; audit events contain only the event ID and never recipient/message content.
+4. Calendar events are included in portable backup/restore and confirmed account-deletion enumeration with fresh restore IDs and tenant isolation.
+
+Evidence: the focused calendar/security/portability set passed **14 tests**; the complete Rex suite passed **200 tests**; the full repository run passed **1587 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: this is a local calendar API/store increment, not a synced Google Calendar integration or sent invitation. Grouped notification digests/frequency caps and complete missed-promise workflows remain later E work.
+
+## Completed batch E2a: grouped inbox and consented per-type controls
+
+Implemented and tested together:
+
+1. Added grouped task/brief inbox views while retaining the established flat notification items for compatibility.
+2. Added persistent per-type enable controls for task reminders and local briefs. Opting out defers work without consuming it; re-enabling delivers it, and another tenant's controls are unchanged.
+3. Added bounded digest-delay, frequency-cap, and window fields plus explicit in-app channel consent. Non-in-app channels and missing consent are rejected; no external channel was enabled.
+4. Included controls in portable backup/restore and account-deletion enumeration with owner isolation.
+
+Evidence: the focused notification/control/security/portability/calendar set passed **28 tests**; the complete Rex suite passed **204 tests**; the full repository run passed **1591 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: E2a persists digest/cap preferences but does not yet enforce digest delivery or frequency caps during `deliver_due`; E2b covers task enforcement below. Brief digest/cap scheduling and missed-promise reschedule/complete/drop tracking remain later E work.
+
+## Completed batch E2b: task digest release and frequency-cap enforcement
+
+Implemented and tested together:
+
+1. New task reminders can be inserted in `digest` status with a bounded release time; due digest rows transition to unread exactly once and record `digest_delivered` history/audit metadata.
+2. Quiet hours and per-type opt-out defer due digest rows without losing them; re-enabling or quiet-window release delivers them once.
+3. A positive per-window frequency cap defers new task claims with `reason: frequency_cap`, leaving tasks pending until the window expires. Existing occurrence deduplication and task recurrence advancement remain transactional.
+4. `digest` is accepted by notification backup validation, with fresh-store restore and exactly-once release coverage.
+
+Evidence: the focused delivery/control/notification/scheduling set passed **18 tests**; the complete Rex suite passed **208 tests**; the full repository run passed **1595 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: digest grouping is per notification and in-app only; no external channel is sent. Brief outbox digest-delay/frequency-cap scheduling is not yet enforced, and missed-promise tracking remains later E work.
+
+## Completed batch C1: bounded editable document creation and retention
+
+Implemented and tested together:
+
+1. Added deterministic creation for inert UTF-8 text, Markdown, CSV, and JSON documents, with Arabic content preserved and JSON/CSV structure validated before registration.
+2. Creation is limited to 1 MiB and rejects binary, macro/active, path-like, malformed, and oversized inputs. No code or formula is executed.
+3. Added optional extracted-text retention with explicit confirmation, a 1-second to 365-day TTL (seven-day default), bounded retained JSON, and expiry cleanup that preserves the raw inert source file.
+4. Added owner-scoped creation, retained-text, retention-update, and cleanup APIs. Retention state is included in validated backup/restore; derived text is recomputed from the source instead of trusted from backup data.
+
+Evidence: the focused creation/document/portability/security set passed **27 tests**; the complete Rex suite passed **213 tests**; the full repository run passed **1600 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: creation is not a word-processor or office/PDF generator. Raw files retain the existing per-user count/byte limits and are deleted only explicitly; expiry applies only to optional derived text. OCR, semantic indexing, multipart upload, and production malware/quarantine review remain unimplemented.
+
+## Completed batch C2: deterministic safe text conversion
+
+Implemented and tested together:
+
+1. Added bounded conversion among inert text, Markdown, CSV, and JSON using local standard-library parsers/serializers only.
+2. Text/Markdown conversion is line-oriented, CSV conversion preserves rows, and JSON is handled as data with Arabic text preserved. CSV output uses deterministic quoting and line endings.
+3. Binary office/PDF sources, unsupported target formats, malformed input, ambiguous JSON-to-CSV shapes, and outputs above 1 MiB are rejected. No model, external converter, upload, macro, or code execution is involved.
+4. `POST /api/documents/convert` requires an owned source file, creates a separate inert output file, supports the same optional retention controls as C1, and leaves the source unchanged.
+
+Evidence: the focused creation/conversion/document/portability/security set passed **30 tests**; the complete Rex suite passed **216 tests**; the full repository run passed **1603 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: conversion is structural, not semantic; semantic preservation is explicitly `not_assessed`. JSON-to-CSV accepts only arrays of rows/objects or the converter's row envelope. Office/PDF conversion, translation, OCR, and external upload remain unimplemented.
+
+## Completed batch C3: bounded cited document comparison
+
+Implemented and tested together:
+
+1. Added deterministic exact-segment comparison for two owned inert documents, with source hashes, formats, segment counts, and page/line/cell locators where available.
+2. Comparison returns bounded quotes (500 characters per side), at most 200 changes by default/request limit, explicit change counts, and truncation metadata. It does not claim semantic equivalence, translation, or entailment.
+3. `POST /api/documents/compare` requires CSRF and owner access to both files, records only IDs/hashes/counts in audit, and performs no external action or persistent comparison archive.
+
+Evidence: the focused creation/conversion/comparison/document/portability/security set passed **32 tests**; the complete Rex suite passed **218 tests**; the full repository run passed **1605 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
+
+Limits: comparison is an exact structural diff, not semantic analysis. It does not persist a comparison report, provide OCR, perform semantic/vector ranking, or enable folder sharing/external upload. C1–C3 are complete for the declared bounded text workflows; binary/office/PDF creation and conversion remain outside scope.
+
 ## Completed batch: task and reminder lifecycle (schema v6)
 
 Implemented and focused-tested together:
@@ -102,14 +265,14 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 ### C — Safe files and document workflows (partial)
 
 - OCR for image-only/scanned PDFs, semantic/vector ranking, folder sharing, and a persistent encrypted search index are not implemented. Search extracts from the owned source on demand. SQLite/JSON storage is plaintext by default; optional SQLCipher/AES-256-GCM requires an explicit high-entropy environment key and offline migration for an existing database, and legacy plaintext backups are not retroactively encrypted.
-- Multipart upload endpoints, user-selectable extracted-text retention, production malware scanning, and quarantine review workflows remain outside the bounded JSON/base64 intake path.
+- Multipart upload endpoints and production malware scanning/quarantine review remain outside the bounded JSON/base64 intake path. C1 adds optional expiring extracted-text retention; raw source files remain until explicit deletion.
 - Summary focus/output-language controls and translation are not implemented; contradiction detection is a conservative numeric-label heuristic, not a general semantic entailment check.
-- Editable document creation (CAP-A-038), safe conversion (CAP-A-039), and document comparison (CAP-A-040) remain later boundaries.
+- C1 editable creation (CAP-A-038), C2 bounded text conversion (CAP-A-039), and C3 exact cited comparison (CAP-A-040) are complete for the declared text workflows. Binary/office/PDF creation/conversion, OCR, semantic ranking, sharing, and persistent comparison archives remain outside scope.
 
 ### D — Conversation and personalization
 
-- Persistent opt-in conversation state and a bounded deterministic Arabic/Arabizi negation/correction/ordinal subset are implemented. General ellipsis resolution, full Arabic/Arabizi negation, ordinal references outside goals, and one-question clarification for every ambiguous intent remain unimplemented.
-- Consent-based tone/preference proposals and rollback; no silent durable learning.
+- Persistent opt-in conversation state and the bounded deterministic D2 subset are implemented: context-checked pronoun/object/ordinal references, explicit negated-command no-ops, correction negation, and structured ambiguity for goals, tasks, and memories. General Arabic/Arabizi NLP, every possible negation, and one-question clarification for every ambiguous intent remain unimplemented.
+- D1 consent-based tone/preference proposals, explicit apply, rollback/discard, and backup/deletion integration are implemented; chat does not silently learn durable preferences.
 - Open conversation export is implemented without system prompts or cross-user data; conversation branching and inherited external approvals remain unimplemented.
 - Live free-model routing remains declared degradation. The environment probe found no local `transformers`/`torch`/`ollama` runtime, LiteLLM could not reach its model-cost endpoint, and no authorized free provider credential is available; no paid fallback or real account connection is enabled.
 - Syrian Arabic voice preparation is limited to bounded owner-supplied text normalization, a SHA-256 audit digest, and explicit readiness flags. `GET /api/voice/syrian/readiness` and `POST /api/voice/syrian/text-preview` generate no audio, clone no voice, read no TTS credential, contact no provider, and perform no external delivery; real voice activation requires separate explicit approval.
@@ -127,15 +290,15 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 - Evidence: the complete Rex suite passed **129 tests in 17.97s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1511 passed, 10 skipped, 16 deselected, 3 failed in 170.53s**; the failures remain outside Rex in the same three known tests. Full-run log: `/tmp/rex-full-repo-factory.log`. This proves offline factory wiring only, not a live integration or provider quality.
 - Telegram channel preparation is a disabled catalog/readiness manifest only. It reads no bot token, exposes no send/publish route, and performs no network or external delivery; activation requires separate explicit approval.
 - Evidence: the complete Rex suite passed **115 tests in 17.22s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1497 passed, 10 skipped, 16 deselected, 3 failed in 168.61s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-channels.log`. This is disabled-preparation evidence only, not an activated channel or delivery test.
-- Local day/week/agenda calendar, event creation/editing, conflict/buffer analysis, and invitation drafts without sending.
-- Grouped notification center, per-type disable controls, digest timing, frequency caps, and consented channel preferences.
+- Local day/week/agenda calendar, event creation/editing, conflict/buffer analysis, and invitation drafts without sending (E1 is complete above; live calendar sync remains disabled).
+- Grouped notification center, per-type disable controls, task digest timing/frequency caps, and consented in-app channel preferences (E2a/E2b complete; brief digest/cap scheduling and E3 missed-promise actions remain).
 - Complete missed-promise tracking and neutral reschedule/complete/drop actions.
 
 ### F — Security, PWA, portability, and acceptance evidence
 
-- Auth/session rate limits, CSRF/CORS tests, account deletion across derived stores, and clean-environment restore drills.
-- Keyboard/screen-reader/contrast checks, install/offline/push-limit tests on declared devices.
-- Production key rotation/recovery, deletion/expiry verification, and clean-environment encrypted-restore drills remain outside the optional encryption batch; authenticated backup envelopes and offline SQLCipher migration are implemented locally.
+- External/cache/backup erasure assurance and production key rotation/recovery (F1 authentication/security evidence, F2 local derived-store deletion, F3 local PWA contracts, F4 open-format fresh-store provenance restore, and F5 synthetic fresh-process encrypted recovery/expiry evidence are complete above).
+- Real keyboard/screen-reader/contrast and install/offline/push-limit tests on declared devices (F3 local markup, contrast, manifest, and mocked offline-shell contracts are complete above).
+- Production key rotation/recovery and production deletion/expiry certification remain outside the optional encryption batch; authenticated backup envelopes, offline SQLCipher migration, F4 open-format fresh-store restore, and F5 synthetic fresh-process encrypted recovery/session/approval expiry checks are implemented locally.
 - End-to-end synthetic acceptance evidence with numerator, denominator, environment, data type, and date.
 
 ## Later tiers and external boundaries
@@ -143,3 +306,42 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 - V1-B: invited tester consent/isolation, measured real tasks, defect closure, and officially authorized read-only integrations only.
 - V1-C: deployment, monitoring, alerts, rollback, kill switches, domain/legal verification, and public-launch gates.
 - No live Google/Telegram/voice/model/search/provider connection, payment, publishing, or real external approval is enabled in this repository batch.
+
+## D1 — consent-gated personalization workflows
+
+- Added `rex/personalization.py` and the `Store(PersonalizationMixin)` integration.
+  Proposal creation is an explicit offline operation; chat does not automatically infer
+  or save preferences. Proposal state includes owner, category/key, proposed value,
+  previous value/consent/confirmation time, and `proposed`, `applied`, `rolled_back`, or
+  `rejected` status.
+- Added owner-scoped list/create plus confirmed apply/rollback/discard routes under
+  `/api/personalization/proposals`. All mutations require `confirm: true` and explicit
+  initial consent. Values are allowlisted; arbitrary model-generated values are rejected.
+- Apply/rollback operate only on preference rows; they do not mutate model configuration,
+  issue a notification, contact a provider, or claim external delivery. Rollback restores
+  captured prior state or removes a preference that did not previously exist.
+- Backups validate and restore proposal/rollback metadata with fresh local ids. Account
+  deletion preview and final cleanup include proposal rows. Existing owner-scoped bounds
+  and immediate/enabled preferences remain unchanged.
+- Bounds: 100 proposal records per owner; 200-character input values and 180-character
+  proposal identifiers. No model-based semantic parsing or external preference service is
+  claimed. D2 provides only the bounded follow-up grammar documented in `rex/README.md`;
+  general NLP and unrestricted ambiguous-intent resolution remain outside this batch.
+
+## D2 — bounded follow-up resolution and ambiguity handling
+
+- `RexService` now carries candidate context only through the latest user/reply pair and
+  explicit clarification replies. It resolves current owner-scoped goal, task, and memory
+  rows; stale, mixed-type, cross-owner, and multiple candidates produce clarification
+  metadata rather than a mutation.
+- Added Arabic/Arabizi/English pronoun and object ellipsis forms, first-through-fifth
+  ordinal selection, and structured multi-match responses for direct goal/memory commands.
+  Unique candidates can use existing local complete/delete/correct operations; reminder
+  editing remains an explicit clarification rather than an inferred reschedule.
+- Added deterministic negated-command no-ops and correction negation for the documented
+  Arabic/Arabizi/English forms. Multiword corrections require punctuation to avoid
+  confusing a negated command with a replacement value. Facts containing negation retain
+  their original content and case.
+- Ambiguity responses expose a reason and at most five candidate summaries. No candidate
+  means no first-row fallback. This is not general NLP, unrestricted negation, or a claim
+  of complete ambiguous task-title resolution; no external action was added.

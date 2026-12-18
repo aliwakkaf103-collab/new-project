@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import binascii
 import csv
+import difflib
 import hashlib
 import io
 import json
@@ -52,6 +53,26 @@ OVERVIEW_KEYS = (
     "table_count", "section_count", "formula_cells_inert",
 )
 MAX_FILE_BYTES = 5 * 1024 * 1024
+MAX_CREATED_DOCUMENT_BYTES = 1024 * 1024
+MAX_CONVERTED_DOCUMENT_BYTES = 1024 * 1024
+DEFAULT_FILE_RETENTION_SECONDS = 7 * 24 * 60 * 60
+MAX_FILE_RETENTION_SECONDS = 365 * 24 * 60 * 60
+MAX_RETAINED_EXTRACTED_CHARS = 200_000
+MAX_COMPARISON_CHANGES = 200
+MAX_COMPARISON_TEXT_CHARS = 500
+EDITABLE_FORMATS = {"text", "markdown", "csv", "json"}
+FORMAT_MIME = {
+    "text": "text/plain",
+    "markdown": "text/markdown",
+    "csv": "text/csv",
+    "json": "application/json",
+}
+FORMAT_EXTENSION = {
+    "text": ".txt",
+    "markdown": ".md",
+    "csv": ".csv",
+    "json": ".json",
+}
 MAX_ARCHIVE_ENTRIES = 1000
 MAX_ARCHIVE_EXPANDED_BYTES = 20 * 1024 * 1024
 MAX_ARCHIVE_MEMBER_BYTES = 5 * 1024 * 1024
@@ -451,6 +472,276 @@ def prepare_document(
     return {key: value for key, value in prepared.items() if not key.startswith("_")}
 
 
+def create_document(
+    name: str, content: str | bytes, *, format_name: str | None = None,
+    mime: str | None = None, content_encoding: str = "utf8",
+) -> dict[str, Any]:
+    """Create an inert, editable UTF-8 document without executing its content.
+
+    Creation is deliberately limited to text, Markdown, CSV, and JSON. Binary
+    office/PDF creation and every form of code or macro execution remain outside
+    this boundary. The returned mapping is safe to store through ``Store.add_file``.
+    """
+    if not isinstance(name, str) or not name.strip() or len(name) > 180:
+        raise DocumentError("invalid document name", "invalid_name")
+    raw_name = name
+    name = name.strip()
+    if name != raw_name or name.replace("\\", "/").split("/")[-1] != name or any(
+        ord(character) < 32 for character in name
+    ):
+        raise DocumentError("invalid document name", "invalid_name")
+    if format_name is not None and format_name not in EDITABLE_FORMATS:
+        raise DocumentError("only editable text formats can be created", "editable_format_required")
+    if mime is None:
+        if format_name is not None:
+            mime = FORMAT_MIME[format_name]
+        else:
+            mime = ""
+    declared = document_format(name, mime)
+    if format_name is not None and declared != format_name:
+        raise DocumentError("requested format does not match document type", "type_spoofed")
+    if declared not in EDITABLE_FORMATS:
+        raise DocumentError("only editable text formats can be created", "editable_format_required")
+    resolved_mime = mime or FORMAT_MIME[declared]
+    prepared = _prepare(name, resolved_mime, content, content_encoding)
+    if prepared["size_bytes"] > MAX_CREATED_DOCUMENT_BYTES:
+        raise DocumentError("created document exceeds the creation limit", "file_too_large")
+    if declared == "json":
+        try:
+            value = json.loads(prepared["content"])
+            _json_depth(value)
+        except (json.JSONDecodeError, TypeError, DocumentError) as exc:
+            raise DocumentError("invalid JSON", "invalid_json") from exc
+    elif declared == "csv":
+        try:
+            list(csv.reader(io.StringIO(prepared["content"])))
+        except csv.Error as exc:
+            raise DocumentError("invalid CSV", "invalid_csv") from exc
+    result = {key: value for key, value in prepared.items() if not key.startswith("_")}
+    result.update({
+        "source_file_id": None,
+        "name": name,
+        "mime": resolved_mime,
+        "editable": True,
+        "mode": "local_mock",
+        "live": False,
+        "data_only": True,
+        "instructions_executed": False,
+        "warnings": [],
+    })
+    return result
+
+
+def _conversion_rows(value: Any) -> list[list[Any]]:
+    """Return only JSON shapes that have an unambiguous CSV representation."""
+    if isinstance(value, dict) and isinstance(value.get("rows"), list):
+        value = value["rows"]
+    if not isinstance(value, list) or not value:
+        raise DocumentError("JSON-to-CSV conversion needs an array of rows", "conversion_unsupported")
+    if all(isinstance(row, dict) for row in value):
+        headers: list[str] = []
+        for row in value:
+            for key in row:
+                if not isinstance(key, str):
+                    raise DocumentError("JSON object keys must be strings", "conversion_unsupported")
+                if key not in headers:
+                    headers.append(key)
+        return [headers] + [
+            [_csv_cell(row.get(header)) for header in headers] for row in value
+        ]
+    if all(isinstance(row, list) for row in value):
+        return [[_csv_cell(cell) for cell in row] for row in value]
+    if all(not isinstance(row, (dict, list)) for row in value):
+        return [["value"]] + [[_csv_cell(row)] for row in value]
+    raise DocumentError("JSON-to-CSV conversion needs consistent rows", "conversion_unsupported")
+
+
+def _csv_cell(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _converted_text(value: Any, source_format: str, target_format: str, content: str) -> str:
+    if source_format in {"text", "markdown"} and target_format in {"text", "markdown"}:
+        return content
+    if target_format == "json":
+        if source_format in {"text", "markdown"}:
+            value = {
+                "lines": [
+                    {"line": index, "text": line}
+                    for index, line in enumerate(content.splitlines(), start=1)
+                ]
+            }
+        elif source_format == "csv":
+            value = {"rows": list(csv.reader(io.StringIO(content)))}
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    if target_format == "csv":
+        if source_format == "csv":
+            rows = list(csv.reader(io.StringIO(content)))
+        elif source_format == "json":
+            rows = _conversion_rows(value)
+        else:
+            rows = [["line", "text"]] + [
+                [str(index), line] for index, line in enumerate(content.splitlines(), start=1)
+            ]
+        output = io.StringIO(newline="")
+        writer = csv.writer(output, lineterminator="\n")
+        writer.writerows(rows)
+        return output.getvalue()
+    if source_format == "csv":
+        return "\n".join(
+            f"row {index}: " + " | ".join(row)
+            for index, row in enumerate(csv.reader(io.StringIO(content)), start=1)
+        )
+    return json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
+
+
+def convert_document(
+    name: str, mime: str, content: str | bytes, target_format: str, *,
+    content_encoding: str = "utf8", output_name: str | None = None,
+) -> dict[str, Any]:
+    """Convert bounded inert text formats without running document content.
+
+    Text/Markdown conversion is line-oriented, CSV uses its rows, and JSON is
+    treated as data. Binary office/PDF formats and ambiguous JSON-to-CSV shapes
+    are rejected rather than silently losing structure.
+    """
+    if target_format not in EDITABLE_FORMATS:
+        raise DocumentError("target format is not supported", "conversion_unsupported")
+    prepared = _prepare(name, mime, content, content_encoding)
+    source_format = prepared["format"]
+    if source_format not in EDITABLE_FORMATS:
+        raise DocumentError("binary document conversion is not supported", "conversion_unsupported")
+    source_content = prepared["content"]
+    if source_format == "json":
+        try:
+            value = json.loads(source_content)
+            _json_depth(value)
+        except (json.JSONDecodeError, TypeError, DocumentError) as exc:
+            raise DocumentError("invalid JSON", "invalid_json") from exc
+    elif source_format == "csv":
+        try:
+            rows = list(csv.reader(io.StringIO(source_content)))
+        except csv.Error as exc:
+            raise DocumentError("invalid CSV", "invalid_csv") from exc
+        if len(rows) > MAX_ROWS or any(len(row) > MAX_COLUMNS for row in rows):
+            raise DocumentError("conversion row or column limit exceeded", "document_too_large")
+        value = rows
+    else:
+        value = source_content
+    converted = _converted_text(value, source_format, target_format, source_content)
+    if len(converted.encode("utf-8")) > MAX_CONVERTED_DOCUMENT_BYTES:
+        raise DocumentError("converted document exceeds the conversion limit", "file_too_large")
+    if output_name is None:
+        base = name.rsplit(".", 1)[0] if "." in name else name
+        output_name = base + FORMAT_EXTENSION[target_format]
+    result = create_document(
+        output_name, converted, format_name=target_format,
+        mime=FORMAT_MIME[target_format], content_encoding="utf8",
+    )
+    result.update({
+        "source_format": source_format,
+        "target_format": target_format,
+        "source_sha256": prepared["sha256"],
+        "conversion_method": "deterministic local data conversion; no model or external service",
+        "semantic_preservation": "not_assessed",
+        "warnings": list(result.get("warnings", [])),
+    })
+    return result
+
+
+def _comparison_change(
+    operation: str, left: dict[str, Any] | None, right: dict[str, Any] | None
+) -> dict[str, Any]:
+    change: dict[str, Any] = {"operation": operation}
+    for prefix, segment in (("left", left), ("right", right)):
+        if segment is None:
+            change[f"{prefix}_locator"] = None
+            change[f"{prefix}_text"] = None
+            change[f"{prefix}_text_truncated"] = False
+            continue
+        text = str(segment.get("text", ""))
+        change[f"{prefix}_locator"] = segment.get("locator")
+        change[f"{prefix}_text"] = text[:MAX_COMPARISON_TEXT_CHARS]
+        change[f"{prefix}_text_truncated"] = len(text) > MAX_COMPARISON_TEXT_CHARS
+    return change
+
+
+def compare_documents(
+    left_name: str, left_mime: str, left_content: str | bytes,
+    right_name: str, right_mime: str, right_content: str | bytes, *,
+    left_content_encoding: str = "utf8", right_content_encoding: str = "utf8",
+    limit: int = 100, left_file_id: str | None = None, right_file_id: str | None = None,
+) -> dict[str, Any]:
+    """Return a bounded exact segment diff with citations and no semantic claims."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_COMPARISON_CHANGES:
+        raise DocumentError("invalid comparison limit", "invalid_comparison_limit")
+    left_id = left_file_id or "left"
+    right_id = right_file_id or "right"
+    left = extract_document(
+        left_id, left_name, left_mime, left_content, content_encoding=left_content_encoding
+    )
+    right = extract_document(
+        right_id, right_name, right_mime, right_content, content_encoding=right_content_encoding
+    )
+    left_segments = left["segments"]
+    right_segments = right["segments"]
+    left_texts = [str(segment.get("text", "")) for segment in left_segments]
+    right_texts = [str(segment.get("text", "")) for segment in right_segments]
+    matcher = difflib.SequenceMatcher(None, left_texts, right_texts, autojunk=False)
+    changes: list[dict[str, Any]] = []
+    change_count = 0
+    equal_count = 0
+    for tag, left_start, left_end, right_start, right_end in matcher.get_opcodes():
+        if tag == "equal":
+            equal_count += left_end - left_start
+            continue
+        pair_count = max(left_end - left_start, right_end - right_start)
+        for offset in range(pair_count):
+            left_index = left_start + offset if left_start + offset < left_end else None
+            right_index = right_start + offset if right_start + offset < right_end else None
+            left_segment = left_segments[left_index] if left_index is not None else None
+            right_segment = right_segments[right_index] if right_index is not None else None
+            operation = (
+                "replace" if left_segment is not None and right_segment is not None
+                else "delete" if left_segment is not None else "insert"
+            )
+            change_count += 1
+            if len(changes) < limit:
+                changes.append(_comparison_change(operation, left_segment, right_segment))
+    result = {
+        "left": {
+            "file_id": left_id, "name": left_name, "format": left["format"],
+            "sha256": left["sha256"], "segment_count": len(left_segments),
+        },
+        "right": {
+            "file_id": right_id, "name": right_name, "format": right["format"],
+            "sha256": right["sha256"], "segment_count": len(right_segments),
+        },
+        "changes": changes,
+        "change_count": change_count,
+        "returned_changes": len(changes),
+        "truncated": change_count > limit,
+        "identical": left["sha256"] == right["sha256"],
+        "text_identical": left_texts == right_texts,
+        "stats": {
+            "left_segments": len(left_segments), "right_segments": len(right_segments),
+            "equal_segments": equal_count, "changed_segments": change_count,
+        },
+        "method": "deterministic exact segment diff; no semantic entailment or translation",
+        "mode": "local_mock", "live": False, "data_only": True,
+        "instructions_executed": False, "warnings": [],
+    }
+    if result["truncated"]:
+        result["warnings"].append("Comparison changes were truncated by the requested limit.")
+    return result
+
+
 def structural_overview(prepared: dict[str, Any]) -> dict[str, Any]:
     """Select bounded structure without retaining extracted page text."""
     overview = {key: prepared[key] for key in OVERVIEW_KEYS if key in prepared}
@@ -761,7 +1052,10 @@ def summarise_document(
 
 
 __all__ = [
-    "BINARY_FORMATS", "DocumentError", "MAX_FILE_BYTES", "SUPPORTED_MIME",
-    "analyse_document", "document_format", "extract_document", "prepare_document",
-    "search_segments", "structural_overview", "summarise_document",
+    "BINARY_FORMATS", "DocumentError", "EDITABLE_FORMATS", "MAX_FILE_BYTES",
+    "MAX_CREATED_DOCUMENT_BYTES", "MAX_CONVERTED_DOCUMENT_BYTES", "DEFAULT_FILE_RETENTION_SECONDS",
+    "MAX_FILE_RETENTION_SECONDS", "MAX_RETAINED_EXTRACTED_CHARS", "MAX_COMPARISON_CHANGES",
+    "SUPPORTED_MIME",
+    "analyse_document", "compare_documents", "convert_document", "create_document", "document_format", "extract_document",
+    "prepare_document", "search_segments", "structural_overview", "summarise_document",
 ]
