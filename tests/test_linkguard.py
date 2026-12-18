@@ -119,7 +119,8 @@ async def test_health_blocklist_freshness_check(tmp_path):
     assert "قائمة التصيّد" in names  # missing file: ok (first run pending)
     (d / "link_blocklist.txt").write_text("x.example\n")
     import os
-    old = time.time() - (BLOCKLIST_MAX_AGE_DAYS + 2) * 86400
+    # Health uses the injected clock; wall time would make this test date-dependent.
+    old = h.clock().timestamp() - (BLOCKLIST_MAX_AGE_DAYS + 2) * 86400
     os.utime(d / "link_blocklist.txt", (old, old))
     bad = {n: ok for n, ok, _ in h.checks()}
     assert bad["قائمة التصيّد"] is False  # stale list is a real check failure

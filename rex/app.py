@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .channels import channels_catalog, telegram_readiness
 from .documents import (
     DocumentError,
     analyse_document,
@@ -25,6 +26,7 @@ from .documents import (
     summarise_document,
 )
 from .google_readonly import google_readonly_plan
+from .integration_factory import create_integration, integration_factory_catalog
 from .integrations import (
     PROVIDER_LABELS,
     SCENARIOS,
@@ -35,6 +37,7 @@ from .integrations import (
 from .personal import build_local_brief
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, parse_clock
 from .service import RexService, local_label, parse_datetime, parse_reminder
+from .specialists import review_local_proposal, specialist_catalog
 from .storage_crypto import ENCRYPTED_BACKUP_FORMAT
 from .store import (
     APPROVAL_TTL,
@@ -55,6 +58,12 @@ from .tools import (
     execute_local_tool,
     normalize_tool_call,
     tool_catalog,
+)
+from .voice import (
+    MAX_SPEECH_TEXT_CHARACTERS,
+    VoicePreparationError,
+    prepare_syrian_speech,
+    syrian_voice_readiness,
 )
 
 COOKIE = "rex_session"
@@ -158,6 +167,12 @@ class ToolExecuteIn(BaseModel):
     approval_id: str | None = Field(default=None, min_length=1, max_length=180)
 
 
+class SpecialistReviewIn(BaseModel):
+    tool: str = Field(min_length=1, max_length=60)
+    arguments: dict[str, Any]
+    model_config = {"extra": "forbid"}
+
+
 class SnoozeIn(BaseModel):
     minutes: int
 
@@ -203,6 +218,11 @@ class RestoreIn(BaseModel):
 
 class BriefingIn(BaseModel):
     scenario: str = Field(default="complete", max_length=30)
+
+
+class SyrianSpeechPreviewIn(BaseModel):
+    text: str = Field(max_length=MAX_SPEECH_TEXT_CHARACTERS)
+    model_config = {"extra": "forbid"}
 
 
 class BriefScheduleIn(BaseModel):
@@ -813,6 +833,21 @@ def create_app(
     def tools(_context: AuthContext = Depends(current_user)) -> dict[str, Any]:
         return {"items": tool_catalog(), "live": False, "external_action": False}
 
+    @router.get("/api/specialists")
+    def specialists(_context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {
+            "items": specialist_catalog(),
+            "live": False,
+            "external_action": False,
+        }
+
+    @router.post("/api/specialists/review")
+    def review_specialists(
+        payload: SpecialistReviewIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        return review_local_proposal(payload.tool, payload.arguments, clock())
+
     @router.post("/api/tools/execute")
     def execute_tool(
         payload: ToolExecuteIn, context: AuthContext = Depends(write_user)
@@ -917,11 +952,26 @@ def create_app(
     def advance_long_task(task_id: str, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
         return store.advance_long_task(context.user_id, task_id, clock())
 
+    @router.get("/api/channels")
+    def channels(_context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        return {
+            "items": channels_catalog(),
+            "live": False,
+            "external_delivery": False,
+        }
+
+    @router.get("/api/channels/telegram/readiness")
+    def telegram_channel_readiness(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return telegram_readiness()
+
     @router.get("/api/integrations")
     def integrations(_context: AuthContext = Depends(current_user)) -> dict[str, Any]:
         return {
             "providers": [{"id": key, "title": value, "mode": "simulation"} for key, value in PROVIDER_LABELS.items()],
             "scenarios": sorted(SCENARIOS),
+            "factory": integration_factory_catalog(),
             "live": False,
             "real_account_connections": False,
         }
@@ -932,6 +982,14 @@ def create_app(
         _context: AuthContext = Depends(current_user),
     ) -> dict[str, Any]:
         return google_readonly_plan(operation)
+
+    @router.get("/api/integrations/factory/{provider}")
+    def factory_simulated_provider(
+        provider: str,
+        scenario: str = "complete",
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return create_integration(provider, scenario).fetch(clock())
 
     @router.get("/api/integrations/{provider}")
     def simulated_provider(
@@ -969,6 +1027,22 @@ def create_app(
     @router.get("/api/briefs/proactive")
     def current_proactive_brief(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
         return build_local_brief(store, context.user_id, clock())
+
+    @router.get("/api/voice/syrian/readiness")
+    def voice_syrian_readiness(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        return syrian_voice_readiness()
+
+    @router.post("/api/voice/syrian/text-preview")
+    def voice_syrian_text_preview(
+        payload: SyrianSpeechPreviewIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        try:
+            return prepare_syrian_speech(payload.text)
+        except VoicePreparationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.get("/api/briefs/schedule")
     def brief_schedule(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
