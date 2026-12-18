@@ -1,10 +1,11 @@
 """Two independent checks for code the bot writes, before it is run or proposed:
-- syntax_errors(): tree-sitter (tree-sitter-language-pack) parses the code in any of ~400 languages and counts syntax errors.
+- syntax_errors(): tree-sitter counts syntax errors; Python falls back to the standard parser if necessary.
 - security_issues(): bandit scans Python for dangerous patterns (shell=True, pickle, weak hashes, hard-coded secrets...).
 Both are advisory layers on top of the forge's own static check and the E2B sandbox: a missing grammar or a missing bandit
 never blocks anything, it just returns None/[] and says so, because these checks must not become a new way to fail."""
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import logging
@@ -27,11 +28,18 @@ def syntax_errors(language: str, code: str) -> int | None:
     """Number of syntax errors tree-sitter finds, 0 for clean code, None when the language/grammar is unavailable."""
     if not code or len(code.encode()) > MAX_BYTES:
         return None
+    language = _lang(language)
     try:
         import tree_sitter_language_pack as ts
-        r = ts.process(code, ts.ProcessConfig(_lang(language)))
+        r = ts.process(code, ts.ProcessConfig(language))
         return int(r.metrics.error_count)
     except Exception as e:  # unknown language, grammar not downloadable offline, parser setup failure
+        if language == "python":
+            try:
+                ast.parse(code)
+            except (SyntaxError, ValueError):
+                return 1
+            return 0
         log.info("syntax check skipped (%s): %s", language, type(e).__name__)
         return None
 
