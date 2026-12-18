@@ -681,14 +681,30 @@ class Store:
             "updated_at": row["updated_at"],
         }
 
+    def count_conversation_turns(self, user_id: str) -> int:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT COUNT(*) AS n FROM conversation_turns WHERE user_id=?",
+                (user_id,),
+            ).fetchone()
+        return int(row["n"])
+
     def set_conversation_preferences(
         self, user_id: str, enabled: bool, max_turns: int = 20,
         now: float | None = None, *, clear: bool = False,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
+        # _manage_transaction=False lets an approval executor change the
+        # preferences (and optionally clear stored turns) inside the
+        # approval-consumption transaction, so the card and the change
+        # commit or roll back together.
         now = time.time() if now is None else now
         if not isinstance(enabled, bool) or isinstance(max_turns, bool) or not isinstance(max_turns, int) or not 1 <= max_turns <= MAX_CONVERSATION_TURNS:
             raise StoreError("invalid conversation preferences")
-        with self.lock, self.db:
+        if not isinstance(clear, bool):
+            raise StoreError("invalid conversation preferences")
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             cleared = 0
             if clear:
                 cleared = self.db.execute(

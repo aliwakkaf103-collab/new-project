@@ -693,6 +693,40 @@ class RexService:
                 + f" quiet_end={current.get('quiet_end')}"
                 + f" timezone={current.get('timezone')}"]
             normalized = pinned
+        if tool == "conversation.preferences.set":
+            # Pin the full resolved preference state into the approval
+            # payload (current values for fields the user did not
+            # state; clear_history only when explicitly proposed) and
+            # reject a no-op visibly instead of a dead card. Findings
+            # state the stored-turn count and that disabling alone
+            # keeps stored history, so the card is informed.
+            try:
+                current = self.store.get_conversation_preferences(user_id)
+                stored = self.store.count_conversation_turns(user_id)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            pinned = {
+                "enabled": normalized.get(
+                    "enabled", bool(current.get("enabled"))),
+                "max_turns": normalized.get(
+                    "max_turns", current.get("max_turns")),
+                "clear_history": normalized.get("clear_history", False),
+            }
+            if pinned["enabled"] == bool(current.get("enabled")) \
+                    and pinned["max_turns"] == current.get("max_turns") \
+                    and not (pinned["clear_history"] and stored > 0):
+                item["review"]["findings"] = findings + [
+                    "conversation.preferences.set changes nothing"]
+                return item, None
+            findings = findings + [
+                "conversation.preferences.set current enabled="
+                + str(bool(current.get("enabled")))
+                + f" max_turns={current.get('max_turns')}"
+                + f" stored_turns={stored}"
+                + " (disabling alone keeps stored history; "
+                "clear_history wipes it)"]
+            normalized = pinned
         requires_approval = tool in WRITE_TOOLS
         item.update({
             "arguments": normalized,

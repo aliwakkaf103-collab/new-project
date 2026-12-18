@@ -27,6 +27,7 @@ READ_ONLY_TOOLS = {
     "task.list", "goal.list", "brief.local", "notification.list",
     "memory.list", "file.list", "approval.list", "longtask.list",
     "brief.schedule", "occurrence.list", "notification.preferences",
+    "conversation.preferences",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -40,6 +41,7 @@ WRITE_TOOLS = {
     "longtask.cancel", "brief.schedule.set",
     "occurrence.complete", "occurrence.cancel",
     "occurrence.reschedule", "notification.preferences.set",
+    "conversation.preferences.set",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -97,6 +99,10 @@ TOOL_DEFINITIONS = {
     "notification.preferences": {
         "title": "عرض تفضيلات الإشعارات المحلية", "kind": "read",
         "description": "عرض المنطقة الزمنية وساعات الهدوء المحلية للمستخدم فقط؛ لا إرسال خارجي.",
+    },
+    "conversation.preferences": {
+        "title": "عرض تفضيلات سياق المحادثة المحلية", "kind": "read",
+        "description": "عرض حالة حفظ سياق المحادثة المحلي للمستخدم فقط (مفعّل/حد الرسائل/عدد المحفوظ) دون نص أي رسالة.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -213,6 +219,10 @@ TOOL_DEFINITIONS = {
     "notification.preferences.set": {
         "title": "ضبط تفضيلات الإشعارات المحلية", "kind": "write",
         "description": "ضبط المنطقة الزمنية وساعات الهدوء المحلية كما ذكرها المستخدم بعد موافقة تطابق الحمولة تماماً؛ الإشعارات محلية ولا تُرسل خارجيًا.",
+    },
+    "conversation.preferences.set": {
+        "title": "ضبط تفضيلات سياق المحادثة المحلية", "kind": "write",
+        "description": "تفعيل أو إيقاف حفظ سياق المحادثة المحلي وحدّ الرسائل كما ذكره المستخدم، ومسح التاريخ المحفوظ فقط بطلب صريح، بعد موافقة تطابق الحمولة تماماً؛ الإيقاف وحده لا يحذف المحفوظ.",
     },
 }
 
@@ -407,7 +417,8 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             query = _string(query, "query", 200)
         limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
         return {"status": status, "query": query, "limit": limit}
-    if tool in {"brief.local", "brief.schedule", "notification.preferences"}:
+    if tool in {"brief.local", "brief.schedule", "notification.preferences",
+                "conversation.preferences"}:
         if arguments:
             raise ToolError(f"{tool} takes no arguments")
         return {}
@@ -464,6 +475,36 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             except ScheduleError as exc:
                 raise ToolError(str(exc)) from exc
             result["timezone"] = timezone.strip()
+        return result
+    if tool == "conversation.preferences.set":
+        # Proposal form: any subset of enabled / max_turns /
+        # clear_history the user stated; local review pins the full
+        # resolved state (current values for unstated fields,
+        # clear_history defaulting to False so history is never wiped
+        # by omission) into the approval payload, and that pinned form
+        # is re-validated here at execution. The model can never name
+        # a user or read stored turns through this tool.
+        allowed = {"enabled", "max_turns", "clear_history"}
+        if not arguments or not set(arguments) <= allowed:
+            raise ToolError(
+                "conversation.preferences.set needs enabled, max_turns "
+                "and/or clear_history only")
+        result: dict[str, Any] = {}
+        if "enabled" in arguments:
+            if not isinstance(arguments["enabled"], bool):
+                raise ToolError(
+                    "conversation.preferences.set enabled must be "
+                    "a boolean")
+            result["enabled"] = arguments["enabled"]
+        if "max_turns" in arguments:
+            result["max_turns"] = _integer(
+                arguments["max_turns"], "max_turns", 1, 100)
+        if "clear_history" in arguments:
+            if not isinstance(arguments["clear_history"], bool):
+                raise ToolError(
+                    "conversation.preferences.set clear_history must be "
+                    "a boolean")
+            result["clear_history"] = arguments["clear_history"]
         return result
     if tool == "brief.schedule.set":
         # Proposal form is {enabled} plus an optional interval the user
@@ -1244,6 +1285,17 @@ def execute_local_tool(
             "live": False,
             "external_delivery": False,
         }
+    elif tool == "conversation.preferences":
+        prefs = store.get_conversation_preferences(user_id)
+        result = {
+            "enabled": bool(prefs.get("enabled")),
+            "max_turns": prefs.get("max_turns"),
+            "stored_turns": store.count_conversation_turns(user_id),
+            "updated_at": prefs.get("updated_at"),
+            "citation_scope": "owner_only",
+            "live": False,
+            "external_delivery": False,
+        }
     elif tool == "occurrence.list":
         row = _resolve_task(store, user_id, args, ALL_TASK_STATUSES, "owned")
         rows = store.list_task_occurrences(user_id, row["id"])
@@ -1695,6 +1747,40 @@ def execute_local_tool(
             "quiet_enabled": bool(updated.get("quiet_enabled")),
             "quiet_start": updated.get("quiet_start"),
             "quiet_end": updated.get("quiet_end"),
+            "updated_at": updated.get("updated_at"),
+            "live": False,
+            "external_delivery": False,
+        }
+    elif tool == "conversation.preferences.set":
+        # Execution requires the review-pinned full state; a partial
+        # proposal can never guess the unstated fields, and clearing
+        # stored history only happens when the pinned payload says so
+        # explicitly. A stale card that now changes nothing (same
+        # preferences and nothing left to clear) fails closed.
+        pinned = {"enabled", "max_turns", "clear_history"}
+        if set(args) != pinned:
+            raise ToolError(
+                "conversation.preferences.set needs review-pinned "
+                "enabled, max_turns and clear_history",
+                "no_change")
+        current = store.get_conversation_preferences(user_id)
+        stored = store.count_conversation_turns(user_id)
+        if bool(current.get("enabled")) == args["enabled"] \
+                and current.get("max_turns") == args["max_turns"] \
+                and not (args["clear_history"] and stored > 0):
+            raise ToolError(
+                "conversation.preferences.set changes nothing",
+                "no_change")
+        updated = store.set_conversation_preferences(
+            user_id, args["enabled"], args["max_turns"], now=now,
+            clear=args["clear_history"],
+            _manage_transaction=manage_transaction,
+        )
+        result = {
+            "enabled": bool(updated.get("enabled")),
+            "max_turns": updated.get("max_turns"),
+            "cleared_turns": stored if args["clear_history"] else 0,
+            "stored_turns": store.count_conversation_turns(user_id),
             "updated_at": updated.get("updated_at"),
             "live": False,
             "external_delivery": False,
