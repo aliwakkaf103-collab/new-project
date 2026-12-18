@@ -114,6 +114,12 @@ from .telegram import (
     telegram_command_catalog,
     telegram_mention_rules,
 )
+from .telegram_durable import (
+    telegram_consent_design,
+    telegram_consent_evidence,
+    telegram_duplicate_guard,
+    telegram_stop_propagation,
+)
 from .tools import (
     READ_ONLY_TOOLS,
     ToolError,
@@ -228,6 +234,18 @@ class GoogleWriteProposalIn(BaseModel):
 class GoogleWriteExecuteIn(BaseModel):
     proposal: dict[str, Any]
     approved: bool = False
+    model_config = {"extra": "forbid"}
+
+
+class TelegramStopIn(BaseModel):
+    chat_id: str = Field(min_length=1, max_length=100)
+    owner_user_id: str = Field(min_length=1, max_length=100)
+    pending_message_ids: list[str] = Field(default_factory=list, max_length=50)
+    model_config = {"extra": "forbid"}
+
+
+class TelegramDuplicateGuardIn(BaseModel):
+    events: list[dict[str, Any]] = Field(min_length=1, max_length=50)
     model_config = {"extra": "forbid"}
 
 
@@ -1927,6 +1945,51 @@ def create_app(
             )
         except TelegramPreparationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/api/channels/telegram/consent/store")
+    def telegram_consent_store(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Owner-bound opt-in/opt-out store design; nothing is applied."""
+        return telegram_consent_design()
+
+    @router.post("/api/channels/telegram/consent/stop")
+    def telegram_consent_stop(
+        payload: TelegramStopIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Simulate /stop revocation propagation; writes nothing, sends nothing."""
+        try:
+            return telegram_stop_propagation(
+                chat_id=payload.chat_id,
+                owner_user_id=payload.owner_user_id,
+                sender_user_id=context.user_id,
+                pending_message_ids=payload.pending_message_ids,
+                now=clock(),
+            )
+        except TelegramPreparationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/channels/telegram/consent/duplicate-guard")
+    def telegram_consent_duplicate_guard(
+        payload: TelegramDuplicateGuardIn,
+        _context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        """Run consent events through the durable duplicate-guard design."""
+        try:
+            return telegram_duplicate_guard(
+                owner_user_id=_context.user_id,
+                events=payload.events,
+            )
+        except TelegramPreparationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/api/channels/telegram/consent/evidence")
+    def telegram_consent_evidence_route(
+        _context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Consent, /stop propagation, and duplicate-guard evidence."""
+        return telegram_consent_evidence(clock())
 
     @router.get("/api/channels/whatsapp/readiness")
     def whatsapp_channel_readiness(
