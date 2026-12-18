@@ -103,4 +103,3 @@ The UI labels local answers `local_mock` / `live: false`; a live free-model answ
 - `GET /api/search?q=...&file_id=...` (`file_id` is optional and restricts results to that owned file)
 
 State-changing API calls require the `X-Rex-CSRF` header returned by login/signup/`GET /api/me`.
-
