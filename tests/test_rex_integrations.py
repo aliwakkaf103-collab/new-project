@@ -52,3 +52,7 @@ def test_invalid_simulation_requests_are_rejected():
         fetch_provider("unknown", "complete", NOW)
     with pytest.raises(IntegrationError):
         fetch_provider("calendar", "unknown", NOW)
+    with pytest.raises(IntegrationError):
+        fetch_provider([], "complete", NOW)
+    with pytest.raises(IntegrationError):
+        fetch_provider("calendar", [], NOW)

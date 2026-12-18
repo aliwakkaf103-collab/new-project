@@ -368,6 +368,7 @@ class RexService:
             return item, None
         normalized: dict[str, Any] | None = None
         findings: list[str] = []
+        review_evidence: dict[str, Any] = {}
         try:
             from .specialists import review_local_proposal
         except ImportError:
@@ -378,6 +379,14 @@ class RexService:
             except Exception as exc:  # a broken reviewer vetoes, never passes
                 item["review"]["findings"] = [f"specialist review failed: {exc}"[:200]]
                 return item, None
+            if not isinstance(review, dict):
+                item["review"]["findings"] = ["specialist review returned invalid evidence"]
+                return item, None
+            review_evidence = {
+                "cross_review": review.get("cross_review", {}),
+                "specialists": review.get("specialists", []),
+            }
+            item["review"].update(review_evidence)
             findings = [str(f)[:200] for f in review.get("findings", [])]
             if not review.get("review_approved"):
                 item["review"]["findings"] = findings or ["specialist veto"]
@@ -399,7 +408,7 @@ class RexService:
             "arguments": normalized,
             "requires_approval": requires_approval,
             "status": "pending_approval" if requires_approval else "read_only",
-            "review": {"approved": True, "findings": findings},
+            "review": {"approved": True, "findings": findings, **review_evidence},
         })
         if not requires_approval:
             return item, None
