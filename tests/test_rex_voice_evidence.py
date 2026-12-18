@@ -305,3 +305,43 @@ def test_voice_evidence_api_is_authenticated_and_never_touches_audio(monkeypatch
             client.post("/api/voice/syrian/speak", headers=headers, json={}).status_code
             in {404, 405}
         )
+
+
+def test_voice_evidence_rejects_live_or_malformed_claims():
+    trail = build_correction_audit_trail(
+        "شلونك", ["شلونك اليوم"], owner_user_id="owner-1", now=NOW,
+    )
+    for field, value in [
+        ("live", True), ("persisted", True), ("audio_processed", True),
+        ("append_only", False), ("language", "fr-FR"),
+        ("owner_user_id", " owner-1 "), ("owner_user_id", "   "),
+        ("created_at", float("nan")), ("created_at", float("inf")),
+        ("created_at", -5), ("created_at", 4102444801),
+    ]:
+        with pytest.raises(VoicePreparationError):
+            validate_correction_audit_trail({**trail, field: value})
+    lying = {**trail, "entries": [{**trail["entries"][0], "changed": False}]}
+    with pytest.raises(VoicePreparationError):
+        validate_correction_audit_trail(lying)
+    bool_seq = {**trail, "entries": [{**trail["entries"][0], "seq": True}]}
+    with pytest.raises(VoicePreparationError):
+        validate_correction_audit_trail(bool_seq)
+    for bad_now in (float("nan"), float("inf"), -1, 4102444801):
+        with pytest.raises(VoicePreparationError):
+            build_correction_audit_trail(
+                "شلونك", ["شلونك اليوم"], owner_user_id="owner-1", now=bad_now,
+            )
+        with pytest.raises(VoicePreparationError):
+            ar_sy_measurement_harness(bad_now)
+    transcript = simulate_transcript("مرحبا", owner_user_id="owner-1")
+    with pytest.raises(VoicePreparationError):
+        retention_deletion_proof({"mode": "transcript_preparation_only"})
+    with pytest.raises(VoicePreparationError):
+        retention_deletion_proof({**transcript, "text_sha256": "not-a-hash"})
+    with pytest.raises(VoicePreparationError):
+        retention_deletion_proof({**transcript, "live": True})
+    other_trail = build_correction_audit_trail(
+        "شلونك", ["شلونك اليوم"], owner_user_id="owner-2", now=NOW,
+    )
+    with pytest.raises(VoicePreparationError):
+        retention_deletion_proof(transcript, other_trail)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from typing import Any
 
@@ -24,6 +25,9 @@ from .voice import (
 
 MAX_AUDIT_CORRECTIONS = 10
 MAX_TRAIL_ENTRIES = 50
+# Evidence timestamps are Unix seconds; absurd values fail closed instead
+# of certifying a trail/harness generated at no real time.
+MAX_EVIDENCE_TIMESTAMP = 4102444800.0  # 2100-01-01 UTC
 
 _ARABIC_LETTERS = re.compile(r"[؀-ۿ]")
 _SHA256_PATTERN = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -86,6 +90,19 @@ def _count_raw_text_fields(value: Any) -> int:
     return 0
 
 
+def _require_evidence_timestamp(value: Any, label: str) -> float:
+    """Return a finite in-range Unix-seconds timestamp or fail closed."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise VoicePreparationError(f"{label} requires a valid timestamp")
+    try:
+        stamp = float(value)
+    except OverflowError:
+        raise VoicePreparationError(f"{label} requires a valid timestamp") from None
+    if not math.isfinite(stamp) or not 0.0 <= stamp <= MAX_EVIDENCE_TIMESTAMP:
+        raise VoicePreparationError(f"{label} requires a valid timestamp")
+    return stamp
+
+
 def validate_correction_audit_trail(trail: Any) -> dict[str, Any]:
     """Fail closed on any trail with a broken chain, hash, or raw text."""
     if not isinstance(trail, dict):
@@ -102,10 +119,22 @@ def validate_correction_audit_trail(trail: Any) -> dict[str, Any]:
     if trail.get("mode") != "correction_audit_trail":
         raise VoicePreparationError("audit trail mode mismatch")
     owner = trail.get("owner_user_id")
-    if not isinstance(owner, str) or not owner:
+    if not isinstance(owner, str) or not owner or owner != owner.strip():
         raise VoicePreparationError("audit trail requires an owner")
-    if trail.get("hashes_only") is not True or trail.get("raw_text_included") is not False:
-        raise VoicePreparationError("audit trail must be hashes-only")
+    if trail.get("language") != SYRIAN_VOICE_LANGUAGE:
+        raise VoicePreparationError("audit trail language mismatch")
+    _require_evidence_timestamp(trail.get("created_at"), "audit trail")
+    # A trail claiming live/persisted/audio processing is not evidence from
+    # this disabled surface and must never validate as one.
+    if (
+        trail.get("hashes_only") is not True
+        or trail.get("raw_text_included") is not False
+        or trail.get("append_only") is not True
+        or trail.get("audio_processed") is not False
+        or trail.get("persisted") is not False
+        or trail.get("live") is not False
+    ):
+        raise VoicePreparationError("audit trail must be hashes-only and disabled")
     root = trail.get("root_sha256")
     if not isinstance(root, str) or not _SHA256_PATTERN.match(root):
         raise VoicePreparationError("audit trail root_sha256 must be a sha256 hex digest")
@@ -128,7 +157,7 @@ def validate_correction_audit_trail(trail: Any) -> dict[str, Any]:
             raise VoicePreparationError(
                 f"missing audit entry fields: {sorted(missing_entry)}"
             )
-        if entry["seq"] != index:
+        if type(entry["seq"]) is not int or entry["seq"] != index:
             raise VoicePreparationError("audit entry sequence must be contiguous")
         for key in ("before_sha256", "after_sha256"):
             digest = entry[key]
@@ -136,6 +165,12 @@ def validate_correction_audit_trail(trail: Any) -> dict[str, Any]:
                 raise VoicePreparationError(f"audit entry {key} must be a sha256 hex digest")
         if not isinstance(entry["changed"], bool):
             raise VoicePreparationError("audit entry changed must be a boolean")
+        if entry["changed"] is not (
+            entry["before_sha256"] != entry["after_sha256"]
+        ):
+            raise VoicePreparationError(
+                "audit entry changed flag contradicts its hashes"
+            )
         if entry["source"] not in TRANSCRIPT_SOURCES:
             raise VoicePreparationError("audit entry source is not allowlisted")
         expected_before = root if previous_after is None else previous_after
@@ -158,8 +193,7 @@ def build_correction_audit_trail(
         raise VoicePreparationError("audit trail needs at least one correction")
     if len(corrections) > MAX_AUDIT_CORRECTIONS:
         raise VoicePreparationError("too many corrections for one audit trail")
-    if isinstance(now, bool) or not isinstance(now, (int, float)):
-        raise VoicePreparationError("audit trail requires a valid timestamp")
+    _require_evidence_timestamp(now, "audit trail")
     current = simulate_transcript(text, owner_user_id=owner_user_id)
     root_sha256 = current["text_sha256"]
     entries: list[dict[str, Any]] = []
@@ -214,8 +248,32 @@ def retention_deletion_proof(
         or transcript.get("mode") != "transcript_preparation_only"
     ):
         raise VoicePreparationError("a simulated transcript record is required")
+    transcript_hash = transcript.get("text_sha256")
+    if not isinstance(transcript_hash, str) or not _SHA256_PATTERN.match(
+        transcript_hash
+    ):
+        raise VoicePreparationError(
+            "retention proof requires a valid retained transcript hash"
+        )
+    owner = transcript.get("owner_user_id")
+    if not isinstance(owner, str) or not owner or owner != owner.strip():
+        raise VoicePreparationError("retention proof requires an owner")
+    if transcript.get("language") != SYRIAN_VOICE_LANGUAGE:
+        raise VoicePreparationError("retention proof language mismatch")
+    if (
+        transcript.get("audio_processed") is not False
+        or transcript.get("persisted") is not False
+        or transcript.get("live") is not False
+    ):
+        raise VoicePreparationError(
+            "retention proof requires a disabled transcript record"
+        )
     if trail is not None:
         validate_correction_audit_trail(trail)
+        if trail.get("owner_user_id") != owner:
+            raise VoicePreparationError(
+                "retention proof trail belongs to another owner"
+            )
     raw_before = _count_raw_text_fields(transcript) + (
         _count_raw_text_fields(trail) if trail is not None else 0
     )
@@ -266,8 +324,7 @@ def ar_sy_measurement_harness(now: float) -> dict[str, Any]:
     ``status: not_run``: measuring them requires an approved free-only engine
     that does not exist in this disabled surface.
     """
-    if isinstance(now, bool) or not isinstance(now, (int, float)):
-        raise VoicePreparationError("harness requires a valid timestamp")
+    _require_evidence_timestamp(now, "harness")
     plan = syrian_dialect_evidence_plan()
     corpus = [
         {"id": f"syn-{index:03d}", "bucket": bucket, "text": text}
@@ -335,6 +392,7 @@ def ar_sy_measurement_harness(now: float) -> dict[str, Any]:
 
 __all__ = [
     "MAX_AUDIT_CORRECTIONS",
+    "MAX_EVIDENCE_TIMESTAMP",
     "ar_sy_measurement_harness",
     "build_correction_audit_trail",
     "retention_deletion_proof",
