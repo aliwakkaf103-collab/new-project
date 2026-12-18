@@ -545,7 +545,7 @@ class RexService:
                     "memory.correct key not found for this user"]
                 return item, None
         if tool in {"task.complete", "task.reschedule", "reminder.cancel",
-                    "task.reopen", "task.rename"}:
+                    "task.reopen", "task.rename", "task.update"}:
             # Resolve title/query (or verify the id) against this user's
             # open tasks now, so the approval payload carries the exact
             # task_id and an ambiguous/missing/finished task is rejected
@@ -567,9 +567,31 @@ class RexService:
                 item["review"]["findings"] = findings + [
                     "task.rename new_title is unchanged"]
                 return item, None
+            if tool == "task.update":
+                # Reject a no-op edit visibly: every supplied field
+                # already equals the current value, so the card
+                # would change nothing.
+                supplied = {k: normalized[k]
+                            for k in ("priority", "list_name")
+                            if k in normalized}
+                unchanged = all(
+                    (value == row.get("priority", 0) if key == "priority"
+                     else _normalise is not None and _normalise(value)
+                     == _normalise(row.get("list_name", "")))
+                    for key, value in supplied.items())
+                if unchanged:
+                    item["review"]["findings"] = findings + [
+                        "task.update is unchanged"]
+                    return item, None
+                findings = findings + [
+                    f"task.update current priority="
+                    f"{row.get('priority', 0)} list_name="
+                    f"{str(row.get('list_name', ''))[:80]}"]
             findings = findings + [
                 f"{tool} current status={row.get('status')}"]
-            reviewed = {k: normalized[k] for k in ("due_at", "new_title")
+            reviewed = {k: normalized[k]
+                        for k in ("due_at", "new_title", "priority",
+                                  "list_name")
                         if k in normalized}
             normalized = {"task_id": row["id"], **reviewed}
         if tool in {"goal.complete", "goal.progress", "goal.archive",

@@ -37,7 +37,7 @@ READ_ONLY_TOOLS = {
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
-    "task.reopen", "task.rename", "task.undo",
+    "task.reopen", "task.rename", "task.update", "task.undo",
     "reminder.create", "reminder.cancel",
     "goal.create", "goal.complete", "goal.progress", "goal.archive",
     "goal.reopen", "goal.update", "goal.undo", "memory.correct",
@@ -214,6 +214,10 @@ TOOL_DEFINITIONS = {
     "task.rename": {
         "title": "إعادة تسمية مهمة محلية", "kind": "write",
         "description": "تغيير عنوان مهمة مفتوحة ومملوكة بعد موافقة تطابق الحمولة تماماً؛ لا تغيير موعد أو حالة.",
+    },
+    "task.update": {
+        "title": "تعديل أولوية أو قائمة مهمة محلية", "kind": "write",
+        "description": "تغيير أولوية مهمة مفتوحة ومملوكة (-100..100) أو قائمتها بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت المهمة وترفض تعديلًا بلا تغيير، ولا تغيير عنوان أو موعد أو حالة.",
     },
     "task.undo": {
         "title": "التراجع عن تغيير مهمة محلية", "kind": "write",
@@ -1089,6 +1093,25 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         return {**selector,
                 "new_title": _string(arguments.get("new_title"),
                                      "new_title", 500)}
+    if tool == "task.update":
+        # Selector names the open task; priority/list_name are the
+        # only editable fields here (title is task.rename, due time
+        # is task.reschedule, status has its own tools). At least
+        # one field the user stated is required -- an empty update
+        # would be a card that changes nothing.
+        if not {"priority", "list_name"} & set(arguments):
+            raise ToolError("task.update needs priority and/or list_name")
+        selector = _task_selector(
+            tool, {k: v for k, v in arguments.items()
+                   if k not in {"priority", "list_name"}})
+        result = dict(selector)
+        if "priority" in arguments:
+            result["priority"] = _integer(
+                arguments.get("priority"), "priority", -100, 100)
+        if "list_name" in arguments:
+            result["list_name"] = _string(
+                arguments.get("list_name"), "list_name", 80)
+        return result
     if tool == "goal.create":
         allowed = {"title", "description", "target_at"}
         if not set(arguments) <= allowed or "title" not in arguments:
@@ -2721,6 +2744,26 @@ def execute_local_tool(
             changes["status"] = "cancelled"
         else:
             changes["due_at"] = args["due_at"]
+        result = store.update_task(
+            user_id, row["id"], now=now,
+            _manage_transaction=manage_transaction, **changes,
+        )
+        if result is None:
+            raise ToolError("task not found for this user", "not_found")
+    elif tool == "task.update":
+        # Re-resolve open at execution; a no-op edit (every supplied
+        # field already equal) fails closed instead of writing
+        # history for a change that is not one.
+        row = resolve_open_task(store, user_id, args)
+        changes: dict[str, Any] = {}
+        if "priority" in args and args["priority"] != row.get("priority", 0):
+            changes["priority"] = args["priority"]
+        if "list_name" in args and normalise_text(
+                args["list_name"]) != normalise_text(
+                row.get("list_name", "")):
+            changes["list_name"] = args["list_name"]
+        if not changes:
+            raise ToolError("task.update is unchanged", "no_change")
         result = store.update_task(
             user_id, row["id"], now=now,
             _manage_transaction=manage_transaction, **changes,
