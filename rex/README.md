@@ -133,5 +133,31 @@ State-changing API calls require the `X-Rex-CSRF` header returned by login/signu
   fresh local proposal ids. It never accepts another owner's user id or external delivery.
   Account deletion includes proposal rows in its preview and final owner-scoped cleanup.
 
-D2 is intentionally not included in this batch: general ellipsis resolution, complete
-negation, and broader ambiguity handling remain separate, deterministic work.
+### D2 — bounded follow-up resolution, negation, and ambiguity
+
+- D2 remains opt-in through conversation history and uses only the latest user turn plus
+  its immediately following local response. Clarification responses carry their candidate
+  context forward; a newer substantive response without candidates invalidates older
+  context. Candidate ids are checked against current rows owned by the same user.
+- Supported ellipsis forms include Arabic pronouns (`ها`, `ه`, `و`), explicit object
+  forms such as «أنجز الهدف» / «احذف الذاكرة», English `it`/`that`/`this` and object
+  forms, and first-through-fifth ordinal selection. A unique current candidate can be
+  completed, deleted, or corrected where the existing local store supports that action.
+  Reminder rescheduling/editing still requires an explicit clarification; it is not
+  silently inferred.
+- Negated local commands (`لا`, `ليس`, `ما` with a recognized command, `not`,
+  `don't`, and `do not` forms) are local no-ops with `changed: false`; they never fall
+  through to a model or execute a delete/edit. Explicit correction negation supports
+  forms such as «لا، English», «ليس، French», «غير صحيح: German», «مش هيك: Spanish»,
+  and `no: Italian`. Multiword correction values require a comma/colon so a negated
+  command cannot be mistaken for a replacement value. Negation inside a saved fact is
+  preserved as content.
+- Missing, stale, cross-owner, mixed-type, and multiple candidates return
+  `clarification: true` with an `ambiguity.reason` and at most five candidate summaries;
+  no first-row fallback or mutation occurs. Direct multi-match goal/memory commands use
+  the same structured ambiguity response. Ordinary questions such as «ما هي مهامي» are
+  not treated as negated commands.
+- This is a bounded deterministic command grammar, not complete Arabic/Arabizi NLP or
+  general ambiguous task-title resolution. Unknown wording remains unresolved and may
+  use the existing honest local/model fallback; no external delivery or autonomous
+  execution is added.

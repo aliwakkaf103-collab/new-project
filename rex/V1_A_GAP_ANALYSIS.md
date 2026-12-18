@@ -271,8 +271,8 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 
 ### D — Conversation and personalization
 
-- Persistent opt-in conversation state and a bounded deterministic Arabic/Arabizi negation/correction/ordinal subset are implemented. General ellipsis resolution, full Arabic/Arabizi negation, ordinal references outside goals, and one-question clarification for every ambiguous intent remain unimplemented.
-- Consent-based tone/preference proposals and rollback; no silent durable learning.
+- Persistent opt-in conversation state and the bounded deterministic D2 subset are implemented: context-checked pronoun/object/ordinal references, explicit negated-command no-ops, correction negation, and structured ambiguity for goals, tasks, and memories. General Arabic/Arabizi NLP, every possible negation, and one-question clarification for every ambiguous intent remain unimplemented.
+- D1 consent-based tone/preference proposals, explicit apply, rollback/discard, and backup/deletion integration are implemented; chat does not silently learn durable preferences.
 - Open conversation export is implemented without system prompts or cross-user data; conversation branching and inherited external approvals remain unimplemented.
 - Live free-model routing remains declared degradation. The environment probe found no local `transformers`/`torch`/`ollama` runtime, LiteLLM could not reach its model-cost endpoint, and no authorized free provider credential is available; no paid fallback or real account connection is enabled.
 - Syrian Arabic voice preparation is limited to bounded owner-supplied text normalization, a SHA-256 audit digest, and explicit readiness flags. `GET /api/voice/syrian/readiness` and `POST /api/voice/syrian/text-preview` generate no audio, clone no voice, read no TTS credential, contact no provider, and perform no external delivery; real voice activation requires separate explicit approval.
@@ -325,4 +325,23 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
   and immediate/enabled preferences remain unchanged.
 - Bounds: 100 proposal records per owner; 200-character input values and 180-character
   proposal identifiers. No model-based semantic parsing or external preference service is
-  claimed. D2 ellipsis, full negation, and broader ambiguity handling are not implemented.
+  claimed. D2 provides only the bounded follow-up grammar documented in `rex/README.md`;
+  general NLP and unrestricted ambiguous-intent resolution remain outside this batch.
+
+## D2 — bounded follow-up resolution and ambiguity handling
+
+- `RexService` now carries candidate context only through the latest user/reply pair and
+  explicit clarification replies. It resolves current owner-scoped goal, task, and memory
+  rows; stale, mixed-type, cross-owner, and multiple candidates produce clarification
+  metadata rather than a mutation.
+- Added Arabic/Arabizi/English pronoun and object ellipsis forms, first-through-fifth
+  ordinal selection, and structured multi-match responses for direct goal/memory commands.
+  Unique candidates can use existing local complete/delete/correct operations; reminder
+  editing remains an explicit clarification rather than an inferred reschedule.
+- Added deterministic negated-command no-ops and correction negation for the documented
+  Arabic/Arabizi/English forms. Multiword corrections require punctuation to avoid
+  confusing a negated command with a replacement value. Facts containing negation retain
+  their original content and case.
+- Ambiguity responses expose a reason and at most five candidate summaries. No candidate
+  means no first-row fallback. This is not general NLP, unrestricted negation, or a claim
+  of complete ambiguous task-title resolution; no external action was added.

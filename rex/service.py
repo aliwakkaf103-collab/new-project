@@ -475,7 +475,10 @@ class RexService:
         if not isinstance(row, dict):
             return None
         if row.get("memory_key"):
-            return {"id": row["memory_key"], "title": row["memory_key"]}
+            return {
+                "id": row["memory_key"], "memory_key": row["memory_key"],
+                "title": row["memory_key"],
+            }
         if row.get("id") and row.get("title"):
             return {"id": row["id"], "title": row["title"]}
         return None
@@ -483,35 +486,194 @@ class RexService:
     @classmethod
     def _conversation_context(cls, response: dict[str, Any]) -> dict[str, Any]:
         context: dict[str, Any] = {}
-        for key in ("goals", "tasks", "memories"):
-            rows = response.get(key)
-            if isinstance(rows, list):
-                context[key] = [item for row in rows if (item := cls._context_row(row))]
-        for key in ("goal", "task", "memory"):
-            item = cls._context_row(response.get(key))
-            if item:
-                context[key] = item
+        # Clarifications carry the candidate context forward.  This lets a user
+        # ask for a choice and then select it without reviving stale context from
+        # an unrelated, newer response.
+        sources = [response]
+        saved_context = response.get("context")
+        if isinstance(saved_context, dict):
+            sources.append(saved_context)
+        for source in sources:
+            for key in ("goals", "tasks", "memories"):
+                rows = source.get(key)
+                if isinstance(rows, list):
+                    context[key] = [item for row in rows if (item := cls._context_row(row))]
+            for key in ("goal", "task", "memory"):
+                item = cls._context_row(source.get(key))
+                if item:
+                    context[key] = item
         return context
 
     @staticmethod
     def _followup_turns(turns: list[dict[str, Any]]) -> tuple[str | None, dict[str, Any]]:
-        previous_user: str | None = None
-        previous_context: dict[str, Any] = {}
-        for turn in reversed(turns):
-            if previous_user is None and turn["role"] == "user":
-                previous_user = turn["content"]
-            if turn["role"] == "assistant" and turn.get("context") and not previous_context:
-                previous_context = turn["context"]
-        return previous_user, previous_context
+        """Return only the latest user turn and its immediately following reply.
+
+        Older context is not a safe default: a new answer without candidates must
+        invalidate it.  Clarification replies explicitly carry candidates forward.
+        """
+        for index in range(len(turns) - 1, -1, -1):
+            turn = turns[index]
+            if turn.get("role") != "user":
+                continue
+            previous_context: dict[str, Any] = {}
+            if index + 1 < len(turns) and turns[index + 1].get("role") == "assistant":
+                candidate = turns[index + 1].get("context")
+                if isinstance(candidate, dict):
+                    previous_context = candidate
+            return turn.get("content"), previous_context
+        return None, {}
+
+    @staticmethod
+    def _has_negation_prefix(text: str) -> bool:
+        cleaned = normalise_text(text).lstrip()
+        return re.match(
+            r"^(?:لا|ليس|غير|غلط|مش|مو|wrong|no|not|don't|dont|do\s+not)\b",
+            cleaned,
+        ) is not None
 
     @staticmethod
     def _negation_value(text: str) -> str | None:
+        """Extract an explicit correction value, never an inferred value.
+
+        Multiword corrections use a comma/colon so that a negated command such
+        as «لا تحذف المهمة» cannot be mistaken for a replacement value.  The
+        legacy single-token forms «لا English» and «no French» remain supported.
+        """
+        prefix = r"(?:لا|la|laa|ليس|غير\s+صحيح|غلط|مش\s+هيك|wrong|no|not)"
         match = re.match(
-            r"^\s*(?:لا|la|laa|wrong)\s*[,،:]?\s*(.+)$", text.strip(), re.IGNORECASE
+            rf"^\s*{prefix}\s*[,،:：]\s*(.+)$", text.strip(), re.IGNORECASE
+        )
+        if match is None:
+            match = re.match(
+                r"^\s*(?:لا|la|laa|wrong|no|not)\s+(\S+)\s*$",
+                text.strip(), re.IGNORECASE,
+            )
+        if match is None:
+            return None
+        value = match.group(1).strip(" .!?؟")
+        if normalise_text(value) in {
+            "انجز", "انهي", "اكمل", "تنجز", "احذف", "حذف", "تحذف", "انسي", "انس",
+            "تنسي", "تنس", "عدل", "صحح", "تعدل", "تصحح", "تذكر", "احفظ", "تحفظ",
+            "اكتب", "ابحث", "اشتر", "احجز", "ارسل", "افتح", "اغلق", "complete",
+            "finish", "delete", "remove", "forget", "edit", "correct", "update",
+            "modify", "remember", "save", "remind",
+        }:
+            return None
+        return value
+
+    @staticmethod
+    def _negated_action(text: str) -> str | None:
+        """Recognize explicit negated local commands without executing them."""
+        cleaned = normalise_text(text).strip(" .!?؟")
+        prefix = r"(?:لا|ليس|غير|غلط|مش|مو|ما|not|don't|dont|do\s+not)"
+        verbs = {
+            "complete": r"(?:انجز|انهي|اكمل|تنجز|complete|finish)",
+            "delete": r"(?:احذف|حذف|تحذف|delete|remove)",
+            "forget": r"(?:انسي|انس|تنسي|تنس|forget)",
+            "correct": r"(?:عدل|صحح|تعدل|تصحح|edit|correct|update|modify)",
+            "save": r"(?:تذكر|احفظ|تحفظ|remember|save)",
+            "reminder.create": r"(?:ذكرني|تذكرني|zak+erni|fak+erni|remind\s+me)",
+        }
+        for action, verb in verbs.items():
+            if re.match(
+                rf"^{prefix}\s*[,،:]?\s*(?:(?:اريد|ابغا|عايز|بدي|want(?:\s+to)?)\s+)?"
+                rf"(?:ان\s+)?{verb}(?:\s+.*)?$",
+                cleaned, re.IGNORECASE,
+            ):
+                return action
+        return None
+
+    @staticmethod
+    def _action_from_verb(verb: str) -> str | None:
+        normalized = normalise_text(verb)
+        if normalized in {"انجز", "انهي", "اكمل", "complete", "finish"}:
+            return "complete"
+        if normalized in {"احذف", "حذف", "delete", "remove"}:
+            return "delete"
+        if normalized in {"انسي", "انس", "forget"}:
+            return "forget"
+        if normalized in {"عدل", "صحح", "edit", "correct", "update", "modify"}:
+            return "correct"
+        return None
+
+    @staticmethod
+    def _kind_from_object(value: str | None) -> str | None:
+        if value is None:
+            return None
+        return {
+            "الهدف": "goal", "goal": "goal", "the goal": "goal",
+            "المهمه": "task", "task": "task", "the task": "task",
+            "reminder": "task", "the reminder": "task",
+            "الذاكره": "memory", "memory": "memory", "the memory": "memory",
+            "التذكير": "task",
+        }.get(normalise_text(value))
+
+    @classmethod
+    def _ellipsis_command(cls, text: str) -> dict[str, Any] | None:
+        """Parse only explicit ellipsis commands; unknown wording stays unresolved."""
+        original = text.strip()
+        normalized = normalise_text(original).strip(" .!?؟")
+        value = None
+        if ":" in original or "：" in original:
+            separator = ":" if ":" in original else "："
+            normalized = normalized.split(separator, 1)[0].strip(" .!?؟")
+            # Matching is normalized, but stored correction values must retain
+            # the user's original spelling and case.
+            value = original.split(separator, 1)[1].strip(" .!?؟")
+        # English pronoun/reference forms.
+        match = re.match(
+            r"^(?P<verb>complete|finish|delete|remove|forget|edit|correct|update)"
+            r"(?:\s+(?P<reference>it|that|this|the\s+goal|the\s+task|the\s+memory|the\s+reminder))?$",
+            normalized, re.IGNORECASE,
+        )
+        if match:
+            action = cls._action_from_verb(match.group("verb"))
+            reference = match.group("reference")
+            kind = cls._kind_from_object(reference)
+            if reference and reference.lower() in {"it", "that", "this"} and kind is None:
+                kind = None
+            return {
+                "action": action, "kind": kind, "value": value,
+                "reference": "pronoun" if reference else "bare",
+            }
+        # Arabic verbs may be followed by a pronoun or an explicit object.
+        match = re.match(
+            r"^(?P<verb>انجز|انهي|اكمل|احذف|حذف|انسي|انس|عدل|صحح)"
+            r"(?P<pronoun>ها|ه|و)?"
+            r"(?:\s+(?P<object>الهدف|المهمه|الذاكره|التذكير))?$",
+            normalized,
+        )
+        if match:
+            action = cls._action_from_verb(match.group("verb"))
+            kind = cls._kind_from_object(match.group("object"))
+            return {
+                "action": action, "kind": kind, "value": value,
+                "reference": "pronoun" if match.group("pronoun") else (
+                    "object" if match.group("object") else "bare"
+                ),
+            }
+        return None
+
+    @classmethod
+    def _ordinal_command(cls, text: str) -> dict[str, Any] | None:
+        normalized = normalise_text(text).strip(" .!?؟")
+        ordinals = {
+            "الاول": 0, "الثاني": 1, "الثالث": 2, "الرابع": 3, "الخامس": 4,
+            "first": 0, "second": 1, "third": 2, "fourth": 3, "fifth": 4,
+        }
+        match = re.match(
+            r"^(?:(?P<verb>انجز|انهي|اكمل|احذف|حذف|انسي|انس|عدل|صحح|complete|finish|delete|remove|forget|edit|correct|update)\s+)?"
+            r"(?:(?P<object>الهدف|المهمه|الذاكره|التذكير|goal|task|memory|reminder)\s+)?"
+            r"(?P<ordinal>الاول|الثاني|الثالث|الرابع|الخامس|first|second|third|fourth|fifth)$",
+            normalized, re.IGNORECASE,
         )
         if match is None:
             return None
-        return match.group(1).strip(" .!?؟")
+        action = cls._action_from_verb(match.group("verb")) if match.group("verb") else None
+        return {
+            "action": action, "kind": cls._kind_from_object(match.group("object")),
+            "ordinal": ordinals[match.group("ordinal").lower()],
+        }
 
     @staticmethod
     def _memory_command_parts(command: str) -> tuple[str, str] | None:
@@ -536,37 +698,209 @@ class RexService:
         )
         return match.group(1).strip(" .!?؟") if match else None
 
+    def _clarification(
+        self, text: str, context: dict[str, Any] | None = None, *,
+        reason: str = "missing_reference", candidates: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        ambiguity: dict[str, Any] = {"reason": reason}
+        if candidates is not None:
+            summaries = [item for row in candidates if (item := self._context_row(row))]
+            ambiguity["candidate_count"] = len(candidates)
+            ambiguity["candidates"] = summaries[:5]
+        extra: dict[str, Any] = {"clarification": True, "ambiguity": ambiguity}
+        if context:
+            extra["context"] = context
+        return self._response(text, **extra)
+
+    def _available_candidates(
+        self, user_id: str, context: dict[str, Any], kind: str | None = None
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Resolve context ids against current rows owned by this user only."""
+        kinds = (kind,) if kind in {"goal", "task", "memory"} else ("goal", "task", "memory")
+        available: dict[str, dict[str, dict[str, Any]]] = {}
+        if "goal" in kinds:
+            available["goal"] = {row["id"]: row for row in self.store.list_goals(user_id)}
+        if "task" in kinds:
+            available["task"] = {row["id"]: row for row in self.store.list_tasks(user_id)}
+        if "memory" in kinds:
+            available["memory"] = {
+                row["memory_key"]: row for row in self.store.list_memories(user_id)
+            }
+        result: list[tuple[str, dict[str, Any]]] = []
+        seen: set[tuple[str, str]] = set()
+        for current_kind in kinds:
+            plural = {"goal": "goals", "task": "tasks", "memory": "memories"}[current_kind]
+            rows = context.get(plural)
+            if not isinstance(rows, list):
+                single = context.get(current_kind)
+                rows = [single] if isinstance(single, dict) else []
+            for item in rows:
+                if not isinstance(item, dict):
+                    continue
+                if current_kind == "memory":
+                    identifier = item.get("memory_key") or item.get("id")
+                else:
+                    identifier = item.get("id")
+                if not isinstance(identifier, str) or not identifier:
+                    continue
+                current = available[current_kind].get(identifier)
+                identity = (current_kind, identifier)
+                if current is not None and identity not in seen:
+                    result.append((current_kind, current))
+                    seen.add(identity)
+        return result
+
+    def _apply_context_action(
+        self, user_id: str, action: str, kind: str, row: dict[str, Any],
+        value: str | None, now: float, context: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Apply one explicitly selected local operation, or ask for more input."""
+        identifier = row.get("memory_key") if kind == "memory" else row.get("id")
+        if not isinstance(identifier, str) or not identifier:
+            return self._clarification(
+                "سؤال واحد: المرجع غير صالح. اكتب الاسم من جديد.",
+                context, reason="invalid_reference", candidates=[row],
+            )
+        try:
+            if action == "complete":
+                if kind == "goal":
+                    updated = self.store.complete_goal(user_id, identifier, now=now)
+                    return self._response(
+                        f"أنجزت هدف: {updated['title']}", goal=updated,
+                        followup=True, resolved_from="conversation_context",
+                    )
+                if kind == "task":
+                    updated = self.store.update_task(user_id, identifier, status="done", now=now)
+                    if updated is not None:
+                        return self._response(
+                            f"أنجزت مهمة: {updated['title']}", task=updated,
+                            followup=True, resolved_from="conversation_context",
+                        )
+                else:
+                    return self._clarification(
+                        "سؤال واحد: الإكمال متاح للأهداف والمهام فقط.",
+                        context, reason="unsupported_action", candidates=[row],
+                    )
+            elif action == "delete":
+                if kind == "goal":
+                    deleted = self.store.delete_goal(user_id, identifier, now=now)
+                    if deleted:
+                        return self._response(
+                            f"حذفت هدف: {row['title']}", followup=True,
+                            resolved_from="conversation_context",
+                        )
+                elif kind == "task":
+                    deleted = self.store.delete_task(user_id, identifier, now=now)
+                    if deleted:
+                        return self._response(
+                            f"حذفت مهمة: {row['title']}", followup=True,
+                            resolved_from="conversation_context",
+                        )
+                elif kind == "memory":
+                    deleted = self.store.delete_memory(user_id, identifier, now=now)
+                    if deleted:
+                        return self._response(
+                            "حذفت الذاكرة، وما رح تظهر بالحفظ أو البحث.", followup=True,
+                            resolved_from="conversation_context",
+                        )
+                else:
+                    return self._clarification(
+                        "سؤال واحد: نوع العنصر غير معروف.", context,
+                        reason="unsupported_action", candidates=[row],
+                    )
+            elif action == "forget":
+                if kind != "memory":
+                    return self._clarification(
+                        "سؤال واحد: أفهم «انسى» للذاكرة فقط. اكتب مفتاحها.",
+                        context, reason="unsupported_action", candidates=[row],
+                    )
+                deleted = self.store.delete_memory(user_id, identifier, now=now)
+                if deleted:
+                    return self._response(
+                        "حذفت الذاكرة، وما رح تظهر بالحفظ أو البحث.", followup=True,
+                        resolved_from="conversation_context",
+                    )
+            elif action == "correct":
+                if value is None or not value.strip():
+                    return self._clarification(
+                        "سؤال واحد: اكتب القيمة المصححة بعد نقطتين، مثلاً: صححها: English.",
+                        context, reason="correction_value_required", candidates=[row],
+                    )
+                if kind == "memory":
+                    updated = self.store.patch_memory(
+                        user_id, identifier, {"value": value}, now=now
+                    )
+                    return self._response(
+                        f"صححت: {updated['memory_key']} = {updated['value']}",
+                        memory=updated, history_id=updated["history_id"], followup=True,
+                        resolved_from="conversation_context",
+                    )
+                if kind == "goal":
+                    updated = self.store.update_goal(
+                        user_id, identifier, {"title": value[:500]}, now=now
+                    )
+                    return self._response(
+                        f"صححت هدفك: {updated['title']}", goal=updated, followup=True,
+                        resolved_from="conversation_context",
+                    )
+                if kind == "task":
+                    updated = self.store.update_task(
+                        user_id, identifier, title=value[:500], now=now
+                    )
+                    if updated is not None:
+                        return self._response(
+                            f"صححت المهمة: {updated['title']}", task=updated, followup=True,
+                            resolved_from="conversation_context",
+                        )
+                else:
+                    return self._clarification(
+                        "سؤال واحد: نوع التصحيح غير مدعوم.", context,
+                        reason="unsupported_action", candidates=[row],
+                    )
+            else:
+                return self._clarification(
+                    "سؤال واحد: اكتب إجراءً واضحاً: إكمال، حذف، أو تصحيح.",
+                    context, reason="action_required", candidates=[row],
+                )
+        except StoreError:
+            # In particular, linked memory derivatives must not be silently
+            # deleted or hidden by a follow-up command.
+            return self._response(
+                "لم أنفذ تغييراً. في قيود على العناصر المرتبطة؛ افتح المعاينة والتأكيد من الواجهة.",
+                clarification=True, ambiguity={"reason": "linked_or_invalid_records"},
+                context=context,
+            )
+        return self._clarification(
+            "سؤال واحد: العنصر السابق لم يعد متاحاً. اكتب الاسم من جديد.",
+            context, reason="stale_reference", candidates=[row],
+        )
+
     def _resolve_conversation_followup(
         self, user_id: str, text: str, turns: list[dict[str, Any]], now: float
     ) -> dict[str, Any] | None:
         previous_user, context = self._followup_turns(turns)
         if previous_user is None:
             return None
-        normalized = normalise_text(text)
-        ordinal = re.match(
-            r"^(?:(انجز|انهي|احذف|حذف|complete|delete)\s+)?(الاول|الثاني|الثالث|الرابع|الخامس)$",
-            normalized,
-        )
-        goals = context.get("goals") or ([context["goal"]] if context.get("goal") else [])
-        if ordinal and goals:
-            indexes = {"الاول": 0, "الثاني": 1, "الثالث": 2, "الرابع": 3, "الخامس": 4}
-            selected = goals[indexes[ordinal.group(2)]] if indexes[ordinal.group(2)] < len(goals) else None
-            if selected is None:
-                return self._response("سؤال واحد: ما رقم الهدف الذي تقصده؟", clarification=True)
-            action = ordinal.group(1)
-            if action in {"انجز", "انهي", "complete"}:
-                row = self.store.complete_goal(user_id, selected["id"], now=now)
-                return self._response(f"أنجزت هدف: {row['title']}", goal=row, followup=True)
-            if action in {"احذف", "حذف", "delete"}:
-                self.store.delete_goal(user_id, selected["id"], now=now)
-                return self._response(f"حذفت هدف: {selected['title']}", followup=True)
+        normalized = normalise_text(text).strip(" .!?؟")
+
+        # A negated command is a local no-op, never a correction value and never
+        # a request that should fall through to a model.
+        negated_action = self._negated_action(text)
+        if negated_action:
             return self._response(
-                f"سؤال واحد: هل تقصد إكمال هدف «{selected['title']}» أم تعديله؟",
-                clarification=True,
+                "لم أنفذ أي تغيير؛ فهمت طلب النفي.", changed=False,
+                negated_action=negated_action,
             )
 
         corrected_value = self._negation_value(text)
-        if corrected_value:
+        if corrected_value is not None:
+            if not corrected_value or normalise_text(corrected_value) in {
+                "الهدف", "المهمه", "الذاكره", "التذكير", "it", "that", "this",
+            }:
+                return self._clarification(
+                    "سؤال واحد: اكتب القيمة أو الهدف المطلوب بوضوح.",
+                    context, reason="correction_value_required",
+                )
             memory_parts = self._memory_command_parts(previous_user)
             if memory_parts:
                 key, _ = memory_parts
@@ -578,35 +912,127 @@ class RexService:
                     None,
                 )
                 if current is None:
-                    return self._response("سؤال واحد: ما مفتاح الذاكرة الذي تقصده؟", clarification=True)
-                row = self.store.patch_memory(
-                    user_id, current["memory_key"], {"value": corrected_value}, now=now
-                )
-                return self._response(
-                    f"صححت: {row['memory_key']} = {row['value']}",
-                    memory=row, history_id=row["history_id"], followup=True,
+                    return self._clarification(
+                        "سؤال واحد: ما مفتاح الذاكرة الذي تقصده؟", context,
+                        reason="stale_reference",
+                    )
+                return self._apply_context_action(
+                    user_id, "correct", "memory", current, corrected_value, now, context
                 )
             if self._goal_command_title(previous_user):
-                goals_now = self.store.list_goals(user_id)
                 selected = context.get("goal")
-                if selected and self.store.get_goal(user_id, selected["id"]) is not None:
-                    goal_id = selected["id"]
-                elif goals_now:
-                    goal_id = goals_now[0]["id"]
-                else:
-                    return self._response("سؤال واحد: ما الهدف الذي تقصده؟", clarification=True)
-                row = self.store.update_goal(user_id, goal_id, {"title": corrected_value}, now=now)
-                return self._response(f"صححت هدفك: {row['title']}", goal=row, followup=True)
-            if _TRIGGER.match(normalise_text(previous_user)):
-                return self._response(
-                    "سؤال واحد: هل تقصد تعديل التذكير السابق أم إنشاء تذكير جديد؟",
-                    clarification=True,
+                current = (
+                    self.store.get_goal(user_id, selected["id"])
+                    if isinstance(selected, dict) and isinstance(selected.get("id"), str)
+                    else None
                 )
-
-        if context and normalized in {"لا", "صحح", "عدّل", "wrong", "correct"}:
-            return self._response(
+                if current is None:
+                    candidates = self._available_candidates(user_id, context, "goal")
+                    if len(candidates) == 1:
+                        current = candidates[0][1]
+                    elif len(candidates) > 1:
+                        return self._clarification(
+                            "سؤال واحد: أي هدف تقصد؟ اكتب ترتيبه أو اسمه.",
+                            context, reason="multiple_candidates",
+                            candidates=[row for _, row in candidates],
+                        )
+                if current is None:
+                    return self._clarification(
+                        "سؤال واحد: ما الهدف الذي تقصده؟", context,
+                        reason="missing_reference",
+                    )
+                return self._apply_context_action(
+                    user_id, "correct", "goal", current, corrected_value, now, context
+                )
+            if _TRIGGER.match(normalise_text(previous_user)):
+                return self._clarification(
+                    "سؤال واحد: هل تقصد تعديل التذكير السابق أم إنشاء تذكير جديد؟",
+                    context, reason="reminder_edit_required",
+                )
+            # A list response can provide candidates for a later correction too.
+            candidates = self._available_candidates(user_id, context)
+            if len(candidates) > 1:
+                return self._clarification(
+                    "سؤال واحد: هناك عدة عناصر مطابقة. اكتب ترتيبه أو الاسم بالضبط.",
+                    context, reason="multiple_candidates",
+                    candidates=[row for _, row in candidates],
+                )
+            if len(candidates) == 1:
+                kind, row = candidates[0]
+                return self._apply_context_action(
+                    user_id, "correct", kind, row, corrected_value, now, context
+                )
+            return self._clarification(
                 "سؤال واحد: اكتب المفتاح أو الهدف والتصحيح المطلوب، مثلاً: صحح اللغة: English.",
-                clarification=True,
+                context, reason="correction_target_required",
+            )
+
+        ordinal = self._ordinal_command(text)
+        if ordinal and (context or ordinal["action"]):
+            candidates = self._available_candidates(user_id, context, ordinal["kind"])
+            if not candidates:
+                return self._clarification(
+                    "سؤال واحد: لا يوجد عنصر سابق صالح للاختيار.",
+                    context, reason="no_candidates",
+                )
+            if ordinal["kind"] is None and len({kind for kind, _ in candidates}) > 1:
+                return self._clarification(
+                    "سؤال واحد: هناك أهداف ومهام أو ذاكرة. اكتب نوع العنصر.",
+                    context, reason="ambiguous_candidate_type",
+                    candidates=[row for _, row in candidates],
+                )
+            if ordinal["action"] is None:
+                return self._clarification(
+                    "سؤال واحد: ماذا تريد أن تفعل بهذا العنصر؟",
+                    context, reason="action_required", candidates=[row for _, row in candidates],
+                )
+            index = ordinal["ordinal"]
+            if index >= len(candidates):
+                return self._clarification(
+                    "سؤال واحد: رقم الاختيار خارج القائمة.",
+                    context, reason="ordinal_out_of_range", candidates=[row for _, row in candidates],
+                )
+            kind, row = candidates[index]
+            return self._apply_context_action(
+                user_id, ordinal["action"], kind, row, None, now, context
+            )
+
+        ellipsis = self._ellipsis_command(text)
+        if ellipsis:
+            action = ellipsis["action"]
+            if action is None:
+                return self._clarification(
+                    "سؤال واحد: لم أفهم الإجراء.", context, reason="unsupported_action"
+                )
+            candidates = self._available_candidates(user_id, context, ellipsis["kind"])
+            if not candidates:
+                return self._clarification(
+                    "سؤال واحد: لا يوجد مرجع سابق واضح. اكتب الاسم أو اخرج قائمة أولاً.",
+                    context, reason="no_candidates",
+                )
+            if ellipsis["kind"] is None and len({kind for kind, _ in candidates}) > 1:
+                return self._clarification(
+                    "سؤال واحد: هناك عدة أنواع من العناصر. اكتب الهدف أو المهمة أو الذاكرة.",
+                    context, reason="ambiguous_candidate_type",
+                    candidates=[row for _, row in candidates],
+                )
+            if len(candidates) > 1:
+                return self._clarification(
+                    "سؤال واحد: هناك عدة عناصر مطابقة. اكتب ترتيبه أو الاسم بالضبط.",
+                    context, reason="multiple_candidates",
+                    candidates=[row for _, row in candidates],
+                )
+            kind, row = candidates[0]
+            return self._apply_context_action(
+                user_id, action, kind, row, ellipsis["value"], now, context
+            )
+
+        if self._has_negation_prefix(text) or normalized in {
+            "لا", "صحح", "عدّل", "wrong", "correct", "edit",
+        }:
+            return self._clarification(
+                "سؤال واحد: اكتب التصحيح أو الإجراء والهدف بوضوح.",
+                context, reason="explicit_target_required",
             )
         return None
 
@@ -632,6 +1058,18 @@ class RexService:
         if not cleaned:
             return self._response("اكتب رسالتك من فضلك.")
 
+        negated_action = self._negated_action(text)
+        if negated_action:
+            return self._response(
+                "لم أنفذ أي تغيير؛ فهمت طلب النفي.", changed=False,
+                negated_action=negated_action,
+            )
+        if self._has_negation_prefix(text):
+            return self._response(
+                "سؤال واحد: اكتب التصحيح أو الإجراء والهدف بوضوح.",
+                clarification=True, ambiguity={"reason": "explicit_target_required"},
+            )
+
         goal_save = re.match(
             r"^(?:هدفي|اريد هدف|أريد هدف|goal)\s*(?::|：)?\s*(.+)$", cleaned, re.IGNORECASE
         )
@@ -652,32 +1090,42 @@ class RexService:
             lines = [f"• {row['title']} — {row['status']} ({row['progress']}%)" for row in goals]
             return self._response("أهدافي:\n" + "\n".join(lines), goals=goals)
 
-        complete_goal = re.match(r"^(?:انجز|أنجز|complete)\s+هدف\s+(.+)$", cleaned, re.IGNORECASE)
+        complete_goal = re.match(
+            r"^(?:انجز|أنجز|complete)\s+(?:ال)?هدف\s+(.+)$", cleaned, re.IGNORECASE
+        )
         if complete_goal:
             query = re.sub(
-                r"^(?:انجز|أنجز|complete)\s+هدف\s+", "", text.strip(), count=1, flags=re.IGNORECASE
+                r"^(?:انجز|أنجز|complete)\s+(?:ال)?هدف\s+", "", text.strip(), count=1, flags=re.IGNORECASE
             ).strip()
             matches = self._goal_matches(user_id, query or complete_goal.group(1))
             if not matches:
                 return self._response("ما لقيت هدف بهذا الاسم.")
             if len(matches) > 1:
-                return self._response("في عدة أهداف مطابقة. اكتب اسم الهدف بالضبط.")
+                return self._clarification(
+                    "في عدة أهداف مطابقة. اكتب ترتيبه أو الاسم بالضبط.",
+                    {"goals": matches}, reason="multiple_candidates", candidates=matches,
+                )
             try:
                 row = self.store.complete_goal(user_id, matches[0]["id"], now=now)
             except StoreError:
                 return self._response("تعذر إكمال الهدف. جرّب من واجهة الأهداف.")
             return self._response(f"أنجزت هدف: {row['title']}", goal=row)
 
-        delete_goal = re.match(r"^(?:احذف|حذف|delete)\s+هدف\s+(.+)$", cleaned, re.IGNORECASE)
+        delete_goal = re.match(
+            r"^(?:احذف|حذف|delete)\s+(?:ال)?هدف\s+(.+)$", cleaned, re.IGNORECASE
+        )
         if delete_goal:
             query = re.sub(
-                r"^(?:احذف|حذف|delete)\s+هدف\s+", "", text.strip(), count=1, flags=re.IGNORECASE
+                r"^(?:احذف|حذف|delete)\s+(?:ال)?هدف\s+", "", text.strip(), count=1, flags=re.IGNORECASE
             ).strip()
             matches = self._goal_matches(user_id, query or delete_goal.group(1))
             if not matches:
                 return self._response("ما لقيت هدف بهذا الاسم.")
             if len(matches) > 1:
-                return self._response("في عدة أهداف مطابقة. اكتب اسم الهدف بالضبط.")
+                return self._clarification(
+                    "في عدة أهداف مطابقة. اكتب ترتيبه أو الاسم بالضبط.",
+                    {"goals": matches}, reason="multiple_candidates", candidates=matches,
+                )
             self.store.delete_goal(user_id, matches[0]["id"], now=now)
             return self._response(f"حذفت هدف: {matches[0]['title']}")
 
@@ -752,7 +1200,10 @@ class RexService:
             if not matches:
                 return self._response("ما لقيت ذاكرة مطابقة.")
             if len(matches) > 1:
-                return self._response("في عدة نتائج. اكتب مفتاح الذاكرة بالضبط.")
+                return self._clarification(
+                    "في عدة نتائج. اكتب ترتيبه أو مفتاح الذاكرة بالضبط.",
+                    {"memories": matches}, reason="multiple_candidates", candidates=matches,
+                )
             try:
                 self.store.delete_memory(user_id, matches[0]["memory_key"], now=now)
             except StoreError:
