@@ -33,7 +33,7 @@ READ_ONLY_TOOLS = {
     "notification.detail", "approval.detail", "brief.outbox",
     "longtask.history", "memory.derivatives", "followup.local",
     "upcoming.local", "conversation.history",
-    "conversation.search", "data.summary",
+    "conversation.search", "data.summary", "memory.review",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -186,6 +186,10 @@ TOOL_DEFINITIONS = {
     "data.summary": {
         "title": "ملخص البيانات المحلية", "kind": "read",
         "description": "عرض عدّادات بيانات المستخدم المملوكة فقط (ذاكرة/مهام/أهداف/ملفات وحجمها/إشعارات/مهام طويلة/موافقات معلّقة/رسائل محفوظة) وحالة التشفير وسلامة التدقيق، دون أي محتوى أو معرّفات؛ قراءة فقط لا تصدّر ولا تحذف شيئًا.",
+    },
+    "memory.review": {
+        "title": "عرض قائمة مراجعة الذاكرة المحلية", "kind": "read",
+        "description": "عرض الروابط المحلية المملوكة التي تحتاج مراجعة بعد تصحيح ذاكرة (مفتاح/نوع/عنوان مقصوص/وقت) بحد أقصى محدود ودون معرّفات داخلية؛ قراءة فقط لا تحلّ المراجعة ولا تحذف ولا تلغي شيئًا.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -625,6 +629,14 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "limit": _integer(arguments.get("limit", 20), "limit", 1, 50),
             "include_inactive": include_inactive,
         }
+    if tool == "memory.review":
+        # Read-only review queue: bounded limit only. The model can
+        # never name a user, a derivative/reference id, or turn this
+        # read into resolving/cancelling a linked item.
+        if not set(arguments) <= {"limit"}:
+            raise ToolError("invalid memory.review arguments")
+        return {"limit": _integer(arguments.get("limit", 20),
+                                   "limit", 1, 50)}
     if tool == "file.detail":
         # Read-only detail: one owned file selector only; content,
         # hashes, and overviews never leave through a detail read.
@@ -2186,6 +2198,40 @@ def execute_local_tool(
             "total": len(derivatives),
             "status_counts": counts,
             "truncated": len(derivatives) > args["limit"],
+            "citation_scope": "owner_only",
+        }
+    elif tool == "memory.review":
+        # Needs-review links across the owner's memories, oldest
+        # first; key/kind/truncated title/times only -- no derivative
+        # or reference ids, no user id. Read-only: a review is never
+        # resolved, cancelled, or deleted through this read, and an
+        # empty queue is reported honestly as total=0.
+        queue = store.memory_review_queue(user_id, args["limit"])
+        items = queue.get("items") or []
+        total = queue.get("total")
+        if not isinstance(total, int) or isinstance(total, bool) \
+                or total < len(items):
+            total = len(items)
+        result = {
+            "items": [
+                {
+                    "key": r.get("memory_key"),
+                    "kind": r.get("kind"),
+                    "title": (r["title"][:200]
+                              if isinstance(r.get("title"), str) else None),
+                    "title_truncated": (
+                        isinstance(r.get("title"), str)
+                        and len(r["title"]) > 200),
+                    "status": "needs_review",
+                    "created_at": r.get("created_at"),
+                    "updated_at": r.get("updated_at"),
+                }
+                for r in items[:args["limit"]]
+            ],
+            "total": total,
+            "truncated": total > len(items[:args["limit"]]),
+            "live": False,
+            "external_delivery": False,
             "citation_scope": "owner_only",
         }
     elif tool == "file.detail":

@@ -1422,6 +1422,32 @@ class Store:
                 ).fetchall()
         return [dict(row) for row in rows]
 
+    def memory_review_queue(
+        self, user_id: str, limit: int = 20,
+    ) -> dict[str, Any]:
+        # Owner-scoped needs_review derivatives across all memories,
+        # oldest first so the longest-waiting review surfaces first.
+        # Bounded in SQL: a count plus at most `limit` rows, never an
+        # unbounded scan into memory. Read-only; resolving a review
+        # is a separate, future approval-gated action.
+        if isinstance(limit, bool) or not isinstance(limit, int) \
+                or not 1 <= limit <= 50:
+            raise StoreError("invalid memory review limit")
+        with self.lock:
+            total = self.db.execute(
+                """SELECT COUNT(*) AS n FROM memory_derivatives
+                   WHERE user_id=? AND status='needs_review'""",
+                (user_id,),
+            ).fetchone()["n"]
+            rows = self.db.execute(
+                """SELECT memory_key,kind,title,status,created_at,updated_at
+                   FROM memory_derivatives
+                   WHERE user_id=? AND status='needs_review'
+                   ORDER BY updated_at,id LIMIT ?""",
+                (user_id, limit),
+            ).fetchall()
+        return {"total": int(total), "items": [dict(r) for r in rows]}
+
     def preview_memory_deletion(self, user_id: str, key: str) -> dict[str, Any]:
         with self.lock:
             if self._memory_row_locked(user_id, key) is None:
