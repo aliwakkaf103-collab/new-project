@@ -1637,6 +1637,42 @@ class RexService:
                 + f" quiet_end={current.get('quiet_end')}"
                 + f" timezone={current.get('timezone')}"]
             normalized = pinned
+        if tool == "notification.type.set":
+            # Pin the full target (current values for unstated fields)
+            # plus the expected current state into the approval payload,
+            # and reject a no-op visibly instead of a dead card. A
+            # proposal already carrying expected_* is not a model
+            # proposal and is rejected rather than trusted.
+            if any(k.startswith("expected_") for k in normalized):
+                item["review"]["findings"] = findings + [
+                    "notification.type.set proposal must not carry "
+                    "expected_* controls"]
+                return item, None
+            try:
+                current = self.store.get_notification_type_preference(
+                    user_id, normalized["kind"])
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            fields = ("enabled", "digest_after_minutes",
+                      "frequency_cap", "window_minutes")
+            pinned = {"kind": normalized["kind"]}
+            for f in fields:
+                cur = bool(current[f]) if f == "enabled" else current[f]
+                pinned[f] = normalized.get(f, cur)
+                pinned["expected_" + f] = cur
+            if all(pinned[f] == pinned["expected_" + f] for f in fields):
+                item["review"]["findings"] = findings + [
+                    "notification.type.set changes nothing"]
+                return item, None
+            findings = findings + [
+                "notification.type.set kind=" + normalized["kind"]
+                + " current enabled=" + str(bool(current["enabled"]))
+                + f" digest_after_minutes={current['digest_after_minutes']}"
+                + f" frequency_cap={current['frequency_cap']}"
+                + f" window_minutes={current['window_minutes']}"
+                + " (in-app only; nothing is sent externally)"]
+            normalized = pinned
         if tool == "conversation.preferences.set":
             # Pin the full resolved preference state into the approval
             # payload (current values for fields the user did not
