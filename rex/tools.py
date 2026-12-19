@@ -54,7 +54,7 @@ WRITE_TOOLS = {
     "conversation.preferences.set", "brief.outbox.clear",
     "conversation.clear", "task.delete", "goal.delete",
     "longtask.delete", "notification.read_all", "notification.unsnooze",
-    "notification.unread",
+    "notification.unread", "promise.complete",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -196,6 +196,10 @@ TOOL_DEFINITIONS = {
     "memory.review": {
         "title": "عرض قائمة مراجعة الذاكرة المحلية", "kind": "read",
         "description": "عرض الروابط المحلية المملوكة التي تحتاج مراجعة بعد تصحيح ذاكرة (مفتاح/نوع/عنوان مقصوص/وقت) بحد أقصى محدود ودون معرّفات داخلية؛ قراءة فقط لا تحلّ المراجعة ولا تحذف ولا تلغي شيئًا.",
+    },
+    "promise.complete": {
+        "title": "إكمال وعد شخصي محلي", "kind": "write",
+        "description": "تعليم وعد شخصي معلّق واحد (تصنيف/عنوان كما ذكرهما المستخدم) كمكتمل بموافقة صريحة؛ المراجعة المحلية تثبّت الوعد الدقيق قبل البطاقة، والمفقود أو المكتمل أو الملغى أو الغامض يُرفض ظاهرًا، ولا معرّفات مستخدم ولا إرسال خارجي ولا إلغاء لأي وعد.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -1284,6 +1288,41 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "key": _string(arguments.get("key"), "key", 120),
             "value": _string(arguments.get("value"), "value", 5000),
         }
+    if tool == "promise.complete":
+        # Proposal form: category/title as the user stated them only;
+        # the model must never set promise_id/status/confirm metadata.
+        # Local review pins the exact pending promise into the approval
+        # payload; that pinned form is re-validated here at execution.
+        if set(arguments) == {"category", "title", "promise_id",
+                              "expected_category", "expected_title"}:
+            result = {
+                "category": _string(arguments.get("category"),
+                                    "category", 80),
+                "title": _string(arguments.get("title"), "title", 500),
+                "promise_id": _string(arguments.get("promise_id"),
+                                      "promise_id", 64),
+                "expected_category": _string(
+                    arguments.get("expected_category"),
+                    "expected_category", 80),
+                "expected_title": _string(
+                    arguments.get("expected_title"),
+                    "expected_title", 500),
+            }
+        elif set(arguments) == {"category", "title"}:
+            result = {
+                "category": _string(arguments.get("category"),
+                                    "category", 80),
+                "title": _string(arguments.get("title"), "title", 500),
+            }
+        else:
+            raise ToolError(
+                "promise.complete needs only category and title")
+        if any(any(ord(c) < 32 for c in value)
+               for value in result.values()):
+            raise ToolError(
+                "promise.complete fields must not contain "
+                "control characters")
+        return result
     if tool == "memory.forget":
         # Only the exact key: no query/fuzzy deletion, no confirm flag
         # from the model -- the approval card is the confirmation.
@@ -3014,6 +3053,36 @@ def execute_local_tool(
             source="user_approved_proposal", confidence=1.0, now=now,
             _manage_transaction=manage_transaction,
         )
+    elif tool == "promise.complete":
+        # Execution only after exact-payload approval and only in the
+        # review-pinned form: the row must still be the same pending
+        # owned promise, so a stale or replayed card fails closed
+        # instead of completing a different or already-closed promise.
+        if "promise_id" not in args:
+            raise ToolError(
+                "promise.complete needs review-pinned arguments",
+                "invalid_arguments")
+        rows = [row for row in store.list_promises(user_id)
+                if isinstance(row, dict)
+                and row.get("id") == args["promise_id"]]
+        if (len(rows) != 1 or rows[0].get("status") != "pending"
+                or rows[0].get("category") != args["expected_category"]
+                or rows[0].get("title") != args["expected_title"]):
+            raise ToolError(
+                "promise.complete target changed since review",
+                "stale")
+        saved = store.set_promise_status(
+            user_id, args["promise_id"], "completed", now=now,
+            confirm=True, _manage_transaction=manage_transaction,
+        )
+        result = {
+            "id": saved.get("id"),
+            "category": saved.get("category"),
+            "title": str(saved.get("title", ""))[:500],
+            "status": saved.get("status"),
+            "completed_at": saved.get("completed_at"),
+            "live": False, "external_delivery": False,
+        }
     elif tool == "memory.forget":
         # Preview first: missing/foreign key fails closed, and the
         # derivative count is reported. confirm=True is safe here

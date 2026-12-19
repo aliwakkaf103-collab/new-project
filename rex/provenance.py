@@ -10,6 +10,7 @@ import math
 import secrets
 import time
 import unicodedata
+from contextlib import nullcontext
 from typing import Any
 
 MAX_PEOPLE_PER_USER = 200
@@ -462,13 +463,15 @@ class ProvenanceMixin:
     def set_promise_status(
         self, user_id: str, promise_id: str, status: str,
         now: float | None = None, *, confirm: bool = False,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         if status not in {"pending", "completed", "cancelled"}:
             raise ProvenanceError("invalid promise status")
         if confirm is not True:
             raise ProvenanceError("confirmed promise update required", "confirmation_required")
         now = float(time.time() if now is None else now)
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM personal_promises WHERE id=? AND user_id=?",
                 (promise_id, user_id),
