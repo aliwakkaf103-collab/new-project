@@ -3247,9 +3247,14 @@ class Store(
             # scheduler only delivers a notification it creates).
             # A not-yet-fired current-pointer occurrence keeps the
             # existing behaviour because the task row itself moves
-            # and the scheduler claims it at the new time.
+            # and the scheduler claims it at the new time.  An
+            # existing notification row for this occurrence means it
+            # already fired (or a previous reschedule deferred its
+            # delivery and that time passed without the scheduler
+            # running, leaving the occurrence pending again): the
+            # deferral must survive a further reschedule instead of
+            # turning unread early and suppressing final delivery.
             detached = float(old_due) != float(task["due_at"])
-            defer = detached or occurrence["status"] == "fired"
             notes = self.db.execute(
                 """
                 SELECT * FROM notifications
@@ -3257,6 +3262,11 @@ class Store(
                 """,
                 (user_id, task_id, occurrence_key),
             ).fetchall()
+            defer = (
+                detached
+                or occurrence["status"] == "fired"
+                or any(note["status"] != "cancelled" for note in notes)
+            )
             # Deferred delivery reuses any existing notification row
             # (the table is unique per occurrence); only a missing
             # row is created.

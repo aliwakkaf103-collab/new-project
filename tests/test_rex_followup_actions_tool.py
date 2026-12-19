@@ -630,3 +630,78 @@ def test_reschedule_fired_one_time_delivers_once_at_chosen_time(tmp_path):
     again = store.deliver_due(owner, moved_to)
     assert again["notifications"] == [] and again["claimed"] == []
     assert len(store.list_notifications(owner)) == 1
+
+
+def test_second_reschedule_preserves_deferred_delivery(tmp_path):
+    # Regression (review round 6): a fired one-time reminder
+    # rescheduled once, whose new time then passes without the
+    # scheduler running, shows missed again and can be rescheduled
+    # a second time.  That second move turned the deferred
+    # notification unread before the final due time and the
+    # scheduler delivered nothing at the final time.  Deferred
+    # delivery must survive the second move: exactly one delivery
+    # at the final time, no early unread.
+    from types import SimpleNamespace
+
+    from rex.service import RexService
+
+    store, owner, _ = _store_with_users(tmp_path)
+    service = RexService.__new__(RexService)
+    service.store = store
+    due = NOW - 7200.0
+    first_move = NOW + 3600.0
+    second_now = first_move + 1800.0
+    final_move = second_now + 7200.0
+    task = _seed(store, owner, due=due)
+    fired = store.deliver_due(owner, due)
+    assert len(fired["notifications"]) == 1
+    # First reschedule defers the notification to first_move.
+    row = _visible(store, owner, NOW)[0]
+    pinned = {"query": "أتصل بأمي", "new_due_at": first_move,
+              "promise_id": row["id"], "expected_title": row["title"],
+              "expected_due_at": due}
+    out = execute_local_tool(store, owner, "followup.reschedule",
+                             pinned, NOW)["result"]
+    assert out["due_at"] == first_move
+    assert store.count_unread_notifications(owner) == 0
+    # first_move passes without the scheduler running: the item
+    # shows missed again at second_now.
+    row = _visible(store, owner, second_now)[0]
+    assert float(row["due_at"]) == first_move
+    # Second reschedule through review + approved save.
+    args = {"query": "أتصل بأمي", "new_due_at": final_move}
+    item, card = service._review_model_proposal(
+        owner,
+        SimpleNamespace(tool="followup.reschedule", arguments=dict(args),
+                        reason_ar="انقل الفائت مرة تانية"),
+        second_now,
+    )
+    assert item["status"] == "pending_approval" and card is not None
+    pinned = {**args, "promise_id": row["id"],
+              "expected_title": row["title"],
+              "expected_due_at": first_move}
+    out = execute_local_tool(store, owner, "followup.reschedule",
+                             pinned, second_now)["result"]
+    assert out["due_at"] == final_move
+    notes = store.list_notifications(owner)
+    assert len(notes) == 1
+    assert notes[0]["status"] == "snoozed"
+    assert notes[0]["due_at"] == final_move
+    assert store.count_unread_notifications(owner) == 0
+    # Before the final time the scheduler delivers nothing.
+    early = store.deliver_due(owner, final_move - 60)
+    assert early["notifications"] == [] and early["claimed"] == []
+    # At the final time exactly one delivery, correct final state.
+    delivered = store.deliver_due(owner, final_move)
+    assert len(delivered["notifications"]) == 1
+    assert delivered["notifications"][0]["due_at"] == final_move
+    assert delivered["notifications"][0]["status"] == "unread"
+    assert store.count_unread_notifications(owner) == 1
+    occurrences = store.list_task_occurrences(owner, task["id"])
+    assert len(occurrences) == 1
+    assert float(occurrences[0]["due_at"]) == final_move
+    assert occurrences[0]["status"] == "fired"
+    assert store.get_task(owner, task["id"])["status"] == "fired"
+    again = store.deliver_due(owner, final_move)
+    assert again["notifications"] == [] and again["claimed"] == []
+    assert len(store.list_notifications(owner)) == 1
