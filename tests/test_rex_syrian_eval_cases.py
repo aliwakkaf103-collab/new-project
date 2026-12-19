@@ -170,3 +170,42 @@ def test_invalid_input_prints_no_per_case_results(tmp_path):
         assert result.returncode == 2
         assert not [ln for ln in result.stdout.splitlines()
                     if ln.startswith("SY-")], result.stdout
+
+
+def _assert_invalid_no_output(result):
+    assert result.returncode == 2
+    assert result.stdout.strip().startswith("INVALID:")
+    assert "Traceback" not in result.stderr
+    assert not [ln for ln in result.stdout.splitlines()
+                if ln.startswith("SY-")], result.stdout
+    assert "structural_passed" not in result.stdout
+
+
+def test_scorer_rejects_empty_reply(tmp_path):
+    def mutate(records):
+        records[0]["response_ar"] = "   "
+    _assert_invalid_no_output(_run_scorer(tmp_path, mutate))
+
+
+def test_scorer_rejects_missing_reply(tmp_path):
+    def mutate(records):
+        del records[0]["response_ar"]
+    _assert_invalid_no_output(_run_scorer(tmp_path, mutate))
+
+
+def test_scorer_rejects_object_reply(tmp_path):
+    def mutate(records):
+        records[0]["response_ar"] = {"text": "تمام"}
+    _assert_invalid_no_output(_run_scorer(tmp_path, mutate))
+
+
+def test_scorer_rejects_malformed_row(tmp_path):
+    def mutate(records):
+        records[0] = ["SY-001", "تمام"]
+    _assert_invalid_no_output(_run_scorer(tmp_path, mutate))
+
+
+def test_scorer_rejects_malformed_id_type(tmp_path):
+    def mutate(records):
+        records[0] = dict(records[0], id=1)
+    _assert_invalid_no_output(_run_scorer(tmp_path, mutate))
