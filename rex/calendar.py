@@ -276,6 +276,7 @@ class CalendarMixin:
     def update_calendar_event(
         self, user_id: str, event_id: str, changes: dict[str, Any],
         now: float | None = None, *, confirm_conflicts: bool = False,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
         transaction = self.db if _manage_transaction else nullcontext()
@@ -310,6 +311,7 @@ class CalendarMixin:
 
     def delete_calendar_event(
         self, user_id: str, event_id: str, now: float | None = None, *, confirm: bool = False,
+        _manage_transaction: bool = True,
     ) -> bool:
         if confirm is not True:
             raise CalendarError("confirmed event deletion required", "confirmation_required")

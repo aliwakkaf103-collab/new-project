@@ -1947,7 +1947,6 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         if set(arguments) != {"category", "title"}:
             raise ToolError("promise.add needs only category and title")
         result = {
-            "types": types,
             "category": _string(arguments.get("category"), "category", 80),
             "title": _string(arguments.get("title"), "title", 500),
         }

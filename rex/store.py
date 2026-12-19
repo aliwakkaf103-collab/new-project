@@ -248,7 +248,7 @@ class Store(
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
         if version > 7:
             raise StoreError("unsupported database version")
-        def _write() -> None:
+        with self.lock, self.db:
             self.db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS users(
@@ -5477,6 +5477,7 @@ class Store(
         self, user_id: str, file_id: str, retain_extracted_text: bool,
         retention_seconds: int | None = DEFAULT_FILE_RETENTION_SECONDS,
         now: float | None = None, *, confirm: bool = False,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any] | None:
         # ``_manage_transaction=False`` lets an approval executor
         # change retention inside the approval-consumption
@@ -5503,7 +5504,7 @@ class Store(
         else:
             retained_json = None
             expires_at = None
-        with self.lock, self.db:
+        def _write() -> None:
             self.db.execute(
                 """
                 UPDATE file_metadata

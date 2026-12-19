@@ -598,6 +598,7 @@ class ProvenanceMixin:
     def set_promise_status(
         self, user_id: str, promise_id: str, status: str,
         now: float | None = None, *, confirm: bool = False,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         if status not in {"pending", "completed", "cancelled"}:
             raise ProvenanceError("invalid promise status")
