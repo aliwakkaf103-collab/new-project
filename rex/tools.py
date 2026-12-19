@@ -1293,7 +1293,9 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         # Only category/key/value as the user stated them: the model
         # must never set consent/confirmed_at metadata -- the approval
         # card itself is the explicit consent to save.
-        if set(arguments) != {"category", "key", "value"}:
+        if set(arguments) not in (
+                {"category", "key", "value"},
+                {"category", "key", "value", "expected_existing_value"}):
             raise ToolError("preference.set needs only category, key and value")
         result = {
             "category": _string(arguments.get("category"), "category", 80),
@@ -1303,6 +1305,15 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         if any(any(ord(c) < 32 for c in result[field])
                for field in ("category", "key", "value")):
             raise ToolError("preference.set fields must not contain control characters")
+        if "expected_existing_value" in arguments:
+            # Pinned form added by local review: the value currently
+            # stored (None when creating), so a stale card cannot
+            # overwrite a newer value saved after the card was issued.
+            pin = arguments["expected_existing_value"]
+            if pin is not None and (not isinstance(pin, str)
+                                    or len(pin) > 10_000 or "\x00" in pin):
+                raise ToolError("invalid preference.set expected_existing_value")
+            result["expected_existing_value"] = pin
         return result
     if tool == "memory.forget":
         # Only the exact key: no query/fuzzy deletion, no confirm flag
@@ -3040,11 +3051,18 @@ def execute_local_tool(
         # explicit consent recorded with the row. A no-op (same value
         # already stored) fails closed here too, not only in review,
         # so a replayed card cannot silently re-confirm.
+        if "expected_existing_value" not in args:
+            raise ToolError(
+                "preference.set needs the reviewed pinned form", "stale_pin")
         existing = [
             row for row in store.list_personal_preferences(user_id)
             if row.get("category") == args["category"]
             and row.get("key") == args["key"]
         ]
+        current = existing[0].get("value") if existing else None
+        if current != args["expected_existing_value"]:
+            raise ToolError(
+                "preference.set target changed after review", "stale_pin")
         if existing and existing[0].get("value") == args["value"]:
             raise ToolError(
                 "preference.set changes nothing", "no_change")

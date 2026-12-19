@@ -442,12 +442,21 @@ class RexService:
             try:
                 rows = self.store.list_personal_preferences(user_id)
             except Exception:
-                rows = []
+                item["review"]["findings"] = findings + [
+                    "preference.set preview failed"]
+                return item, None
             existing = [
                 row for row in rows if isinstance(row, dict)
                 and row.get("category") == normalized["category"]
                 and row.get("key") == normalized["key"]
             ]
+            # Pin the currently stored value (None when creating) so
+            # execution fails closed if it changes after the card.
+            normalized = {
+                **normalized,
+                "expected_existing_value": (
+                    existing[0].get("value") if existing else None),
+            }
             if existing and existing[0].get("value") == normalized["value"]:
                 item["review"]["findings"] = findings + [
                     "preference.set changes nothing; value already saved"]
