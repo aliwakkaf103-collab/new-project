@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from .calendar import MAX_CALENDAR_EVENT_SECONDS, CalendarError
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, get_zone
 from .service import RexService, normalise_text, parse_datetime, parse_reminder
 from .store import (
@@ -54,7 +55,7 @@ WRITE_TOOLS = {
     "conversation.preferences.set", "brief.outbox.clear",
     "conversation.clear", "task.delete", "goal.delete",
     "longtask.delete", "notification.read_all", "notification.unsnooze",
-    "notification.unread",
+    "notification.unread", "calendar.reschedule",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -359,6 +360,10 @@ TOOL_DEFINITIONS = {
         "kind": "write",
         "description": "مسح رسائل المحادثة المحفوظة محليًا باختيار المستخدم فقط بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت عدد الرسائل قبل البطاقة، فإذا انحفظت رسالة جديدة بعدها يفشل مغلقًا، وتفضيلات الحفظ نفسها لا تتغير ولا يُرسل شي خارجيًا.",
     },
+    "calendar.reschedule": {
+        "title": "تأجيل حدث تقويم محلي", "kind": "write",
+        "description": "نقل حدث تقويم محلي مؤكد ومملوك واحد لم ينتهِ بعد إلى بداية ونهاية مذكورتين بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت العنوان والوقت الحالي قبل البطاقة، فإذا تغيّر الحدث بعدها أو تعارض الوقت الجديد مع حدث مؤكد يفشل مغلقًا، ولا مزامنة أو إشعار خارجي.",
+    },
     "task.delete": {
         "title": "حذف مهمة محلية نهائيًا", "kind": "write",
         "description": "حذف مهمة مملوكة واحدة نهائيًا بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت العنوان والحالة قبل البطاقة، فإذا تغيّرت المهمة بعدها يفشل مغلقًا، والحذف لا يُسترجع بالتراجع.",
@@ -529,6 +534,24 @@ def _approval_selector(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if keys == {"query"}:
         return {"query": _string(arguments.get("query"), "query", 200)}
     raise ToolError(f"{tool} needs exactly one of approval_id, query")
+
+
+def _calendar_selector(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one selector: known event_id, or title/query as said.
+
+    Same discipline as the other selectors: never an invented id; the
+    title as the user said it resolves locally to one owned confirmed
+    event that has not ended yet before any approval card exists.
+    """
+    keys = set(arguments)
+    if keys == {"event_id"}:
+        return {"event_id": _string(
+            arguments.get("event_id"), "event_id", 180)}
+    if keys == {"title"}:
+        return {"title": _string(arguments.get("title"), "title", 500)}
+    if keys == {"query"}:
+        return {"query": _string(arguments.get("query"), "query", 500)}
+    raise ToolError(f"{tool} needs exactly one of event_id, title, query")
 
 
 def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
@@ -1039,6 +1062,68 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "recurrence": recurrence,
             "timezone": timezone_name,
         }
+    if tool == "calendar.reschedule":
+        # Proposal form is one selector plus the stated new start/end
+        # (and optional stated timezone): the model never pins what it
+        # saw. Local review resolves the confirmed event and pins its
+        # exact title/current times into the approval payload; that
+        # normalized form is re-validated here at execution, so an
+        # event renamed or moved after the card is not rescheduled in
+        # a state the user never approved.
+        keys = set(arguments)
+        selectors = keys & {"event_id", "title", "query"}
+        if keys == {"event_id", "expected_title", "expected_start_at",
+                    "expected_end_at", "new_start_at", "new_end_at",
+                    "timezone"}:
+            pinned = {}
+            for key in ("expected_start_at", "expected_end_at",
+                        "new_start_at", "new_end_at"):
+                value = arguments.get(key)
+                if isinstance(value, bool) or not isinstance(
+                        value, (int, float)) or not math.isfinite(value):
+                    raise ToolError(f"invalid calendar.reschedule {key}")
+                pinned[key] = float(value)
+            if (pinned["new_end_at"] <= pinned["new_start_at"]
+                    or pinned["new_end_at"] - pinned["new_start_at"]
+                    > MAX_CALENDAR_EVENT_SECONDS
+                    or pinned["new_end_at"] <= now):
+                raise ToolError("invalid calendar.reschedule duration")
+            timezone_name = _string(
+                arguments.get("timezone"), "timezone", 100)
+            try:
+                get_zone(timezone_name)
+            except ScheduleError as exc:
+                raise ToolError("invalid timezone") from exc
+            return {
+                "event_id": _string(
+                    arguments.get("event_id"), "event_id", 180),
+                "expected_title": _string(
+                    arguments.get("expected_title"), "expected_title", 500),
+                **pinned,
+                "timezone": timezone_name,
+            }
+        if len(selectors) != 1 or not keys <= (
+                selectors | {"new_start_at", "new_end_at", "timezone"}) or not {
+                "new_start_at", "new_end_at"} <= keys:
+            raise ToolError(
+                "calendar.reschedule needs one selector plus stated "
+                "new_start_at and new_end_at")
+        selector = _calendar_selector(
+            tool, {key: arguments[key] for key in selectors})
+        new_start = _epoch(arguments.get("new_start_at"), "new_start_at", now)
+        new_end = _epoch(arguments.get("new_end_at"), "new_end_at", now)
+        if (new_end <= new_start
+                or new_end - new_start > MAX_CALENDAR_EVENT_SECONDS
+                or new_end <= now):
+            raise ToolError("invalid calendar.reschedule duration")
+        timezone_name = _string(
+            arguments.get("timezone", DEFAULT_TIMEZONE), "timezone", 100)
+        try:
+            get_zone(timezone_name)
+        except ScheduleError as exc:
+            raise ToolError("invalid timezone") from exc
+        return {**selector, "new_start_at": new_start,
+                "new_end_at": new_end, "timezone": timezone_name}
     if tool in {"task.complete", "reminder.cancel"}:
         return _task_selector(tool, arguments)
     if tool == "task.delete":
@@ -1562,6 +1647,46 @@ def resolve_reopenable_task(store: Store, user_id: str,
 
 
 ALL_TASK_STATUSES = OPEN_TASK_STATUSES | FINISHED_TASK_STATUSES
+
+
+def resolve_reschedulable_calendar_event(
+        store: Store, user_id: str, selector: dict[str, Any],
+        now: float) -> dict[str, Any]:
+    """Exactly one owned confirmed event that has not ended yet.
+
+    Missing, foreign, already-cancelled, already-ended, or ambiguous
+    (zero or several title matches) selectors raise instead of
+    guessing, so an approval card can never point at the wrong event.
+    """
+    event_id = selector.get("event_id")
+    if event_id:
+        row = store.get_calendar_event(user_id, event_id)
+        if row is None:
+            raise ToolError("calendar event not found for this user",
+                            "not_found")
+        if row.get("status") != "confirmed" or row.get("end_at", 0) <= now:
+            raise ToolError("calendar event is not reschedulable",
+                            "not_reschedulable")
+        return row
+    wanted = normalise_text(selector.get("title")
+                            or selector.get("query") or "")
+    if not wanted:
+        raise ToolError("calendar selector is empty")
+    rows = [
+        row for row in store.list_calendar_events(
+            user_id, start_at=0, end_at=4102444800, now=now)["items"]
+        if row.get("end_at", 0) > now
+    ]
+    exact = [r for r in rows if normalise_text(r.get("title", "")) == wanted]
+    matches = exact or [
+        r for r in rows if wanted in normalise_text(r.get("title", ""))
+    ]
+    if len(matches) != 1:
+        raise ToolError(
+            f"calendar selector matched {len(matches)} reschedulable events",
+            "ambiguous_event" if matches else "not_found",
+        )
+    return matches[0]
 
 
 def resolve_deletable_task(store: Store, user_id: str,
@@ -3103,6 +3228,59 @@ def execute_local_tool(
             "deleted": True, "title": row["title"],
             "status": row["status"], "undoable": False,
             "live": False, "external_delivery": False,
+        }
+    elif tool == "calendar.reschedule":
+        # Execution requires the review-pinned form: a bare selector
+        # never moves an event. The event is re-resolved and its
+        # title/current times must still match what the card showed,
+        # so a rename or move after the card fails closed; a no-op
+        # move and a conflict with another confirmed event (conflict
+        # confirmation stays off) also fail closed instead of
+        # double-booking behind the approval card. Title, location,
+        # description, status, and buffers are untouched, and
+        # nothing is sent externally.
+        if "expected_title" not in args or "expected_start_at" not in args:
+            raise ToolError(
+                "calendar.reschedule needs review-pinned arguments",
+                "not_reviewed")
+        row = resolve_reschedulable_calendar_event(store, user_id, args, now)
+        if (row.get("title") != args["expected_title"]
+                or row.get("start_at") != args["expected_start_at"]
+                or row.get("end_at") != args["expected_end_at"]):
+            raise ToolError(
+                "calendar.reschedule target changed since approval",
+                "stale_reschedule")
+        if (row.get("start_at") == args["new_start_at"]
+                and row.get("end_at") == args["new_end_at"]
+                and row.get("timezone") == args["timezone"]):
+            raise ToolError(
+                "calendar.reschedule would not change the event",
+                "no_change")
+        try:
+            updated = store.update_calendar_event(
+                user_id, row["id"],
+                {"start_at": args["new_start_at"],
+                 "end_at": args["new_end_at"],
+                 "timezone": args["timezone"]},
+                now, _manage_transaction=manage_transaction)
+        except CalendarError as exc:
+            raise ToolError(str(exc), exc.code) from exc
+        item = updated["item"]
+        result = {
+            "item": {
+                "title": item["title"][:200],
+                "start_at": item["start_at"], "end_at": item["end_at"],
+                "start_local": item["start_local"],
+                "end_local": item["end_local"],
+                "timezone": item["timezone"],
+                "location": item["location"][:200],
+                "status": item["status"],
+            },
+            "previous_start_at": args["expected_start_at"],
+            "previous_end_at": args["expected_end_at"],
+            "conflicts": [],
+            "live": False,
+            "external_action": False,
         }
     elif tool == "notification.read_all":
         # Execution requires the review-pinned unread count: a bare

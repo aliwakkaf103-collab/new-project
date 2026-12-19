@@ -539,6 +539,42 @@ class RexService:
                 "expected_title": row["title"],
                 "expected_status": row["status"],
             }
+        if tool == "calendar.reschedule":
+            # Resolve the selector to exactly one owned confirmed
+            # event that has not ended and pin its title/current
+            # times into the approval payload, so the card names
+            # exactly what will move and a later rename/move fails
+            # closed at execution. Missing/ambiguous/foreign
+            # selectors and no-op moves are rejected visibly, never
+            # a dead card.
+            try:
+                from .tools import resolve_reschedulable_calendar_event
+
+                row = resolve_reschedulable_calendar_event(
+                    self.store, user_id, normalized, now)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            if (row.get("start_at") == normalized["new_start_at"]
+                    and row.get("end_at") == normalized["new_end_at"]
+                    and row.get("timezone") == normalized["timezone"]):
+                item["review"]["findings"] = findings + [
+                    "calendar.reschedule would not change the event"]
+                return item, None
+            findings = findings + [
+                f"calendar.reschedule title={str(row.get('title'))[:200]} "
+                f"start_local={row.get('start_local')} "
+                f"end_local={row.get('end_local')} "
+                f"status={row.get('status')} deleted=false"]
+            normalized = {
+                "event_id": row["id"],
+                "expected_title": row["title"],
+                "expected_start_at": row["start_at"],
+                "expected_end_at": row["end_at"],
+                "new_start_at": normalized["new_start_at"],
+                "new_end_at": normalized["new_end_at"],
+                "timezone": normalized["timezone"],
+            }
         if tool == "memory.correct":
             # A correction for a key the user does not have can never
             # execute; reject visibly instead of a dead approval card.
