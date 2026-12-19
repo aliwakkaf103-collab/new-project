@@ -44,7 +44,7 @@ def test_people_update_in_catalog_as_write():
     assert "people.update" not in READ_ONLY_TOOLS
     entry = {i["id"]: i for i in tool_catalog()}["people.update"]
     assert entry["kind"] == "write" and entry["live"] is False
-    assert len(tool_catalog()) == 111
+    assert len(tool_catalog()) == 112
 
 
 def test_people_update_brain_and_prompt_wiring():

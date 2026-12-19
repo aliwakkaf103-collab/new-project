@@ -27,13 +27,13 @@ def test_tool_api_read_write_approval_and_exact_payload(tmp_path):
             return client.post(path, headers=headers, **kwargs)
 
         catalog = client.get("/api/tools").json()["items"]
-        # Intentional contract: 111 tools (41 read, 70 approval-gated write).
-        assert len(catalog) == 111
+        # Intentional contract: 112 tools (42 read, 70 approval-gated write).
+        assert len(catalog) == 112
         kinds = [item["kind"] for item in catalog]
-        assert kinds.count("read") == 41
+        assert kinds.count("read") == 42
         assert kinds.count("write") == 70
         by_id = {item["id"]: item["kind"] for item in catalog}
-        assert len(by_id) == 111
+        assert len(by_id) == 112
         for tool_id, kind in {
             "memory.search": "read",
             "file.search": "read",

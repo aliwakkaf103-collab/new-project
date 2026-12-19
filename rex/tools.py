@@ -39,7 +39,7 @@ READ_ONLY_TOOLS = {
     "conversation.search", "data.summary", "memory.review",
     "promise.list",
     "preference.list",
-    "people.list", "calendar.detail",
+    "people.list", "people.detail", "calendar.detail",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -228,6 +228,10 @@ TOOL_DEFINITIONS = {
     "people.list": {
         "title": "عرض الأشخاص المحليين", "kind": "read",
         "description": "عرض الأشخاص المسجلين محليًا عند المستخدم (اسم وأسماء بديلة) بحد أقصى محدود وبحث اختياري بالاسم أو الاسم البديل، دون معرّفات مستخدم؛ قراءة فقط لا تضيف ولا تدمج ولا تتواصل مع أحد.",
+    },
+    "people.detail": {
+        "title": "عرض تفاصيل شخص محلي", "kind": "read",
+        "description": "عرض شخص واحد مسجل محليًا عند المستخدم بالاسم أو الاسم البديل الدقيق أو المعرّف المعروف (اسم وأسماء بديلة ووقتا الإنشاء والتحديث) دون معرّف مستخدم أو بيانات اتصال؛ المفقود أو الغامض يفشل مغلقًا، وقراءة فقط لا تضيف ولا تعدّل ولا تدمج ولا تتواصل مع أحد.",
     },
     "memory.review": {
         "title": "عرض قائمة مراجعة الذاكرة المحلية", "kind": "read",
@@ -1625,6 +1629,14 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
                 raise ToolError("recurrence and repeat_minutes disagree")
         return {**selector, "recurrence": recurrence,
                 "repeat_minutes": repeat}
+    if tool == "people.detail":
+        # Read-only detail: one exact owned selector only (name,
+        # alias, or known id as the user named them). The model can
+        # never name another user, widen the projection, or turn a
+        # detail read into an add/update/merge/delete/contact.
+        if set(arguments) != {"person"}:
+            raise ToolError("invalid people.detail arguments")
+        return {"person": _person_selector(arguments.get("person"))}
     if tool == "people.delete":
         # Proposal: one selector as the user named them (exact
         # name/alias or known id); review pins id+name+aliases.
@@ -3549,6 +3561,28 @@ def execute_local_tool(
             ],
             "total": len(rows),
             "truncated": len(rows) > args["limit"],
+            "live": False,
+            "external_delivery": False,
+            "citation_scope": "owner_only",
+        }
+    elif tool == "people.detail":
+        # Owner-scoped exact detail: name + aliases + timestamps
+        # only, no user_id and no contact details (none are stored).
+        # Missing, foreign, or ambiguous selectors fail closed via
+        # _resolve_person; the registry is capped per owner, so the
+        # exact-match scan is bounded. Nothing is added, updated,
+        # merged, deleted, or contacted.
+        rows = [r for r in store.list_people(user_id)
+                if isinstance(r, dict)]
+        row = _resolve_person(rows, args["person"])
+        aliases = row.get("aliases")
+        result = {
+            "id": row["id"], "name": row["name"],
+            "aliases": ([alias for alias in aliases
+                         if isinstance(alias, str)][:20]
+                        if isinstance(aliases, list) else []),
+            "created_at": row.get("created_at"),
+            "updated_at": row.get("updated_at"),
             "live": False,
             "external_delivery": False,
             "citation_scope": "owner_only",
