@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from .provenance import MAX_ALIASES_PER_PERSON, ProvenanceError, identity
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, get_zone
 from .service import RexService, normalise_text, parse_datetime, parse_reminder
 from .store import (
@@ -54,7 +55,7 @@ WRITE_TOOLS = {
     "conversation.preferences.set", "brief.outbox.clear",
     "conversation.clear", "task.delete", "goal.delete",
     "longtask.delete", "notification.read_all", "notification.unsnooze",
-    "notification.unread",
+    "notification.unread", "people.update",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -370,6 +371,10 @@ TOOL_DEFINITIONS = {
     "longtask.delete": {
         "title": "حذف مهمة طويلة محلية نهائيًا", "kind": "write",
         "description": "حذف مهمة طويلة مملوكة واحدة نهائيًا مع خطواتها وروابط أدواتها بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت العنوان والحالة قبل البطاقة، فإذا تغيّرت بعدها يفشل مغلقًا، والحذف لا يُسترجع بالتراجع ولا يوقف مهمة جارية تلقائيًا.",
+    },
+    "people.update": {
+        "title": "تعديل شخص في السجل المحلي", "kind": "write",
+        "description": "تغيير اسم شخص مملوك واحد و/أو أسمائه البديلة بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت الاسم والأسماء البديلة الحالية قبل البطاقة، فإذا تغيّر السجل بعدها أو تعارضت هوية جديدة مع سجل آخر يفشل مغلقًا، والذكريات التي تذكره لا تُمسّ ولا يُتواصل مع أحد.",
     },
     "notification.read_all": {
         "title": "تعليم كل الإشعارات غير المقروءة مقروءة",
@@ -1469,6 +1474,38 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         if arguments:
             raise ToolError("brief.outbox.clear needs no arguments")
         return {}
+    if tool == "people.update":
+        # Proposal: person selector as the user named them plus at
+        # least one of new_name/aliases (aliases replaces the whole
+        # set; [] clears it).  Pinned form from local review:
+        # person_id + expected_name/expected_aliases + the change.
+        # The model never supplies expected_* or another user.
+        change_keys = {"new_name", "aliases"}
+        if not change_keys & set(arguments):
+            raise ToolError("people.update needs a change")
+        result: dict[str, Any] = {}
+        if "person_id" in arguments or "expected_name" in arguments:
+            if set(arguments) - change_keys != {
+                    "person_id", "expected_name", "expected_aliases"}:
+                raise ToolError("invalid people.update arguments")
+            result["person_id"] = _string(
+                arguments.get("person_id"), "person_id", 180)
+            result["expected_name"] = _person_text(
+                arguments.get("expected_name"), "expected_name")
+            result["expected_aliases"] = _person_aliases(
+                arguments.get("expected_aliases"), "expected_aliases")
+        else:
+            if set(arguments) - change_keys != {"person"}:
+                raise ToolError("invalid people.update arguments")
+            result["person"] = _person_text(
+                arguments.get("person"), "person")
+        if "new_name" in arguments:
+            result["new_name"] = _person_text(
+                arguments.get("new_name"), "new_name")
+        if "aliases" in arguments:
+            result["aliases"] = _person_aliases(
+                arguments.get("aliases"), "aliases")
+        return result
     if tool == "notification.read_all":
         # Proposal form is empty: the model never names a count.
         # Local review pins the exact current unread count into the
@@ -1511,6 +1548,46 @@ def tool_catalog() -> list[dict[str, Any]]:
 
 OPEN_TASK_STATUSES = {"pending", "fired"}
 FINISHED_TASK_STATUSES = {"done", "cancelled"}
+
+
+def _person_text(value: Any, key: str) -> str:
+    if (not isinstance(value, str) or not value.strip()
+            or len(value.strip()) > 120
+            or any(ord(c) < 32 for c in value.strip())):
+        raise ToolError(f"invalid tool field: {key}")
+    return value.strip()
+
+
+def _person_aliases(value: Any, key: str) -> list[str]:
+    if not isinstance(value, list) or len(value) > MAX_ALIASES_PER_PERSON:
+        raise ToolError(f"invalid tool field: {key}")
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in value:
+        alias = _person_text(raw, key)
+        ident = identity(alias)
+        if ident not in seen:
+            seen.add(ident)
+            result.append(alias)
+    return result
+
+
+def resolve_updatable_person(store: Store, user_id: str,
+                             selector: str) -> dict[str, Any]:
+    """Exactly one owned person by exact name/alias or known id."""
+    wanted = identity(selector)
+    matches = [
+        row for row in store.list_people(user_id)
+        if row.get("id") == selector
+        or identity(str(row.get("name", ""))) == wanted
+        or any(identity(str(a)) == wanted
+               for a in row.get("aliases") or [])
+    ]
+    if len(matches) != 1:
+        raise ToolError(
+            f"people.update selector matched {len(matches)} people",
+            "ambiguous_person" if matches else "not_found")
+    return matches[0]
 
 
 def _resolve_task(store: Store, user_id: str, selector: dict[str, Any],
@@ -3104,6 +3181,32 @@ def execute_local_tool(
             "status": row["status"], "undoable": False,
             "live": False, "external_delivery": False,
         }
+    elif tool == "people.update":
+        if "expected_name" not in args:
+            raise ToolError(
+                "people.update needs review-pinned arguments",
+                "not_reviewed")
+        row = resolve_updatable_person(store, user_id, args["person_id"])
+        if (row.get("name") != args["expected_name"] or sorted(
+                row.get("aliases") or []) != sorted(
+                args["expected_aliases"])):
+            raise ToolError(
+                "people.update target changed since approval",
+                "stale_update")
+        try:
+            updated = store.update_person(
+                user_id, row["id"], name=args.get("new_name"),
+                aliases=args.get("aliases"), now=now,
+                _manage_transaction=manage_transaction)
+        except ProvenanceError as exc:
+            raise ToolError(str(exc), exc.code) from exc
+        result = {
+            "id": updated["id"], "name": updated["name"],
+            "aliases": updated["aliases"],
+            "previous_name": row["name"],
+            "memories_touched": False,
+            "live": False, "external_delivery": False,
+        }
     elif tool == "notification.read_all":
         # Execution requires the review-pinned unread count: a bare
         # proposal never marks an inbox whose size the user did not
@@ -3588,5 +3691,6 @@ __all__ = [
     "resolve_reopenable_task", "resolve_snoozable_notification",
     "resolve_undoable_goal", "resolve_undoable_memory",
     "resolve_undoable_task",
-    "resolve_unread_notification", "resolve_snoozed_notification", "resolve_read_notification", "tool_catalog",
+    "resolve_unread_notification", "resolve_snoozed_notification", "resolve_read_notification",
+    "resolve_updatable_person", "tool_catalog",
 ]

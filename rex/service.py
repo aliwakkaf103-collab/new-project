@@ -539,6 +539,57 @@ class RexService:
                 "expected_title": row["title"],
                 "expected_status": row["status"],
             }
+        if tool == "people.update":
+            try:
+                from .tools import resolve_updatable_person
+
+                row = resolve_updatable_person(
+                    self.store, user_id, normalized["person"])
+                # Preview the exact edit now: a no-op or an identity
+                # conflict is rejected visibly, never a dead card.
+                from .provenance import identity as _identity
+
+                new_name = normalized.get("new_name", row["name"])
+                new_aliases = normalized.get(
+                    "aliases", row.get("aliases") or [])
+                new_aliases = [
+                    a for a in new_aliases
+                    if _identity(a) != _identity(new_name)]
+                if (_identity(new_name) == _identity(row["name"])
+                        and {_identity(a) for a in new_aliases}
+                        == {_identity(a)
+                            for a in row.get("aliases") or []}
+                        and new_name == row["name"]):
+                    raise ValueError("people.update is unchanged")
+                wanted = {_identity(new_name),
+                          *(_identity(a) for a in new_aliases)}
+                for other in self.store.list_people(user_id):
+                    if other.get("id") == row["id"]:
+                        continue
+                    owned = {_identity(str(other.get("name", ""))),
+                             *(_identity(str(a)) for a in
+                               other.get("aliases") or [])}
+                    if wanted & owned:
+                        raise ValueError(
+                            "people.update identity belongs to "
+                            "another record")
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                "people.update name=" + str(row.get("name"))[:120]
+                + " new_name=" + str(new_name)[:120]
+                + f" aliases={len(new_aliases)}"
+                + " memories_touched=false"]
+            pinned = {
+                "person_id": row["id"],
+                "expected_name": row["name"],
+                "expected_aliases": sorted(row.get("aliases") or []),
+            }
+            for key in ("new_name", "aliases"):
+                if key in normalized:
+                    pinned[key] = normalized[key]
+            normalized = pinned
         if tool == "memory.correct":
             # A correction for a key the user does not have can never
             # execute; reject visibly instead of a dead approval card.

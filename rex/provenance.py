@@ -10,6 +10,7 @@ import math
 import secrets
 import time
 import unicodedata
+from contextlib import nullcontext
 from typing import Any
 
 MAX_PEOPLE_PER_USER = 200
@@ -323,6 +324,84 @@ class ProvenanceMixin:
                 "merged_count": len(sources),
                 "updated_memory_count": len(matching_keys),
             }
+
+    def update_person(
+        self, user_id: str, person_id: str, name: str | None = None,
+        aliases: list[str] | None = None, now: float | None = None,
+        *, _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        """Rename / replace aliases of one owned registry record.
+
+        At least one of ``name``/``aliases`` must be supplied; an
+        unstated field keeps its current value.  A resulting identity
+        (name or alias) already owned by a *different* record is
+        refused, never stolen, and a no-op edit is refused so an
+        approval card can never approve a change that changes
+        nothing.  Memories mentioning the person are untouched.
+        """
+        if name is None and aliases is None:
+            raise ProvenanceError("person update needs a change")
+        now = float(time.time() if now is None else now)
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            row = self._person_row_locked(user_id, person_id)
+            if row is None:
+                raise ProvenanceError("person not found", "not_found")
+            current = self._person_dict_locked(row)
+            new_name = current["name"] if name is None else _text(
+                name, "person name", 120)
+            new_aliases = current["aliases"] if aliases is None else _aliases(aliases)
+            new_aliases = [
+                alias for alias in new_aliases
+                if identity(alias) != identity(new_name)
+            ]
+            if (identity(new_name) == identity(current["name"])
+                    and {identity(a) for a in new_aliases}
+                    == {identity(a) for a in current["aliases"]}
+                    and new_name == current["name"]):
+                raise ProvenanceError("person unchanged", "unchanged")
+            wanted = {identity(new_name), *(identity(a) for a in new_aliases)}
+            for other in self.db.execute(
+                "SELECT id,name FROM person_registry WHERE user_id=? AND id<>?",
+                (user_id, person_id),
+            ).fetchall():
+                if identity(other["name"]) in wanted:
+                    raise ProvenanceError(
+                        "person identity belongs to another record",
+                        "identity_conflict")
+            for other in self.db.execute(
+                "SELECT alias FROM person_aliases "
+                "WHERE user_id=? AND person_id<>?",
+                (user_id, person_id),
+            ).fetchall():
+                if identity(other["alias"]) in wanted:
+                    raise ProvenanceError(
+                        "person alias belongs to another record",
+                        "identity_conflict")
+            self.db.execute(
+                "UPDATE person_registry SET name=?,name_key=?,updated_at=? "
+                "WHERE user_id=? AND id=?",
+                (new_name, identity(new_name), now, user_id, person_id),
+            )
+            self.db.execute(
+                "DELETE FROM person_aliases WHERE user_id=? AND person_id=?",
+                (user_id, person_id))
+            for alias in new_aliases:
+                self.db.execute(
+                    """
+                    INSERT INTO person_aliases(
+                        id,user_id,person_id,alias,alias_key,created_at
+                    ) VALUES(?,?,?,?,?,?)
+                    """,
+                    (secrets.token_urlsafe(12), user_id, person_id,
+                     alias, identity(alias), now),
+                )
+            self._audit_locked(
+                user_id, "person.updated",
+                {"person_id": person_id, "alias_count": len(new_aliases),
+                 "name_changed": new_name != current["name"]}, now)
+            return self._person_dict_locked(
+                self._person_row_locked(user_id, person_id))
 
     def set_personal_preference(
         self, user_id: str, category: str, key: str, value: str,

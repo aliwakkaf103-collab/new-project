@@ -255,6 +255,12 @@ class PersonIn(BaseModel):
     model_config = {"extra": "forbid"}
 
 
+class PersonUpdateIn(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    aliases: list[str] | None = Field(default=None, max_length=20)
+    model_config = {"extra": "forbid"}
+
+
 class PersonMergeIn(BaseModel):
     target_id: str = Field(min_length=1, max_length=180)
     source_ids: list[str] = Field(min_length=1, max_length=20)
@@ -1080,6 +1086,18 @@ def create_app(
                 context.user_id, payload.target_id, payload.source_ids,
                 clock(), confirm=payload.confirm,
             ),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
+    @router.patch("/api/people/{person_id}")
+    def update_person(
+        person_id: str, payload: PersonUpdateIn,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        return {
+            "item": store.update_person(
+                context.user_id, person_id, name=payload.name,
+                aliases=payload.aliases, now=clock()),
             "mode": "local_mock", "live": False, "external_action": False,
         }
 
