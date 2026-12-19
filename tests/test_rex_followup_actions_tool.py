@@ -436,3 +436,61 @@ def test_reschedule_interval_ambiguous_fallback_anchor_rejected(tmp_path):
     # The untouched series still advances on phase to 03:00.
     store.deliver_due(owner, due)
     assert store.get_task(owner, task["id"])["due_at"] == next_slot
+
+
+def test_reschedule_onto_existing_next_slot_rejected_at_review(tmp_path):
+    # Regression (review round 3): a missed daily occurrence whose
+    # series pointer already advanced to the next slot, moved onto
+    # that already-existing next recurrence time, passed review and
+    # produced an approval card, then failed at save on the
+    # occupied-slot check even though nothing had changed.  Review
+    # now applies the same occupied-slot check as save, so no card
+    # is created for the occupied time.
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from rex.service import RexService
+    from rex.store import TaskError
+
+    store, owner, _ = _store_with_users(tmp_path)
+    due = datetime(2027, 1, 16, 9, 0, tzinfo=timezone.utc).timestamp()
+    next_slot = due + 86_400.0  # Sunday 09:00, already exists
+    now = due + 3600.0
+    task = store.create_task(owner, "دوا الضغط", due, now=due - 3600.0,
+                             recurrence="daily", timezone_name="UTC")
+    # Saturday fires and is missed; the series pointer advances and
+    # the Sunday occurrence row already occupies next_slot.
+    store.deliver_due(owner, due)
+    assert store.get_task(owner, task["id"])["due_at"] == next_slot
+    row = _visible(store, owner, now)[0]
+    assert float(row["due_at"]) == due
+    # Rejected at review: no approval card is created.
+    service = RexService.__new__(RexService)
+    service.store = store
+    item, card = service._review_model_proposal(
+        owner, SimpleNamespace(
+            tool="followup.reschedule",
+            arguments={"query": "دوا الضغط", "new_due_at": next_slot},
+            reason_ar="نقل"), now)
+    assert item["status"] == "rejected_local_review" and card is None
+    # The shared check and save reject identically, mutating nothing.
+    occurrence = next(
+        item for item in store.list_task_occurrences(owner, task["id"])
+        if float(item["due_at"]) == due)
+    with pytest.raises(TaskError):
+        store.check_occurrence_reschedule(
+            owner, task["id"], occurrence["occurrence_key"], next_slot)
+    with pytest.raises(TaskError):
+        store.reschedule_occurrence(
+            owner, task["id"], occurrence["occurrence_key"], next_slot,
+            now=now)
+    after = store.get_task(owner, task["id"])
+    assert after["due_at"] == next_slot and after["status"] == "pending"
+    assert len(_visible(store, owner, now)) == 1
+    # A free slot still reviews and moves, series untouched.
+    item, card = service._review_model_proposal(
+        owner, SimpleNamespace(
+            tool="followup.reschedule",
+            arguments={"query": "دوا الضغط", "new_due_at": due + 7200.0},
+            reason_ar="نقل"), now)
+    assert item["status"] == "pending_approval" and card is not None

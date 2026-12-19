@@ -3122,6 +3122,26 @@ class Store(
                 "invalid_state",
             )
 
+    def _check_occurrence_slot_free(
+        self, task_id: str, occurrence_key: str, due_at: float
+    ) -> None:
+        """Reject a target time another occurrence already occupies.
+
+        Shared by pre-approval review and save so both apply the
+        exact same occupied-slot check: choosing the already
+        existing next recurrence time is rejected at review instead
+        of producing an approval card that fails at save.
+        """
+        conflict = self.db.execute(
+            """
+            SELECT occurrence_key FROM task_occurrences
+            WHERE task_id=? AND due_at=? AND occurrence_key<>? LIMIT 1
+            """,
+            (task_id, float(due_at), occurrence_key),
+        ).fetchone()
+        if conflict is not None:
+            raise TaskError("another occurrence already uses this date", "invalid_state")
+
     def check_occurrence_reschedule(
         self, user_id: str, task_id: str, occurrence_key: str, due_at: float
     ) -> bool:
@@ -3136,6 +3156,7 @@ class Store(
                     "only a pending or fired occurrence can be rescheduled",
                     "invalid_state",
                 )
+            self._check_occurrence_slot_free(task_id, occurrence_key, float(due_at))
             self._validate_occurrence_reschedule(task, occurrence, float(due_at))
         return True
 
@@ -3159,15 +3180,7 @@ class Store(
             task, occurrence = self._task_occurrence(user_id, task_id, occurrence_key)
             if occurrence["status"] not in {"pending", "fired"}:
                 raise TaskError("only a pending or fired occurrence can be rescheduled", "invalid_state")
-            conflict = self.db.execute(
-                """
-                SELECT occurrence_key FROM task_occurrences
-                WHERE task_id=? AND due_at=? AND occurrence_key<>? LIMIT 1
-                """,
-                (task_id, due_at, occurrence_key),
-            ).fetchone()
-            if conflict is not None:
-                raise TaskError("another occurrence already uses this date", "invalid_state")
+            self._check_occurrence_slot_free(task_id, occurrence_key, due_at)
             # Re-validate at save: unsupported recurring moves fail
             # closed here even if a stale approval card reaches us.
             self._validate_occurrence_reschedule(task, occurrence, due_at)
