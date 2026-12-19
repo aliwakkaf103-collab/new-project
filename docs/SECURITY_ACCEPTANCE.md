@@ -21,9 +21,9 @@ live OCR, semantic, office, search, conversion, voice, or messaging services.
 | TM-02 | Session fixation / stale session after authentication | Signup and login issue a fresh random token and a new server-side session | SC-02, SC-07 | Login does not globally revoke every other existing session. A separate global-revocation policy would be needed if that is required. |
 | TM-03 | Cross-site request forgery | Mutation routes require the session's CSRF value in `X-Rex-CSRF`, compared with `hmac.compare_digest`; cookie is SameSite=Lax; cross-origin CORS is not enabled | SC-04, SC-05, SC-06, SC-08 | The CSRF value is intentionally available to same-origin JavaScript. XSS, a real-browser CORS test, CSP, and HSTS are outside this local test. |
 | TM-04 | Cross-owner reads, writes, or restore targeting | Store/API operations use the authenticated owner; CSRF tokens are owner-bound; restore targets only the current owner | SC-06, BD-06 | Backup import is intentionally portable: importing a backup replaces the importing owner's rows, never the source owner's rows. |
-| TM-05 | Backup tampering, wrong key, malformed envelope | Strict envelope fields/types, strict base64 and size checks, AES-256-GCM authentication with domain-separated AAD, decrypt before restore | BD-01, BD-02, BD-03 | Encryption does not provide key rotation, recovery, or protection from a compromised key. |
+| TM-05 | Backup tampering, wrong key, malformed envelope | Strict envelope fields/types, strict base64 and size checks, AES-256-GCM authentication with domain-separated AAD | BD-01, BD-02, BD-03 | Encryption does not provide key rotation, recovery, or protection from a compromised key. |
 | TM-06 | Authenticated but malicious domain backup | Decrypted backup is fully validated before the restore transaction; invalid sections fail closed | BD-04 | Legacy open JSON backups remain accepted by the existing API contract. They still require CSRF and explicit confirmation and need separate secure handling. |
-| TM-07 | Failure after restore writes begin | Owner-scoped restore runs in one database transaction; a local extraction fault rolls back prior deletes/inserts | BD-07 | The fault is injected locally; this is not a crash/power-loss or distributed-transaction test. |
+| TM-07 | Failure after restore writes begin | Owner-scoped restore runs in one database transaction; a locally injected extraction fault rolls back prior deletes/inserts | BD-07 | Injected-fault rollback only: this does not prove application recovery after a real crash or power loss, and is not a distributed-transaction test. |
 | TM-08 | Wrong/missing database key or plaintext fallback | SQLCipher unlock failures are converted to safe storage errors; no plaintext fallback is allowed | BD-08; existing `tests/test_rex_storage_encryption.py` | SQLCipher is an optional native dependency. Deployments must install it and use the documented offline migration for plaintext databases. |
 | TM-09 | Authentication abuse | Existing hashed, expiring per-process authentication rate limits and shared signup/login window | Existing `tests/test_rex_security.py` | The limiter is per process and is not distributed identity proofing or a production abuse policy. |
 
@@ -55,9 +55,9 @@ is parameterized, so each case has its own pytest node.
 | BD-02 | Ciphertext bit flip, short nonce, wrong algorithm, boolean version, extra field, invalid base64, empty ciphertext | Every envelope is rejected; the original synthetic memory remains unchanged after every attempt | `test_bd_02_tampered_and_malformed_envelopes_fail_without_mutation` |
 | BD-03 | Envelope created with one key, restored into a store using another key | Authentication fails; the target owner's original value remains unchanged | `test_bd_03_wrong_key_fails_closed_without_touching_target_state` |
 | BD-04 | Valid AES-GCM envelope containing an invalid decrypted domain backup | Post-decryption validation rejects it before any old row is deleted | `test_bd_04_authenticated_but_invalid_plaintext_is_rejected_before_mutation` |
-| BD-05 | Restore with `confirm: false`, missing CSRF, or wrong CSRF | 400/403 respectively; no restore occurs; a later confirmed, valid request succeeds | `test_bd_05_restore_requires_confirmation_and_csrf_before_decryption` |
+| BD-05 | Restore with `confirm: false`, missing CSRF, or wrong CSRF | 400/403 protective responses respectively; the examined state is unchanged and no restore occurs; a later confirmed, valid request succeeds. BD-05 does not prove the order in which decryption is called (despite the test name); any ordering statement is separate code-reading evidence, not this test | `test_bd_05_restore_requires_confirmation_and_csrf_before_decryption` |
 | BD-06 | Backup from synthetic owner A imported by synthetic owner B | Only B's rows are replaced; A's rows remain intact; no envelope-supplied owner target is honored | `test_bd_06_restore_is_portable_but_cannot_target_another_owner` |
-| BD-07 | Local retained-text extraction raises after restore writes have begun | The exception is surfaced as a safe store error and the whole transaction rolls back, including the original file | `test_bd_07_write_stage_fault_rolls_back_the_entire_restore` |
+| BD-07 | Local retained-text extraction raises after restore writes have begun (injected fault) | The exception is surfaced as a safe store error and the whole transaction rolls back, including the original file. This is rollback under an injected fault, distinct from application recovery after a real crash/power loss, which BD-07 does not test | `test_bd_07_write_stage_fault_rolls_back_the_entire_restore` |
 | BD-08 | Reopen an encrypted SQLCipher file with a wrong key and with no key | Both opens fail; the original encrypted bytes do not change and no plaintext fallback occurs | `test_bd_08_sqlcipher_wrong_or_missing_key_never_falls_back_to_plaintext` |
 
 ## Reproduction and result
@@ -70,13 +70,16 @@ python -m pytest -q \
   tests/test_rex_backup_failure_drills.py
 ```
 
-Focused result on the local Python 3.11 environment with SQLCipher installed:
-**20 passed in 6.88s**. If the optional native SQLCipher module is unavailable,
+Historical focused result from the original PR #27 run (local Python 3.11
+with SQLCipher installed): **20 passed in 6.88s**. This count is historical
+and is not claimed for the successor head. If the optional native SQLCipher module is unavailable,
 the eight BD tests are explicitly skipped rather than silently treated as
 passing; the SC tests still run.
 
-Full repository result after this increment: **1746 passed, 10 skipped, 16
-deselected, 30 warnings in 158.70s**. The complete output is retained locally in
+Historical full-repository result from the original PR #27 run: **1746
+passed, 10 skipped, 16 deselected, 30 warnings in 158.70s**. This count is
+historical, predates later merges, and is not claimed for the successor head;
+the hosted CI run on the successor head is the current full-suite proof. The complete output is retained locally in
 `/tmp/security-acceptance-full.log`; it is not a committed artifact.
 
 ## Honest acceptance boundary

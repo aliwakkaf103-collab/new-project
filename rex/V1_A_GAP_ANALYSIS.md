@@ -978,15 +978,21 @@ conversion behavior. The canonical index is
   plaintext/key non-disclosure, ciphertext/nonce/field/encoding failures, wrong
   keys, post-decryption validation, confirmation and CSRF gates, portable but
   owner-scoped restore, transaction rollback after an injected local extraction
-  fault, and SQLCipher wrong/missing-key fail-closed behavior.
+  fault (injected-fault rollback only, distinct from application recovery
+  after a real crash/power loss, which is not tested), and SQLCipher
+  wrong/missing-key fail-closed behavior. BD-05 proves the protective
+  400/403 responses and that the examined state is unchanged; it does not
+  prove decryption call order, and any ordering statement is separate
+  code-reading evidence.
 - All drills use fixed synthetic identities/data and in-memory or pytest
   temporary stores. No provider writes, OAuth, credential lookup, network
   synchronization, external document/OCR/search/conversion service, or durable
   sync state is used.
 
-Original focused evidence on PR #27: **20 passed in 6.88s**; original full
-repository evidence: **1746 passed, 10 skipped, 16 deselected**. Those counts
-predate later merges and are not claimed for this successor head; the hosted
+Historical original evidence on PR #27: focused **20 passed in 6.88s**;
+full repository **1746 passed, 10 skipped, 16 deselected**. Those counts are
+historical, predate later merges, and are not claimed for this successor
+head; the hosted
 CI run on the successor head is the current full-suite proof.
 
 Not done here (honest limits): this is local regression evidence, not a
