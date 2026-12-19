@@ -62,19 +62,20 @@ _RULES = MappingProxyType({
         "gmail", GMAIL_METADATA, "messages", _MAIL_FIELDS, frozenset({"id"}), frozenset({"id"}),
     ),
     "calendar.calendarlist.list": _Rule(
-        "calendar", CALENDAR_LIST, "calendars", ("id", "name", "timezone"), _PAGE, paged=True,
+        "calendar", CALENDAR_LIST, "calendars", ("id", "name", "timezone"),
+        _PAGE | {"include_shared"}, paged=True,
     ),
     "calendar.events.list": _Rule(
         "calendar", CALENDAR_EVENTS, "events", _EVENT_FIELDS,
-        _PAGE | _TIME | {"calendar_id"}, _TIME | {"calendar_id"}, paged=True,
+        _PAGE | _TIME | {"calendar_id", "include_shared"}, _TIME | {"calendar_id"}, paged=True,
     ),
     "calendar.events.get": _Rule(
         "calendar", CALENDAR_EVENTS, "events", _EVENT_FIELDS,
-        frozenset({"calendar_id", "id"}), frozenset({"calendar_id", "id"}),
+        frozenset({"calendar_id", "id", "include_shared"}), frozenset({"calendar_id", "id"}),
     ),
     "calendar.freebusy.query": _Rule(
         "calendar", CALENDAR_FREEBUSY, "events", (),
-        _TIME | {"calendar_ids"}, _TIME | {"calendar_ids"},
+        _TIME | {"calendar_ids", "include_shared"}, _TIME | {"calendar_ids"},
     ),
     "drive.files.list": _Rule(
         "drive", DRIVE_METADATA, "files", _FILE_FIELDS,
@@ -181,7 +182,7 @@ def _options(rule: _Rule, params: dict[str, Any]) -> dict[str, Any]:
         if type(size) is not int or not 1 <= size <= MAX_PAGE_SIZE:
             raise _Stop("bad_input", 422)
         result["page_size"] = size
-    if rule.service == "drive":
+    if rule.service in ("drive", "calendar"):
         shared = params.get("include_shared", False)
         if type(shared) is not bool:
             raise _Stop("bad_input", 422)
@@ -313,6 +314,12 @@ class GoogleSimulatorHarness:
                 tenant: {row.fields["id"] for row in tables["files"] if row.shared and row.visible}
                 for tenant, tables in self._rows.items()
             }
+            # A shared calendar is likewise visible only through an explicit
+            # grant plus include_shared=True; the shared flag alone grants nothing.
+            self._calendar_visibility = {
+                tenant: {row.fields["id"] for row in tables["calendars"] if row.shared and row.visible}
+                for tenant, tables in self._rows.items()
+            }
             self._grants = {tenant: set(SCOPES) for tenant in TENANTS}
             self._grants["tenant-b"].remove(CALENDAR_FREEBUSY)
             self._revisions = dict.fromkeys(TENANTS, 0)
@@ -352,6 +359,18 @@ class GoogleSimulatorHarness:
                     or not any(row.shared and row.fields["id"] == identity for row in self._rows[tenant]["files"])):
                 raise ValueError("unknown shared fixture row")
             grants = self._drive_visibility[tenant]
+            if identity in grants:
+                grants.remove(identity)
+                self._invalidate(tenant)
+
+    def revoke_calendar_visibility(self, tenant: str, identity: str) -> None:
+        """Test control: revoke one shared-calendar grant without changing the row or scope."""
+        with self._lock:
+            if (type(tenant) is not str or tenant not in TENANTS or type(identity) is not str
+                    or not any(row.shared and row.fields["id"] == identity
+                               for row in self._rows[tenant]["calendars"])):
+                raise ValueError("unknown shared fixture calendar")
+            grants = self._calendar_visibility[tenant]
             if identity in grants:
                 grants.remove(identity)
                 self._invalidate(tenant)
@@ -412,21 +431,32 @@ class GoogleSimulatorHarness:
                 if not row.fields.get("trashed")
                 and (not row.shared or (include_shared and row.fields["id"] in grants))]
 
+    def _visible_calendars(self, tenant: str, include_shared: bool) -> list[Row]:
+        grants = self._calendar_visibility[tenant]
+        return [row for row in self._visible_rows(tenant, "calendars")
+                if not row.shared or (include_shared and row.fields["id"] in grants)]
+
     def _select(self, tenant: str, rule: _Rule, options: dict[str, Any]) -> list[Row]:
-        rows = (self._visible_files(tenant, options["include_shared"]) if rule.table == "files"
-                else self._visible_rows(tenant, rule.table))
+        if rule.table == "files":
+            rows = self._visible_files(tenant, options["include_shared"])
+        elif rule.table == "calendars":
+            rows = self._visible_calendars(tenant, options["include_shared"])
+        else:
+            rows = self._visible_rows(tenant, rule.table)
         if rule.table == "messages":
             rows = [row for row in rows if _in_window(row, options, "received_at")]
             for field in ("sender", "subject"):
                 if field in options:
                     rows = [row for row in rows if options[field] in row.fields[field].casefold()]
             if "label" in options:
+                # An unknown or invisible label is indistinguishable from a
+                # known label with no messages: no label-existence oracle.
                 label = options["label"]
-                if label not in {row.fields["id"].casefold() for row in self._visible_rows(tenant, "labels")}:
-                    raise _Stop("bad_input", 422)
-                rows = [row for row in rows if label in {item.casefold() for item in row.fields["labels"]}]
+                known = {row.fields["id"].casefold() for row in self._visible_rows(tenant, "labels")}
+                rows = [row for row in rows if label in known
+                        and label in {item.casefold() for item in row.fields["labels"]}]
         if rule.table == "events":
-            calendars = self._visible_rows(tenant, "calendars")
+            calendars = self._visible_calendars(tenant, options["include_shared"])
             requested = options.get("calendar_ids") or (options["calendar_id"],)
             for identity in requested:
                 _visible(calendars, identity)
@@ -461,8 +491,16 @@ class GoogleSimulatorHarness:
             item = {key: _public_text(row.fields[key]) for key in rule.fields if key in row.fields}
             if rule.table == "files":
                 item["shared"] = row.shared
-                if item.get("parent_id") is not None and item["parent_id"] not in visible_folders:
-                    item.pop("parent_id")
+                # Enumeration completeness does not confirm parent linkage:
+                # an invisible parent is reported explicitly, never dropped
+                # silently and never leaked by id.
+                if item.get("parent_id") is None:
+                    item["parent_visibility"] = "none"
+                elif item["parent_id"] in visible_folders:
+                    item["parent_visibility"] = "confirmed"
+                else:
+                    item["parent_id"] = None
+                    item["parent_visibility"] = "unconfirmed"
             result.append(item)
         return result
 
@@ -679,7 +717,7 @@ class GoogleSimulatorHarness:
                  for field, value in options.items() if field in ("start", "end", "include_shared", "calendar_ids",
                                                                    "calendar_id", "label", "parent_id")}
         result["coverage"] = {
-            "tenant": tenant, "operation": op, "visible_only": True,
+            "tenant_bound": True, "operation": op, "visible_only": True,
             "filters": sorted(set(options) - {"page_size"}), **basis,
         }
         if op == "gmail.messages.list":

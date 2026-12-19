@@ -110,7 +110,7 @@ class GoogleSimulatorTests(unittest.TestCase):
         for params in (
             {"tenant": "tenant-b"}, {"headers": {"x": "canary"}}, {"q": "INBOX"}, {"page_size": True},
             {"page_size": 11}, {"page_size": 0}, {"subject": "hey\u202e"}, {"subject": []},
-            {"start": "2026-12-18T00:00:00"}, {"label": "unrecognized"},
+            {"start": "2026-12-18T00:00:00"},
             {"start": "2026-12-01T00:00Z", "end": "2026-12-18T00:00Z"}, {"all_pages": "yes"},
         ):
             with self.subTest(keys=tuple(params)):
@@ -126,7 +126,8 @@ class GoogleSimulatorTests(unittest.TestCase):
         self.assertEqual(result["status"], "complete")
         self.assertEqual(result["unread"], {"value": 2, "kind": "exact_in_scope"})
         self.assertEqual(result["coverage"]["label"], "unread")
-        self.assertEqual(result["coverage"]["tenant"], "tenant-a")
+        self.assertTrue(result["coverage"]["tenant_bound"])
+        self.assertNotIn("tenant", result["coverage"])
         self.assertTrue(result["coverage"]["visible_only"])
         self.assertEqual({row["id"] for row in result["items"]}, {"msg-1", "msg-3"})
         self.assertTrue(all(item.keys() == {"id", "thread_id"} for item in result["items"]))
@@ -320,7 +321,11 @@ class GoogleSimulatorTests(unittest.TestCase):
 
     def test_calendar_metadata_recurrence_and_time_kinds(self):
         result = self.a.read("calendar", CAL_LIST, CALENDAR_LIST, all_pages=True)
-        self.assertEqual({row["id"] for row in result["items"]}, {"work", "family", "shared"})
+        self.assertEqual({row["id"] for row in result["items"]}, {"work", "family"})
+        self.assertFalse(result["coverage"]["include_shared"])
+        shared = self.a.read("calendar", CAL_LIST, CALENDAR_LIST, all_pages=True, include_shared=True)
+        self.assertEqual({row["id"] for row in shared["items"]}, {"work", "family", "shared"})
+        self.assertTrue(shared["coverage"]["include_shared"])
         work = self.a.read("calendar", EVENT_LIST, CALENDAR_EVENTS, all_pages=True, calendar_id="work", **WEEKEND)
         moved = [item for item in work["items"] if item.get("occurrence_id") == "occurrence-1"]
         self.assertEqual(len(moved), 1)
@@ -331,7 +336,10 @@ class GoogleSimulatorTests(unittest.TestCase):
         self.assertTrue(by_type["date"]["all_day"])
         self.assertEqual(by_type["date"]["start"], "2026-12-18")
         self.assertIsNone(by_type["floating"]["timezone"])
-        ambiguous = self.a.read("calendar", EVENT_LIST, CALENDAR_EVENTS, calendar_id="shared", **BERLIN)["items"][0]
+        self.assert_no_items(self.a.read("calendar", EVENT_LIST, CALENDAR_EVENTS, calendar_id="shared", **BERLIN),
+                             "rejected", "not_visible", 404)
+        ambiguous = self.a.read("calendar", EVENT_LIST, CALENDAR_EVENTS, calendar_id="shared",
+                                include_shared=True, **BERLIN)["items"][0]
         self.assertEqual(ambiguous["possible_offsets"], ["+02:00", "+01:00"])
         encoded = json.dumps(work)
         self.assertNotIn("DESCRIPTION-CANARY", encoded)
@@ -345,7 +353,8 @@ class GoogleSimulatorTests(unittest.TestCase):
         self.assertEqual(by_calendar["work"]["completeness"], "complete")
         self.assertEqual(len(by_calendar["work"]["busy"]), 2)  # Cancelled occurrence is not busy.
         self.assertNotIn("title", json.dumps(result))
-        ambiguous = self.busy(["shared"], **BERLIN)
+        self.assert_no_items(self.busy(["shared"], **BERLIN), "rejected", "not_visible", 404)
+        ambiguous = self.busy(["shared"], include_shared=True, **BERLIN)
         self.assertEqual(ambiguous["status"], "partial")
         self.assertEqual(ambiguous["items"][0]["busy"], [])
         self.assert_no_items(self.busy(["work", "private"], **WEEKEND), "rejected", "not_visible", 404)
@@ -363,11 +372,13 @@ class GoogleSimulatorTests(unittest.TestCase):
         huge = self.drive(parent_id="drafts", all_pages=True)
         self.assertEqual(huge["items"][0]["size"], 10**10)
         self.assertEqual(huge["items"][0]["parent_id"], "drafts")
+        self.assertEqual(huge["items"][0]["parent_visibility"], "confirmed")
         self.assert_no_items(self.a.read("drive", DRIVE_GET, DRIVE_METADATA, id="file-trash", include_shared=True),
                              "rejected", "not_visible", 404)
         self.harness.remove("tenant-a", "files", "drafts")
         orphan = self.a.read("drive", DRIVE_GET, DRIVE_METADATA, id="file-huge")
-        self.assertNotIn("parent_id", orphan["items"][0])
+        self.assertIsNone(orphan["items"][0]["parent_id"])
+        self.assertEqual(orphan["items"][0]["parent_visibility"], "unconfirmed")
         self.assert_no_items(self.drive(parent_id="drafts"), "rejected", "not_visible", 404)
 
     def test_drive_shared_visibility_revocation_keeps_fixture_and_metadata_scope(self):
@@ -408,6 +419,25 @@ class GoogleSimulatorTests(unittest.TestCase):
         result["items"][0]["labels"].append("changed")
         result["coverage"]["filters"].append("changed")
         self.assertEqual(self.a.read("gmail", MAIL_GET, GMAIL_METADATA, id="msg-1"), snapshot)
+
+    def test_shared_calendar_revocation_and_label_oracle(self):
+        self.harness.revoke_calendar_visibility("tenant-a", "shared")
+        listed = self.a.read("calendar", CAL_LIST, CALENDAR_LIST, all_pages=True, include_shared=True)
+        self.assertEqual({row["id"] for row in listed["items"]}, {"work", "family"})
+        self.assert_no_items(
+            self.a.read("calendar", EVENT_LIST, CALENDAR_EVENTS, calendar_id="shared",
+                        include_shared=True, **BERLIN), "rejected", "not_visible", 404)
+        with self.assertRaises(ValueError):
+            self.harness.revoke_calendar_visibility("tenant-a", "work")
+        # Unknown label and known-but-empty label return the same shape.
+        unknown = self.mail(all_pages=True, label="unrecognized", **WEEKEND)
+        empty = self.mail(all_pages=True, label="work", **WEEKEND)
+        for result in (unknown, empty):
+            self.assertEqual((result["status"], result["items"]), ("complete", []))
+            self.assertEqual(result["unread"], {"value": 0, "kind": "exact_in_scope"})
+        self.assertEqual(
+            {k: v for k, v in unknown.items() if k != "coverage"},
+            {k: v for k, v in empty.items() if k != "coverage"})
 
     def test_audit_contains_only_known_codes_and_metadata(self):
         self.a.read("gmail", MAIL_LIST, "SCOPE-CANARY")
