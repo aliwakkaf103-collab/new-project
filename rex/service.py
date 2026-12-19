@@ -19,6 +19,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .model_brain import PrivacyClass, RexModelBrain
+from .notifications import MAX_BRIEF_FREQUENCY_CAP
 from .scheduling import (
     ScheduleError,
     get_zone,
@@ -1661,6 +1662,14 @@ class RexService:
                 cur = bool(current[f]) if f == "enabled" else current[f]
                 pinned[f] = normalized.get(f, cur)
                 pinned["expected_" + f] = cur
+            if (pinned["kind"] == "brief"
+                    and pinned["frequency_cap"] > MAX_BRIEF_FREQUENCY_CAP
+                    and pinned["frequency_cap"]
+                    != pinned["expected_frequency_cap"]):
+                item["review"]["findings"] = findings + [
+                    "notification.type.set brief frequency_cap must be "
+                    f"at most {MAX_BRIEF_FREQUENCY_CAP}"]
+                return item, None
             if all(pinned[f] == pinned["expected_" + f] for f in fields):
                 item["review"]["findings"] = findings + [
                     "notification.type.set changes nothing"]
