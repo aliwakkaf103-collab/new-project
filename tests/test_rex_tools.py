@@ -27,15 +27,22 @@ def test_tool_api_read_write_approval_and_exact_payload(tmp_path):
             return client.post(path, headers=headers, **kwargs)
 
         catalog = client.get("/api/tools").json()["items"]
-        assert len(catalog) == 6
-        assert {item["id"]: item["kind"] for item in catalog} == {
+        # Intentional contract: 82 tools (35 read, 47 approval-gated write).
+        assert len(catalog) == 82
+        kinds = [item["kind"] for item in catalog]
+        assert kinds.count("read") == 35
+        assert kinds.count("write") == 47
+        by_id = {item["id"]: item["kind"] for item in catalog}
+        assert len(by_id) == 82
+        for tool_id, kind in {
             "memory.search": "read",
             "file.search": "read",
             "reminder.parse": "read",
             "task.create": "write",
             "goal.create": "write",
             "goal.complete": "write",
-        }
+        }.items():
+            assert by_id[tool_id] == kind
         assert write("/api/memories", json={"key": "language", "value": "العربية"}).status_code == 201
         read = write(
             "/api/tools/execute",

@@ -23,6 +23,16 @@ class StubStore:
     def list_goals(self, user_id):
         return list(self.goals)
 
+    def get_goal(self, user_id, goal_id):
+        return next((r for r in self.goals if r["id"] == goal_id), None)
+
+    def list_memories(self, user_id, query=None):
+        rows = [{"memory_key": "الاسم", "value": "علاء",
+                 "category": "fact", "updated_at": 1.0}]
+        if query:
+            rows = [r for r in rows if query in r["memory_key"]]
+        return rows
+
     def create_approval(self, user_id, action, payload, now):
         row = {"id": f"a{len(self.approvals) + 1}", "action": action,
                "payload": payload, "status": "pending"}
@@ -115,13 +125,13 @@ def test_rate_limited_degrades_to_local():
 
 
 def test_proposal_without_local_executor_is_rejected_not_dead_approval():
-    # memory.correct is a legitimate model intent, but the local tool
+    # reminder.cancel is a legitimate model intent, but the local tool
     # catalog has no executor for it yet; creating an approval would
     # promise an execution that can never happen.
     store = StubStore()
     proposal = ToolProposal(
-        tool="memory.correct", arguments={"value": "تعلم إنكليزي"},
-        reason_ar="تصحيح ذاكرة", requires_approval=True)
+        tool="reminder.cancel", arguments={"query": "تذكير المي"},
+        reason_ar="إلغاء تذكير", requires_approval=True)
     service = RexService(store, clock=lambda: 1000.0,
                          brain=live_brain(proposals=[proposal]))
     # Non-command phrasing: must reach the model fallback, not the
@@ -149,6 +159,8 @@ def test_invalid_write_arguments_rejected_without_approval():
 
 def test_model_cannot_waive_approval_for_write_tool():
     store = StubStore()
+    store.goals.append({"id": "g1", "title": "هدف", "status": "active",
+                        "progress": 0})
     proposal = ToolProposal(
         tool="goal.complete", arguments={"goal_id": "g1"},
         reason_ar="إنجاز", requires_approval=False)  # model lies; catalog decides
@@ -201,3 +213,35 @@ def test_specialist_veto_blocks_approval_when_helpers_present(monkeypatch):
     assert out["proposals"][0]["review"]["cross_review"]["safety_veto"] is True
     assert out["proposals"][0]["review"]["specialists"][0]["specialist"] == "safety"
 
+
+
+def test_memory_correct_existing_key_becomes_approval_card():
+    store = StubStore()
+    proposal = ToolProposal(
+        tool="memory.correct",
+        arguments={"key": "الاسم", "value": "علي"},
+        reason_ar="تصحيح الاسم", requires_approval=False)  # catalog decides
+    service = RexService(store, clock=lambda: 1000.0,
+                         brain=live_brain(proposals=[proposal]))
+    out = service.chat("u1", "اسمي علي مو علاء، شو رأيك؟")
+    assert out["proposals"][0]["status"] == "pending_approval"
+    assert out["proposals"][0]["requires_approval"] is True
+    assert out["approval_cards"][0]["executed"] is False
+    assert store.approvals[0]["action"] == "local_tool:memory.correct"
+    assert store.approvals[0]["payload"]["arguments"] == {
+        "key": "الاسم", "value": "علي"}
+
+
+def test_memory_correct_unknown_key_rejected_not_dead_approval():
+    store = StubStore()
+    proposal = ToolProposal(
+        tool="memory.correct",
+        arguments={"key": "المدينة", "value": "دمشق"},
+        reason_ar="تصحيح مدينة", requires_approval=True)
+    service = RexService(store, clock=lambda: 1000.0,
+                         brain=live_brain(proposals=[proposal]))
+    out = service.chat("u1", "ساكن بدمشق مو بحلب، شو رأيك؟")
+    assert out["approval_cards"] == [] and store.approvals == []
+    assert out["proposals"][0]["status"] == "rejected_local_review"
+    assert any("not found" in f
+               for f in out["proposals"][0]["review"]["findings"])

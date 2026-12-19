@@ -403,6 +403,650 @@ class RexService:
                 item["review"]["findings"] = [str(exc)[:200]]
                 return item, None
             findings = ["local tool argument validation passed"]
+        if tool in {"memory.remember", "memory.forget"}:
+            # Remember must target a new key and forget an existing
+            # one; reject visibly instead of a dead or overwriting
+            # approval card. Forget also surfaces the linked-derivative
+            # count in findings so the card is informed.
+            list_memories = getattr(self.store, "list_memories", None)
+            try:
+                rows = list_memories(user_id, query=normalized["key"]) \
+                    if list_memories is not None else []
+            except Exception:
+                rows = []
+            exists = any(row.get("memory_key") == normalized["key"]
+                         for row in rows if isinstance(row, dict))
+            if tool == "memory.remember" and exists:
+                item["review"]["findings"] = findings + [
+                    "memory.remember key already exists; use memory.correct"]
+                return item, None
+            if tool == "memory.forget" and not exists:
+                item["review"]["findings"] = findings + [
+                    "memory.forget key not found for this user"]
+                return item, None
+            if tool == "memory.forget":
+                try:
+                    preview = self.store.preview_memory_deletion(
+                        user_id, normalized["key"])
+                    findings = findings + [
+                        "memory.forget derivative_count="
+                        + str(preview.get("derivative_count", 0))]
+                except Exception:
+                    item["review"]["findings"] = findings + [
+                        "memory.forget preview failed"]
+                    return item, None
+        if tool == "memory.review.resolve":
+            # Resolve key+kind+title to exactly one needs_review link
+            # now, so the approval payload pins its derivative_id and
+            # a missing/ambiguous/already-resolved item is rejected
+            # visibly instead of becoming a dead or wrong card.
+            try:
+                from .tools import resolve_memory_review_item
+
+                row = resolve_memory_review_item(
+                    self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                "memory.review.resolve decision="
+                + normalized["decision"] + " kind=" + row["kind"]
+                + " title=" + str(row.get("title") or "")[:120]]
+            normalized = {**normalized, "derivative_id": row["id"]}
+        if tool == "brief.outbox.clear":
+            # Pin the exact current ledger size now, so the approval
+            # payload names how many records will be cleared and an
+            # empty ledger is rejected visibly instead of becoming a
+            # dead card.
+            try:
+                count = self.store.count_brief_outbox(user_id)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            if count < 1:
+                item["review"]["findings"] = findings + [
+                    "brief.outbox.clear ledger is already empty"]
+                return item, None
+            findings = findings + [
+                f"brief.outbox.clear records={count}"]
+            normalized = {"expected_count": count}
+        if tool == "notification.read_all":
+            # Pin the exact current unread count now, so the
+            # approval payload names how many notifications will be
+            # marked read and an already-empty inbox is rejected
+            # visibly instead of becoming a dead card. Snoozed
+            # reminders are not counted and stay snoozed.
+            try:
+                count = self.store.count_unread_notifications(user_id)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            if count < 1:
+                item["review"]["findings"] = findings + [
+                    "notification.read_all inbox has no unread "
+                    "notifications"]
+                return item, None
+            findings = findings + [
+                f"notification.read_all unread={count}"]
+            normalized = {"expected_count": count}
+        if tool == "conversation.clear":
+            # Pin the exact stored-turn count now, so the approval
+            # payload names how many turns will be wiped and an
+            # already-empty history is rejected visibly instead of
+            # becoming a dead card. Preferences stay untouched.
+            try:
+                count = self.store.count_conversation_turns(user_id)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            if count < 1:
+                item["review"]["findings"] = findings + [
+                    "conversation.clear history is already empty"]
+                return item, None
+            findings = findings + [
+                f"conversation.clear stored_turns={count}"]
+            normalized = {"expected_count": count}
+        if tool in {"task.delete", "goal.delete", "longtask.delete"}:
+            # Resolve the selector to exactly one owned row (any
+            # status) and pin its title/status into the approval
+            # payload, so the card names exactly what will be
+            # permanently deleted and a later rename/status change
+            # fails closed at execution. Missing/ambiguous/foreign
+            # selectors are rejected visibly, never a dead card.
+            try:
+                from .tools import (
+                    resolve_deletable_goal,
+                    resolve_deletable_longtask,
+                    resolve_deletable_task,
+                )
+
+                resolver = {
+                    "task.delete": resolve_deletable_task,
+                    "goal.delete": resolve_deletable_goal,
+                    "longtask.delete": resolve_deletable_longtask,
+                }[tool]
+                row = resolver(self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                f"{tool} title={str(row.get('title'))[:200]} "
+                f"status={row.get('status')} permanent=true"]
+            id_key = {"task.delete": "task_id", "goal.delete": "goal_id",
+                      "longtask.delete": "longtask_id"}[tool]
+            normalized = {
+                id_key: row["id"],
+                "expected_title": row["title"],
+                "expected_status": row["status"],
+            }
+        if tool == "memory.correct":
+            # A correction for a key the user does not have can never
+            # execute; reject visibly instead of a dead approval card.
+            list_memories = getattr(self.store, "list_memories", None)
+            try:
+                rows = list_memories(user_id, query=normalized["key"]) \
+                    if list_memories is not None else []
+            except Exception:
+                rows = []
+            if not any(row.get("memory_key") == normalized["key"]
+                       for row in rows if isinstance(row, dict)):
+                item["review"]["findings"] = findings + [
+                    "memory.correct key not found for this user"]
+                return item, None
+        if tool in {"task.complete", "task.reschedule", "reminder.cancel",
+                    "task.reopen", "task.rename", "task.update",
+                    "task.repeat"}:
+            # Resolve title/query (or verify the id) against this user's
+            # open tasks now, so the approval payload carries the exact
+            # task_id and an ambiguous/missing/finished task is rejected
+            # visibly instead of becoming a dead or wrong approval card.
+            _normalise = normalise_text
+            try:
+                from .tools import resolve_open_task, resolve_reopenable_task
+
+                resolver = (resolve_reopenable_task if tool == "task.reopen"
+                            else resolve_open_task)
+                row = resolver(self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            if tool == "task.rename" and _normalise is not None and (
+                _normalise(row.get("title", ""))
+                == _normalise(normalized.get("new_title", ""))
+            ):
+                item["review"]["findings"] = findings + [
+                    "task.rename new_title is unchanged"]
+                return item, None
+            if tool == "task.update":
+                # Reject a no-op edit visibly: every supplied field
+                # already equals the current value, so the card
+                # would change nothing.
+                supplied = {k: normalized[k]
+                            for k in ("priority", "list_name")
+                            if k in normalized}
+                unchanged = all(
+                    (value == row.get("priority", 0) if key == "priority"
+                     else _normalise is not None and _normalise(value)
+                     == _normalise(row.get("list_name", "")))
+                    for key, value in supplied.items())
+                if unchanged:
+                    item["review"]["findings"] = findings + [
+                        "task.update is unchanged"]
+                    return item, None
+                findings = findings + [
+                    f"task.update current priority="
+                    f"{row.get('priority', 0)} list_name="
+                    f"{str(row.get('list_name', ''))[:80]}"]
+            if tool == "task.repeat":
+                # Reject a no-op recurrence change visibly: the card
+                # would change nothing.
+                if (row.get("recurrence") or "none") == \
+                        normalized.get("recurrence") and int(
+                        row.get("repeat_minutes", 0)) == \
+                        normalized.get("repeat_minutes"):
+                    item["review"]["findings"] = findings + [
+                        "task.repeat is unchanged"]
+                    return item, None
+                findings = findings + [
+                    f"task.repeat current recurrence="
+                    f"{row.get('recurrence') or 'none'} "
+                    f"repeat_minutes={row.get('repeat_minutes', 0)}"]
+            findings = findings + [
+                f"{tool} current status={row.get('status')}"]
+            reviewed = {k: normalized[k]
+                        for k in ("due_at", "new_title", "priority",
+                                  "list_name", "recurrence",
+                                  "repeat_minutes")
+                        if k in normalized}
+            normalized = {"task_id": row["id"], **reviewed}
+        if tool in {"goal.complete", "goal.progress", "goal.archive",
+                    "goal.reopen", "goal.update"}:
+            # Same gate as task lifecycle tools: resolve title/query (or
+            # verify the id) against this user's goals in the status the
+            # transition requires, so the approval payload carries the
+            # exact goal_id and an ambiguous, missing, or wrong-status
+            # goal is rejected visibly instead of becoming a dead or
+            # wrong approval card. Current status/progress go into the
+            # findings so the card shows what will actually change.
+            try:
+                from .tools import (
+                    resolve_active_goal,
+                    resolve_archivable_goal,
+                    resolve_reopenable_goal,
+                )
+
+                resolver = {
+                    "goal.archive": resolve_archivable_goal,
+                    "goal.reopen": resolve_reopenable_goal,
+                }.get(tool, resolve_active_goal)
+                row = resolver(self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                f"{tool} current status={row.get('status')} "
+                f"progress={row.get('progress', 0)}"]
+            if tool == "goal.update":
+                current = {"new_title": row.get("title"),
+                           "description": row.get("description"),
+                           "target_at": row.get("target_at")}
+                supplied = {k: normalized[k] for k in current
+                            if k in normalized}
+                if all(current[k] == v for k, v in supplied.items()):
+                    item["review"]["findings"] = findings + [
+                        "goal.update changes nothing"]
+                    return item, None
+            reviewed = {k: normalized[k]
+                        for k in ("progress", "new_title", "description",
+                                  "target_at") if k in normalized}
+            normalized = {"goal_id": row["id"], **reviewed}
+        if tool in {"notification.snooze", "notification.read",
+                    "notification.unsnooze", "notification.unread"}:
+            # Same gate as task/goal lifecycle: resolve title/query (or
+            # verify the id) against this user's notifications in the
+            # status the transition requires, so the approval payload
+            # carries the exact notification_id and an ambiguous,
+            # missing, or wrong-status selector is rejected visibly.
+            try:
+                from .tools import (
+                    resolve_read_notification,
+                    resolve_snoozable_notification,
+                    resolve_snoozed_notification,
+                    resolve_unread_notification,
+                )
+
+                resolver = {
+                    "notification.snooze": resolve_snoozable_notification,
+                    "notification.unsnooze": resolve_snoozed_notification,
+                    "notification.unread": resolve_read_notification,
+                }.get(tool, resolve_unread_notification)
+                row = resolver(self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                f"{tool} current status={row.get('status')}"]
+            reviewed = {k: normalized[k] for k in ("minutes",)
+                        if k in normalized}
+            normalized = {"notification_id": row["id"], **reviewed}
+        if tool == "longtask.rename":
+            # Resolve the selector to one renameable owned long task
+            # before any card, pin its exact id + new_title, surface
+            # the current title, and reject a no-op rename visibly.
+            try:
+                from .tools import resolve_renameable_longtask
+
+                row = resolve_renameable_longtask(
+                    self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            if row.get("title") == normalized.get("new_title"):
+                item["review"]["findings"] = findings + [
+                    "longtask.rename is unchanged"]
+                return item, None
+            findings = findings + [
+                f"longtask.rename current title={row.get('title')} "
+                f"status={row.get('status')}"]
+            normalized = {"longtask_id": row["id"],
+                          "new_title": normalized["new_title"]}
+        if tool == "longtask.step_add":
+            # Resolve to one step-addable owned long task before any
+            # card, pin exact id + step + current total so a step
+            # added after the card fails closed; a full (20-step) or
+            # finished task is rejected visibly, never a dead card.
+            try:
+                from .tools import resolve_step_addable_longtask
+
+                row = resolve_step_addable_longtask(
+                    self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            steps = row.get("steps")
+            total = len(steps) if isinstance(steps, list) \
+                else int(row.get("total_steps", 0))
+            findings = findings + [
+                f"longtask.step_add title={row.get('title')} "
+                f"status={row.get('status')} steps={total}->"
+                f"{total + 1} step={normalized.get('step')}"]
+            normalized = {"longtask_id": row["id"],
+                          "step": normalized["step"],
+                          "expected_total_steps": total}
+        if tool in {"longtask.pause", "longtask.resume", "longtask.cancel"}:
+            # Same gate as task/goal/notification lifecycle: resolve
+            # title/query (or verify the id) against this user's long
+            # tasks in the status the transition requires, so the
+            # approval payload carries the exact longtask_id and an
+            # ambiguous, missing, or wrong-status selector is rejected
+            # visibly instead of becoming a dead or wrong card.
+            try:
+                from .tools import (
+                    resolve_cancellable_longtask,
+                    resolve_pausable_longtask,
+                    resolve_resumable_longtask,
+                )
+
+                resolver = {
+                    "longtask.pause": resolve_pausable_longtask,
+                    "longtask.resume": resolve_resumable_longtask,
+                }.get(tool, resolve_cancellable_longtask)
+                row = resolver(self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                f"{tool} current status={row.get('status')} "
+                f"step={row.get('current_step', 0)}/"
+                f"{row.get('total_steps', 0)}"]
+            normalized = {"longtask_id": row["id"]}
+        if tool == "longtask.advance":
+            # Pin the exact current step the card would complete.
+            # Only a running task can advance; pending/paused work is
+            # rejected visibly (resume first) instead of a dead card,
+            # and a newer advance after the card fails closed at
+            # execution. The next step title and any attached
+            # read-only tool go into findings so the card is informed;
+            # a bare text step is labelled simulation there too.
+            try:
+                from .tools import resolve_advanceable_longtask
+
+                row = resolve_advanceable_longtask(
+                    self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            step_index = int(row.get("current_step", 0))
+            steps = row.get("steps") or []
+            next_title = (steps[step_index][:200]
+                          if 0 <= step_index < len(steps)
+                          and isinstance(steps[step_index], str)
+                          else None)
+            attached_tool = None
+            try:
+                for attached in self.store.list_long_task_tools(
+                        user_id, row["id"]):
+                    if attached.get("step_index") == step_index:
+                        attached_tool = attached.get("tool")
+                        break
+            except Exception:
+                attached_tool = None
+            findings = findings + [
+                f"longtask.advance step={step_index}/"
+                f"{row.get('total_steps', 0)}"
+                + (f" next={next_title}" if next_title else "")
+                + (f" attached_tool={attached_tool}"
+                   if attached_tool
+                   else " simulation=true (no attached local tool)")]
+            normalized = {"longtask_id": row["id"],
+                          "step_index": step_index}
+        if tool == "longtask.attach":
+            # Pin the exact step + read-only tool + normalized nested
+            # arguments the card would attach. A completed/cancelled
+            # task, a step that already ran, or a step that already
+            # carries a tool is rejected visibly instead of becoming
+            # a dead or replacing card. Step title and tool name go
+            # into findings so the card is informed; attaching never
+            # executes the tool.
+            try:
+                from .tools import (
+                    resolve_attachable_longtask,
+                    validate_attach_step,
+                )
+
+                row = resolve_attachable_longtask(
+                    self.store, user_id, normalized)
+                step_index = normalized.get(
+                    "step_index", int(row.get("current_step", 0)))
+                step_title = validate_attach_step(
+                    self.store, user_id, row, step_index)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                f"longtask.attach step={step_index}/"
+                f"{row.get('total_steps', 0)}"
+                + (f" step_title={step_title}" if step_title else "")
+                + f" attach_tool={normalized['attach_tool']}"
+                + " executes_on_advance=true"]
+            normalized = {
+                "longtask_id": row["id"],
+                "step_index": step_index,
+                "attach_tool": normalized["attach_tool"],
+                "attach_arguments": normalized["attach_arguments"],
+            }
+        if tool == "task.undo":
+            # Resolve the selector to one owned task and pin the exact
+            # history change the card would undo. A task with no
+            # undoable change (or whose latest change is its creation,
+            # whose undo would delete it) is rejected visibly.
+            try:
+                from .tools import resolve_undoable_task
+
+                resolved = resolve_undoable_task(
+                    self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                "task.undo undoes "
+                + str(resolved["undo"].get("action"))
+                + f" current status={resolved['task'].get('status')}"]
+            normalized = {
+                "task_id": resolved["task"]["id"],
+                "history_id": resolved["undo"]["history_id"],
+            }
+        if tool == "goal.undo":
+            # Resolve the selector to one owned goal and pin the exact
+            # history change the card would undo. A goal with no
+            # undoable change (or whose latest change is its creation,
+            # whose undo would delete it) is rejected visibly.
+            try:
+                from .tools import resolve_undoable_goal
+
+                resolved = resolve_undoable_goal(
+                    self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                "goal.undo undoes "
+                + str(resolved["undo"].get("action"))
+                + f" current status={resolved['goal'].get('status')} "
+                + f"progress={resolved['goal'].get('progress', 0)}"]
+            normalized = {
+                "goal_id": resolved["goal"]["id"],
+                "history_id": resolved["undo"]["history_id"],
+            }
+        if tool == "longtask.undo":
+            # Resolve the selector to one owned long task and pin the
+            # exact history change the card would undo. A task with
+            # no undoable change (creation, deletion, completed
+            # step) is rejected visibly instead of a dead card.
+            try:
+                from .tools import resolve_undoable_longtask
+
+                resolved = resolve_undoable_longtask(
+                    self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                "longtask.undo undoes "
+                + str(resolved["undo"].get("action"))
+                + f" current status={resolved['longtask'].get('status')} "
+                + f"step={resolved['longtask'].get('current_step', 0)}/"
+                + f"{resolved['longtask'].get('total_steps', 0)}"]
+            normalized = {
+                "longtask_id": resolved["longtask"]["id"],
+                "history_id": resolved["undo"]["history_id"],
+            }
+        if tool == "memory.undo":
+            # Pin the exact correction history row for this key; a key
+            # with no undoable correction is rejected visibly, and no
+            # memory value enters the findings or the card.
+            try:
+                from .tools import resolve_undoable_memory
+
+                peek = resolve_undoable_memory(
+                    self.store, user_id, normalized["key"])
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                "memory.undo undoes corrected key="
+                + str(normalized["key"])]
+            normalized = {"key": normalized["key"],
+                          "history_id": peek["history_id"]}
+        if tool in {"occurrence.complete", "occurrence.cancel",
+                    "occurrence.reschedule"}:
+            # Pin the exact occurrence (task_id + occurrence_key +
+            # due_at) the card would change; an ambiguous, missing,
+            # resolved, or one-time-task selector is rejected visibly
+            # instead of becoming a dead or series-wide card. Current
+            # occurrence due/status go into findings; the key itself
+            # never enters findings.
+            new_due_at = normalized.get("new_due_at")
+            try:
+                from .tools import resolve_occurrence_target
+
+                resolved = resolve_occurrence_target(
+                    self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                f"{tool} occurrence due_at="
+                f"{resolved['occurrence'].get('due_at')} "
+                f"status={resolved['occurrence'].get('status')} "
+                f"recurrence={resolved['task'].get('recurrence')}"]
+            normalized = {
+                "task_id": resolved["task"]["id"],
+                "occurrence_key": resolved["occurrence"]["occurrence_key"],
+                "due_at": float(resolved["occurrence"]["due_at"]),
+            }
+            if tool == "occurrence.reschedule":
+                normalized["new_due_at"] = float(new_due_at)
+        if tool == "brief.schedule.set":
+            # Pin the exact interval into the approval payload (the
+            # current one when the user did not state a new interval)
+            # and reject a no-op visibly instead of a dead card. The
+            # current state goes into findings so the card shows what
+            # will actually change; delivery stays local-only.
+            try:
+                current = self.store.get_brief_schedule(user_id)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            interval = normalized.get(
+                "interval_minutes", current.get("interval_minutes"))
+            if bool(current.get("enabled")) == normalized["enabled"] and \
+                    current.get("interval_minutes") == interval:
+                item["review"]["findings"] = findings + [
+                    "brief.schedule.set changes nothing"]
+                return item, None
+            findings = findings + [
+                "brief.schedule.set current enabled="
+                + str(bool(current.get("enabled")))
+                + f" interval_minutes={current.get('interval_minutes')}"]
+            normalized = {"enabled": normalized["enabled"],
+                          "interval_minutes": interval}
+        if tool == "notification.preferences.set":
+            # Pin the full resolved preference state into the approval
+            # payload (current values for fields the user did not
+            # state) and reject a no-op, or enabling quiet hours with
+            # no times anywhere, visibly instead of a dead card.
+            try:
+                current = self.store.get_notification_preferences(user_id)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            pinned = {
+                "quiet_enabled": normalized.get(
+                    "quiet_enabled", bool(current.get("quiet_enabled"))),
+                "quiet_start": normalized.get(
+                    "quiet_start", current.get("quiet_start")),
+                "quiet_end": normalized.get(
+                    "quiet_end", current.get("quiet_end")),
+                "timezone": normalized.get(
+                    "timezone", current.get("timezone")),
+            }
+            if pinned["quiet_enabled"] and (
+                    pinned["quiet_start"] is None
+                    or pinned["quiet_end"] is None):
+                item["review"]["findings"] = findings + [
+                    "notification.preferences.set enabling quiet hours "
+                    "needs quiet_start and quiet_end"]
+                return item, None
+            if pinned["quiet_enabled"] == bool(
+                    current.get("quiet_enabled")) \
+                    and pinned["quiet_start"] == current.get("quiet_start") \
+                    and pinned["quiet_end"] == current.get("quiet_end") \
+                    and pinned["timezone"] == current.get("timezone"):
+                item["review"]["findings"] = findings + [
+                    "notification.preferences.set changes nothing"]
+                return item, None
+            findings = findings + [
+                "notification.preferences.set current quiet_enabled="
+                + str(bool(current.get("quiet_enabled")))
+                + f" quiet_start={current.get('quiet_start')}"
+                + f" quiet_end={current.get('quiet_end')}"
+                + f" timezone={current.get('timezone')}"]
+            normalized = pinned
+        if tool == "conversation.preferences.set":
+            # Pin the full resolved preference state into the approval
+            # payload (current values for fields the user did not
+            # state; clear_history only when explicitly proposed) and
+            # reject a no-op visibly instead of a dead card. Findings
+            # state the stored-turn count and that disabling alone
+            # keeps stored history, so the card is informed.
+            try:
+                current = self.store.get_conversation_preferences(user_id)
+                stored = self.store.count_conversation_turns(user_id)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            pinned = {
+                "enabled": normalized.get(
+                    "enabled", bool(current.get("enabled"))),
+                "max_turns": normalized.get(
+                    "max_turns", current.get("max_turns")),
+                "clear_history": normalized.get("clear_history", False),
+            }
+            if pinned["enabled"] == bool(current.get("enabled")) \
+                    and pinned["max_turns"] == current.get("max_turns") \
+                    and not (pinned["clear_history"] and stored > 0):
+                item["review"]["findings"] = findings + [
+                    "conversation.preferences.set changes nothing"]
+                return item, None
+            findings = findings + [
+                "conversation.preferences.set current enabled="
+                + str(bool(current.get("enabled")))
+                + f" max_turns={current.get('max_turns')}"
+                + f" stored_turns={stored}"
+                + " (disabling alone keeps stored history; "
+                "clear_history wipes it)"]
+            normalized = pinned
         requires_approval = tool in WRITE_TOOLS
         item.update({
             "arguments": normalized,

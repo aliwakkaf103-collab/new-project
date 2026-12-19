@@ -62,6 +62,23 @@ MAX_REPEAT_MINUTES = 7 * 24 * 60
 LONG_TASK_STATUSES = {"pending", "running", "paused", "interrupted", "completed", "cancelled"}
 NOTIFICATION_STATUSES = {"unread", "snoozed", "digest", "read", "cancelled"}
 GOAL_STATUSES = {"active", "completed", "archived"}
+# Task-history actions a model-proposed undo may reverse. "created"
+# is excluded (undoing it would delete the task) and so is
+# "deleted" (restoring a deleted task is not a model proposal).
+UNDOABLE_TASK_ACTIONS = {
+    "updated", "rescheduled", "occurrence.completed",
+    "occurrence.rescheduled", "occurrence.cancelled",
+}
+# Goal changes goal.undo may reverse: never "created" (undoing it
+# would delete the goal), never "deleted" (no resurrection), and
+# never "undone" itself (no redo through the undo path).
+UNDOABLE_GOAL_ACTIONS = {"updated", "completed", "archived", "reopened"}
+# Long-task changes longtask.undo may reverse: rename and status
+# transitions only. Never "created" (undoing it would delete the
+# task), never "deleted" (no resurrection), never step completion
+# (an attached tool may have run; its effects cannot be un-run),
+# never "interrupted" (system recovery) and never "undone" itself.
+UNDOABLE_LONG_TASK_ACTIONS = {"renamed", "running", "paused", "cancelled"}
 SNOOZE_OPTIONS = (5, 15, 30, 60)
 MAX_FILES_PER_USER = 1000
 MAX_USER_FILE_BYTES = 50 * 1024 * 1024
@@ -326,6 +343,17 @@ class Store(
                     completed_at REAL
                 );
                 CREATE INDEX IF NOT EXISTS goals_user ON goals(user_id, status, updated_at);
+                CREATE TABLE IF NOT EXISTS goal_history(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    goal_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    before_snapshot TEXT,
+                    after_snapshot TEXT,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS goal_history_goal
+                    ON goal_history(user_id, goal_id, id);
                 CREATE TABLE IF NOT EXISTS approvals(
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -382,6 +410,17 @@ class Store(
                     completed_at REAL
                 );
                 CREATE INDEX IF NOT EXISTS long_tasks_user ON long_tasks(user_id, status);
+                CREATE TABLE IF NOT EXISTS long_task_history(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    long_task_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    before_snapshot TEXT,
+                    after_snapshot TEXT,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS long_task_history_task
+                    ON long_task_history(user_id, long_task_id, id);
                 CREATE TABLE IF NOT EXISTS long_task_effects(
                     task_id TEXT NOT NULL REFERENCES long_tasks(id) ON DELETE CASCADE,
                     step_index INTEGER NOT NULL,
@@ -876,14 +915,30 @@ class Store(
             "updated_at": row["updated_at"],
         }
 
+    def count_conversation_turns(self, user_id: str) -> int:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT COUNT(*) AS n FROM conversation_turns WHERE user_id=?",
+                (user_id,),
+            ).fetchone()
+        return int(row["n"])
+
     def set_conversation_preferences(
         self, user_id: str, enabled: bool, max_turns: int = 20,
         now: float | None = None, *, clear: bool = False,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
+        # _manage_transaction=False lets an approval executor change the
+        # preferences (and optionally clear stored turns) inside the
+        # approval-consumption transaction, so the card and the change
+        # commit or roll back together.
         now = time.time() if now is None else now
         if not isinstance(enabled, bool) or isinstance(max_turns, bool) or not isinstance(max_turns, int) or not 1 <= max_turns <= MAX_CONVERSATION_TURNS:
             raise StoreError("invalid conversation preferences")
-        with self.lock, self.db:
+        if not isinstance(clear, bool):
+            raise StoreError("invalid conversation preferences")
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             cleared = 0
             if clear:
                 cleared = self.db.execute(
@@ -966,9 +1021,35 @@ class Store(
             ).fetchall()
         return [self._conversation_turn_dict(row) for row in reversed(rows)]
 
-    def clear_conversation(self, user_id: str, now: float | None = None) -> int:
+    def clear_conversation(
+        self, user_id: str, now: float | None = None, *,
+        expected_count: int | None = None,
+        _manage_transaction: bool = True,
+    ) -> int:
+        # Owner-scoped stored-turn clear. When expected_count is
+        # pinned by local review, a history that changed since the
+        # approval card (a turn was saved or already cleared) fails
+        # closed instead of wiping turns the user never saw counted.
+        # Preferences (enabled/max_turns) are untouched.
+        # _manage_transaction=False lets an approval executor clear
+        # inside the approval transaction so both commit/roll back.
+        if expected_count is not None and (
+                isinstance(expected_count, bool)
+                or not isinstance(expected_count, int)
+                or expected_count < 1):
+            raise StoreError("invalid conversation expected count")
         now = time.time() if now is None else now
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            if expected_count is not None:
+                current = int(self.db.execute(
+                    "SELECT COUNT(*) FROM conversation_turns "
+                    "WHERE user_id=?",
+                    (user_id,),
+                ).fetchone()[0])
+                if current != expected_count:
+                    raise StoreError(
+                        "conversation history changed since approval")
             count = self.db.execute(
                 "DELETE FROM conversation_turns WHERE user_id=?", (user_id,)
             ).rowcount
@@ -1167,6 +1248,7 @@ class Store(
 
     def patch_memory(
         self, user_id: str, key: str, changes: dict[str, Any], now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         allowed = {
             "value", "source", "confidence", "category", "person", "source_turn",
@@ -1186,6 +1268,7 @@ class Store(
             source_turn=changes.get("source_turn", _UNSET), origin=changes.get("origin", _UNSET),
             consent=changes.get("consent", _UNSET), confirmed_at=changes.get("confirmed_at", _UNSET),
             reason=changes.get("reason", _UNSET), _audit_event="memory.corrected",
+            _manage_transaction=_manage_transaction,
         )
 
     def list_memories(
@@ -1239,15 +1322,233 @@ class Store(
             raise StoreError("memory history not found")
         return [self._decode_memory_history(row) for row in rows]
 
-    def undo_memory(self, user_id: str, history_id: int, now: float | None = None) -> dict[str, Any]:
+    def list_task_history(self, user_id: str, task_id: str) -> list[dict[str, Any]]:
+        """Owner-scoped task provenance rows, chronological.
+
+        Fails closed when the task has no history for this user, so a
+        foreign or invented task id can never read another owner's
+        history. Snapshots are decoded dicts or None.
+        """
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM task_history WHERE user_id=? AND task_id=? ORDER BY id",
+                (user_id, task_id),
+            ).fetchall()
+        if not rows:
+            raise StoreError("task history not found")
+        result = []
+        for row in rows:
+            item = dict(row)
+            for field in ("before_snapshot", "after_snapshot"):
+                raw = item.get(field)
+                if isinstance(raw, str):
+                    try:
+                        item[field] = json.loads(raw)
+                    except (ValueError, TypeError):
+                        item[field] = None
+            result.append(item)
+        return result
+
+    def list_goal_history(self, user_id: str, goal_id: str) -> list[dict[str, Any]]:
+        """Owner-scoped goal provenance rows, chronological.
+
+        Fails closed when the goal has no history for this user, so a
+        foreign or invented goal id can never read another owner's
+        history. Snapshots are decoded dicts or None.
+        """
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM goal_history WHERE user_id=? AND goal_id=? ORDER BY id",
+                (user_id, goal_id),
+            ).fetchall()
+        if not rows:
+            raise StoreError("goal history not found")
+        result = []
+        for row in rows:
+            item = dict(row)
+            for field in ("before_snapshot", "after_snapshot"):
+                raw = item.get(field)
+                if isinstance(raw, str):
+                    try:
+                        item[field] = json.loads(raw)
+                    except (ValueError, TypeError):
+                        item[field] = None
+            result.append(item)
+        return result
+
+    _GOAL_SNAPSHOT_FIELDS = (
+        "title", "description", "target_at", "status", "progress",
+        "completed_at",
+    )
+
+    def _goal_undo_candidate(self, user_id: str, goal_id: str):
+        """(history_row, before, after) for the latest goal change.
+
+        Fail-closed shared gate for peek/undo: only the latest row,
+        only an undoable action, both snapshots present and valid,
+        the goal still exists for this user, its current fields still
+        equal the after snapshot, and the change was not a no-op.
+        Returns None when any condition fails. Caller holds the lock.
+        """
+        row = self.db.execute(
+            """
+            SELECT * FROM goal_history
+            WHERE user_id=? AND goal_id=? ORDER BY id DESC LIMIT 1
+            """,
+            (user_id, goal_id),
+        ).fetchone()
+        if row is None or row["action"] not in UNDOABLE_GOAL_ACTIONS:
+            return None
+        try:
+            before = json.loads(row["before_snapshot"]) \
+                if row["before_snapshot"] else None
+            after = json.loads(row["after_snapshot"]) \
+                if row["after_snapshot"] else None
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            return None
+        current = self.get_goal(user_id, goal_id)
+        if current is None:
+            return None
+        fields = self._GOAL_SNAPSHOT_FIELDS
+        if any(current.get(f) != after.get(f) for f in fields):
+            return None
+        if all(before.get(f) == after.get(f) for f in fields):
+            return None
+        try:
+            self._goal_values(
+                before.get("title"), before.get("description", ""),
+                before.get("target_at"), before.get("status"),
+                before.get("progress"), before.get("completed_at"),
+            )
+        except GoalError:
+            return None
+        return row, before, after
+
+    def peek_goal_undo(
+        self, user_id: str, goal_id: str
+    ) -> dict[str, Any] | None:
+        """The undoable goal change, or None (fail closed).
+
+        Same conditions ``undo_goal`` enforces, checked early so
+        local review never makes a dead or destructive card.
+        Metadata only: no snapshots leave the store.
+        """
+        with self.lock:
+            candidate = self._goal_undo_candidate(user_id, goal_id)
+            if candidate is None:
+                return None
+            row = candidate[0]
+            return {"history_id": int(row["id"]), "action": row["action"],
+                    "created_at": row["created_at"]}
+
+    def undo_goal(
+        self, user_id: str, goal_id: str, now: float | None = None,
+        *, expected_history_id: int | None = None,
+        _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        """Undo only the latest goal change, pinned by history id.
+
+        A newer change after the approval card, a creation/deletion/
+        undo as the latest row, or a goal whose current fields no
+        longer match the recorded after snapshot all fail closed.
+        The reversal itself is recorded as an "undone" history row.
+        """
+        now = float(time.time() if now is None else now)
+        # _manage_transaction=False lets an approval executor undo
+        # inside the approval-consumption transaction.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            candidate = self._goal_undo_candidate(user_id, goal_id)
+            if candidate is None:
+                raise GoalError("no undo is available", "no_undo")
+            row, before, _after = candidate
+            if expected_history_id is not None \
+                    and int(row["id"]) != expected_history_id:
+                raise GoalError("goal changed; undo is unavailable",
+                                "conflict")
+            current = self.get_goal(user_id, goal_id)
+            values = self._goal_values(
+                before.get("title"), before.get("description", ""),
+                before.get("target_at"), before.get("status"),
+                before.get("progress"), before.get("completed_at"),
+            )
+            self.db.execute(
+                """
+                UPDATE goals SET title=?,description=?,target_at=?,
+                    status=?,progress=?,updated_at=?,completed_at=?
+                WHERE id=? AND user_id=?
+                """,
+                (
+                    values["title"], values["description"],
+                    values["target_at"], values["status"],
+                    values["progress"], now, values["completed_at"],
+                    goal_id, user_id,
+                ),
+            )
+            restored = self.get_goal(user_id, goal_id)
+            self._record_goal_history(
+                user_id, goal_id, "undone", current, restored, now
+            )
+            self._audit_locked(
+                user_id, "goal.undone",
+                {"goal_id": goal_id, "history_id": int(row["id"])}, now,
+            )
+            return {"item": restored, "undone": True,
+                    "action": row["action"]}
+
+    def peek_memory_undo(
+        self, user_id: str, key: str
+    ) -> dict[str, Any] | None:
+        """The undoable correction for ``key``, or None (fail closed).
+
+        Only the latest history row can be undone, only when it is a
+        not-yet-undone correction whose after-revision is still the
+        current revision -- the same conditions ``undo_memory``
+        enforces, checked early so review never makes a dead card.
+        Returns metadata only, never memory values.
+        """
+        with self.lock:
+            row = self.db.execute(
+                """
+                SELECT * FROM memory_history
+                WHERE user_id=? AND memory_key=? ORDER BY id DESC LIMIT 1
+                """,
+                (user_id, key),
+            ).fetchone()
+            if row is None or row["action"] != "corrected" \
+                    or row["undone_at"] is not None:
+                return None
+            current = self._memory_row_locked(user_id, key)
+            after = json.loads(row["after_snapshot"]) \
+                if row["after_snapshot"] else None
+            before = json.loads(row["before_snapshot"]) \
+                if row["before_snapshot"] else None
+            if current is None or after is None or before is None \
+                    or int(after["revision"]) != int(current["revision"]):
+                return None
+            return {"history_id": int(row["id"]), "action": row["action"],
+                    "created_at": row["created_at"]}
+
+    def undo_memory(
+        self, user_id: str, history_id: int, now: float | None = None,
+        *, expected_key: str | None = None,
+        _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
         """Undo only a correction when no later correction has superseded it."""
         now = float(time.time() if now is None else now)
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor undo
+        # inside the approval-consumption transaction.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM memory_history WHERE id=? AND user_id=?", (history_id, user_id)
             ).fetchone()
             if row is None:
                 raise StoreError("memory history not found")
+            if expected_key is not None and row["memory_key"] != expected_key:
+                raise StoreError("memory history does not match key")
             if row["action"] != "corrected":
                 raise StoreError("only correction history can be undone")
             if row["undone_at"] is not None:
@@ -1355,6 +1656,80 @@ class Store(
                 ).fetchall()
         return [dict(row) for row in rows]
 
+    def memory_review_queue(
+        self, user_id: str, limit: int = 20,
+    ) -> dict[str, Any]:
+        # Owner-scoped needs_review derivatives across all memories,
+        # oldest first so the longest-waiting review surfaces first.
+        # Bounded in SQL: a count plus at most `limit` rows, never an
+        # unbounded scan into memory. Read-only; resolving a review
+        # is the separate approval-gated resolve_memory_review.
+        if isinstance(limit, bool) or not isinstance(limit, int) \
+                or not 1 <= limit <= 50:
+            raise StoreError("invalid memory review limit")
+        with self.lock:
+            total = self.db.execute(
+                """SELECT COUNT(*) AS n FROM memory_derivatives
+                   WHERE user_id=? AND status='needs_review'""",
+                (user_id,),
+            ).fetchone()["n"]
+            rows = self.db.execute(
+                """SELECT memory_key,kind,title,status,created_at,updated_at
+                   FROM memory_derivatives
+                   WHERE user_id=? AND status='needs_review'
+                   ORDER BY updated_at,id LIMIT ?""",
+                (user_id, limit),
+            ).fetchall()
+        return {"total": int(total), "items": [dict(r) for r in rows]}
+
+    def resolve_memory_review(
+        self, user_id: str, derivative_id: str, decision: str,
+        now: float | None = None, *, _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        # Resolve exactly one owner-scoped needs_review link: "keep"
+        # returns it to active; "invalidate" marks it invalidated and
+        # cancels the linked task/notification exactly like memory
+        # deletion does. Anything else (missing, foreign, already
+        # resolved) fails closed; the memory itself is never touched.
+        if decision not in {"keep", "invalidate"}:
+            raise StoreError("invalid memory review decision")
+        now = float(time.time() if now is None else now)
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            row = self.db.execute(
+                """SELECT * FROM memory_derivatives
+                   WHERE id=? AND user_id=? AND status='needs_review'""",
+                (derivative_id, user_id),
+            ).fetchone()
+            if row is None:
+                raise StoreError("memory review item not found")
+            status = "active" if decision == "keep" else "invalidated"
+            self.db.execute(
+                """UPDATE memory_derivatives SET status=?,updated_at=?
+                   WHERE id=? AND user_id=? AND status='needs_review'""",
+                (status, now, derivative_id, user_id),
+            )
+            if decision == "invalidate":
+                if row["kind"] == "task":
+                    self._cancel_memory_task_locked(
+                        user_id, row["reference_id"], now)
+                elif row["kind"] == "notification":
+                    notification = self.db.execute(
+                        "SELECT * FROM notifications WHERE id=? AND user_id=?",
+                        (row["reference_id"], user_id),
+                    ).fetchone()
+                    if notification is not None:
+                        self._set_occurrence_notification_state(
+                            user_id, notification["task_id"],
+                            notification["occurrence_key"], "cancelled", now)
+            self._audit_locked(
+                user_id, "memory.review.resolved",
+                {"derivative_id": derivative_id, "kind": row["kind"],
+                 "decision": decision}, now)
+            return {"memory_key": row["memory_key"], "kind": row["kind"],
+                    "title": row["title"], "status": status,
+                    "decision": decision}
+
     def preview_memory_deletion(self, user_id: str, key: str) -> dict[str, Any]:
         with self.lock:
             if self._memory_row_locked(user_id, key) is None:
@@ -1412,10 +1787,15 @@ class Store(
         )
 
     def delete_memory(
-        self, user_id: str, key: str, now: float | None = None, *, confirm: bool = False,
+        self, user_id: str, key: str, now: float | None = None, *,
+        confirm: bool = False, _manage_transaction: bool = True,
     ) -> bool:
         now = float(time.time() if now is None else now)
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor delete
+        # inside its outer transaction, so a later failure rolls the
+        # deletion back instead of this method committing early.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             row = self._memory_row_locked(user_id, key)
             if row is None:
                 return False
@@ -1501,6 +1881,31 @@ class Store(
             (
                 user_id,
                 task_id,
+                action,
+                canonical_json(before) if before is not None else None,
+                canonical_json(after) if after is not None else None,
+                now,
+            ),
+        )
+
+    def _record_goal_history(
+        self,
+        user_id: str,
+        goal_id: str,
+        action: str,
+        before: dict[str, Any] | None,
+        after: dict[str, Any] | None,
+        now: float,
+    ) -> None:
+        self.db.execute(
+            """
+            INSERT INTO goal_history(
+                user_id,goal_id,action,before_snapshot,after_snapshot,created_at
+            ) VALUES(?,?,?,?,?,?)
+            """,
+            (
+                user_id,
+                goal_id,
                 action,
                 canonical_json(before) if before is not None else None,
                 canonical_json(after) if after is not None else None,
@@ -1753,6 +2158,7 @@ class Store(
         priority: int | None = None,
         position: int | None = None,
         now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any] | None:
         now = float(time.time() if now is None else now)
         if status is not None and status not in {"pending", "done", "cancelled"}:
@@ -1761,7 +2167,10 @@ class Store(
             raise StoreError("invalid task title")
         if title is not None:
             title = title.strip()
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval-gated tool executor
+        # keep approval consumption and the task change atomic.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             current = self.db.execute(
                 _TASK_SELECT + " WHERE tasks.id=? AND tasks.user_id=?",
                 (task_id, user_id),
@@ -1903,9 +2312,13 @@ class Store(
             )
             return self.get_task(user_id, task_id)
 
-    def delete_task(self, user_id: str, task_id: str, now: float | None = None) -> bool:
+    def delete_task(self, user_id: str, task_id: str, now: float | None = None,
+                    _manage_transaction: bool = True) -> bool:
+        # _manage_transaction=False lets an approval executor delete
+        # inside the approval transaction so both commit/roll back.
         now = float(time.time() if now is None else now)
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             if self.get_task(user_id, task_id) is None:
                 return False
             before = self._task_snapshot(user_id, task_id)
@@ -2080,7 +2493,11 @@ class Store(
         quiet_start: int | None,
         quiet_end: int | None,
         now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
+        # _manage_transaction=False lets an approval executor update the
+        # preferences inside the approval-consumption transaction, so
+        # the card and the change commit or roll back together.
         now = time.time() if now is None else float(now)
         try:
             get_zone(timezone_name)
@@ -2098,7 +2515,8 @@ class Store(
             raise StoreError("quiet start and end must be provided together")
         if enabled and (start is None or end is None or start == end):
             raise StoreError("enabled quiet hours need two different times")
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             self.db.execute(
                 """
                 INSERT INTO notification_preferences(
@@ -2609,10 +3027,14 @@ class Store(
             return [dict(row) for row in rows]
 
     def complete_occurrence(
-        self, user_id: str, task_id: str, occurrence_key: str, now: float | None = None
+        self, user_id: str, task_id: str, occurrence_key: str,
+        now: float | None = None, _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor complete
+        # one occurrence inside the approval-consumption transaction.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             task, occurrence = self._task_occurrence(user_id, task_id, occurrence_key)
             if occurrence["status"] in {"completed", "cancelled"}:
                 raise TaskError("occurrence is already resolved", "invalid_state")
@@ -2657,12 +3079,16 @@ class Store(
         occurrence_key: str,
         due_at: float,
         now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
         if isinstance(due_at, bool) or not isinstance(due_at, (int, float)) or not math.isfinite(due_at):
             raise TaskError("invalid occurrence date", "invalid_occurrence")
         due_at = float(due_at)
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor move one
+        # occurrence inside the approval-consumption transaction.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             task, occurrence = self._task_occurrence(user_id, task_id, occurrence_key)
             if occurrence["status"] not in {"pending", "fired"}:
                 raise TaskError("only a pending or fired occurrence can be rescheduled", "invalid_state")
@@ -2757,10 +3183,14 @@ class Store(
             }
 
     def cancel_occurrence(
-        self, user_id: str, task_id: str, occurrence_key: str, now: float | None = None
+        self, user_id: str, task_id: str, occurrence_key: str,
+        now: float | None = None, _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor cancel
+        # one occurrence inside the approval-consumption transaction.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             task, occurrence = self._task_occurrence(user_id, task_id, occurrence_key)
             if occurrence["status"] in {"completed", "cancelled"}:
                 raise TaskError("occurrence is already resolved", "invalid_state")
@@ -2918,9 +3348,55 @@ class Store(
                     ),
                 )
 
-    def undo_task(self, user_id: str, task_id: str, now: float | None = None) -> dict[str, Any]:
+    def peek_task_undo(
+        self, user_id: str, task_id: str
+    ) -> dict[str, Any] | None:
+        """The undoable change for a task, or None (fail closed).
+
+        Mirrors ``undo_task`` history selection (latest not-undone,
+        ignoring memory invalidations), then refuses actions outside
+        UNDOABLE_TASK_ACTIONS -- undoing "created" would delete the
+        task -- and refuses when the task has changed since, so local
+        review never creates a dead or destructive approval card.
+        Metadata only: no snapshots leave the store.
+        """
+        with self.lock:
+            history = self.db.execute(
+                """
+                SELECT * FROM task_history
+                WHERE user_id=? AND task_id=? AND undone_at IS NULL
+                    AND action!='memory.invalidated'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (user_id, task_id),
+            ).fetchone()
+            if history is None \
+                    or history["action"] not in UNDOABLE_TASK_ACTIONS:
+                return None
+            before = json.loads(history["before_snapshot"]) \
+                if history["before_snapshot"] else None
+            after = json.loads(history["after_snapshot"]) \
+                if history["after_snapshot"] else None
+            if before is None or after is None:
+                return None
+            current = self._task_snapshot(user_id, task_id)
+            if canonical_json(current) != canonical_json(after):
+                return None
+            return {"history_id": int(history["id"]),
+                    "action": history["action"],
+                    "created_at": history["created_at"]}
+
+    def undo_task(
+        self, user_id: str, task_id: str, now: float | None = None,
+        *, expected_history_id: int | None = None,
+        allowed_actions: set[str] | None = None,
+        _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor undo
+        # inside the approval-consumption transaction.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             history = self.db.execute(
                 """
                 SELECT * FROM task_history
@@ -2931,6 +3407,14 @@ class Store(
                 (user_id, task_id),
             ).fetchone()
             if history is None:
+                raise TaskError("no undo is available", "no_undo")
+            if expected_history_id is not None \
+                    and int(history["id"]) != expected_history_id:
+                # The card pinned one change; a newer change since the
+                # card must fail closed, never be undone instead.
+                raise TaskError("task changed; undo is unavailable", "conflict")
+            if allowed_actions is not None \
+                    and history["action"] not in allowed_actions:
                 raise TaskError("no undo is available", "no_undo")
             before = json.loads(history["before_snapshot"]) if history["before_snapshot"] else None
             after = json.loads(history["after_snapshot"]) if history["after_snapshot"] else None
@@ -2944,7 +3428,8 @@ class Store(
             self._audit_locked(
                 user_id, "task.undone", {"task_id": task_id, "history_id": history["id"]}, now
             )
-            return {"item": self.get_task(user_id, task_id), "undone": True}
+            return {"item": self.get_task(user_id, task_id),
+                    "undone": True, "action": history["action"]}
 
     def follow_up(self, user_id: str, days: int = 7, now: float | None = None) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
@@ -2985,6 +3470,55 @@ class Store(
             "live": False,
         }
 
+    def upcoming(self, user_id: str, days: int = 7, now: float | None = None) -> dict[str, Any]:
+        # Forward mirror of follow_up: open tasks, pending reminders
+        # (unread/snoozed), and active goals whose target lands in
+        # [now, now+days). Owner-scoped; read-only, sends nothing.
+        now = float(time.time() if now is None else now)
+        if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 365:
+            raise StoreError("invalid upcoming window")
+        end = now + days * 86_400
+        with self.lock:
+            task_rows = self.db.execute(
+                _TASK_SELECT
+                + """
+                WHERE tasks.user_id=? AND tasks.status IN ('pending','fired')
+                    AND tasks.due_at>=? AND tasks.due_at<?
+                ORDER BY tasks.due_at,tasks.created_at
+                """,
+                (user_id, now, end),
+            ).fetchall()
+            reminder_rows = self.db.execute(
+                """
+                SELECT * FROM notifications
+                WHERE user_id=? AND status IN ('unread','snoozed')
+                    AND due_at>=? AND due_at<?
+                ORDER BY due_at,created_at
+                """,
+                (user_id, now, end),
+            ).fetchall()
+            goal_rows = self.db.execute(
+                """
+                SELECT * FROM goals
+                WHERE user_id=? AND status='active'
+                    AND target_at IS NOT NULL AND target_at>=? AND target_at<?
+                ORDER BY target_at,created_at
+                """,
+                (user_id, now, end),
+            ).fetchall()
+        tasks = [dict(row) for row in task_rows]
+        reminders = [dict(row) for row in reminder_rows]
+        goals = [dict(row) for row in goal_rows]
+        return {
+            "window": {"start": now, "end": end, "days": days},
+            "tasks": tasks,
+            "reminders": reminders,
+            "goals": goals,
+            "counts": {"tasks": len(tasks), "reminders": len(reminders),
+                       "goals": len(goals)},
+            "live": False,
+        }
+
     def list_notifications(self, user_id: str) -> list[dict[str, Any]]:
         with self.lock:
             rows = self.db.execute(
@@ -3005,13 +3539,18 @@ class Store(
             return self._notification_dict(row, include_history=True) if row else None
 
     def snooze_notification(
-        self, user_id: str, notification_id: str, minutes: int, now: float | None = None
+        self, user_id: str, notification_id: str, minutes: int,
+        now: float | None = None, _manage_transaction: bool = True,
     ) -> dict[str, Any]:
+        # _manage_transaction=False lets an approval executor snooze
+        # inside the approval-consumption transaction, so the card and
+        # the change commit or roll back together.
         now = time.time() if now is None else float(now)
         if isinstance(minutes, bool) or minutes not in SNOOZE_OPTIONS:
             raise NotificationError("choose a bounded snooze option", "invalid_snooze")
         new_due = now + minutes * 60
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM notifications WHERE id=? AND user_id=?",
                 (notification_id, user_id),
@@ -3055,11 +3594,73 @@ class Store(
             ).fetchone()
         return self._notification_dict(updated, include_history=True)
 
-    def mark_notification_read(
-        self, user_id: str, notification_id: str, now: float | None = None
+    def unsnooze_notification(
+        self, user_id: str, notification_id: str,
+        now: float | None = None, _manage_transaction: bool = True,
     ) -> dict[str, Any]:
+        # Inverse of snooze_notification: a snoozed reminder returns
+        # to unread immediately, due back at its original time, so
+        # the user can act on it now instead of waiting out the
+        # snooze. Only 'snoozed' rows transition; unread/read rows
+        # fail closed. _manage_transaction=False keeps an approval
+        # executor atomic with the approval consumption.
         now = time.time() if now is None else float(now)
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            row = self.db.execute(
+                "SELECT * FROM notifications WHERE id=? AND user_id=?",
+                (notification_id, user_id),
+            ).fetchone()
+            if row is None:
+                raise NotificationError("notification not found", "not_found")
+            if row["status"] != "snoozed":
+                raise NotificationError(
+                    "notification is not snoozed", "invalid_state")
+            self.db.execute(
+                """
+                UPDATE notifications
+                SET status='unread',due_at=?,snoozed_until=NULL,
+                    read_at=NULL
+                WHERE id=? AND user_id=? AND status='snoozed'
+                """,
+                (row["original_due_at"], notification_id, user_id),
+            )
+            self.db.execute(
+                """
+                INSERT INTO notification_history(
+                    notification_id,user_id,action,original_due_at,due_at,created_at
+                ) VALUES(?,?,?,?,?,?)
+                """,
+                (
+                    notification_id,
+                    user_id,
+                    "unsnoozed",
+                    row["original_due_at"],
+                    row["original_due_at"],
+                    now,
+                ),
+            )
+            self._audit_locked(
+                user_id,
+                "reminder.unsnoozed",
+                {"notification_id": notification_id,
+                 "task_id": row["task_id"]},
+                now,
+            )
+            updated = self.db.execute(
+                "SELECT * FROM notifications WHERE id=? AND user_id=?",
+                (notification_id, user_id),
+            ).fetchone()
+        return self._notification_dict(updated, include_history=True)
+
+    def mark_notification_read(
+        self, user_id: str, notification_id: str, now: float | None = None,
+        _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        # Same approval-atomicity discipline as snooze_notification.
+        now = time.time() if now is None else float(now)
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM notifications WHERE id=? AND user_id=?",
                 (notification_id, user_id),
@@ -3102,6 +3703,120 @@ class Store(
             ).fetchone()
         return self._notification_dict(updated, include_history=True)
 
+    def mark_notification_unread(
+        self, user_id: str, notification_id: str,
+        now: float | None = None, _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        # Inverse of mark_notification_read: a read reminder returns
+        # to unread (read_at cleared, due time unchanged) so the user
+        # can revisit it. Only 'read' rows transition; unread/snoozed
+        # rows fail closed. _manage_transaction=False keeps an
+        # approval executor atomic with the approval consumption.
+        now = time.time() if now is None else float(now)
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            row = self.db.execute(
+                "SELECT * FROM notifications WHERE id=? AND user_id=?",
+                (notification_id, user_id),
+            ).fetchone()
+            if row is None:
+                raise NotificationError("notification not found", "not_found")
+            if row["status"] != "read":
+                raise NotificationError(
+                    "notification is not read", "invalid_state")
+            self.db.execute(
+                """
+                UPDATE notifications SET status='unread',read_at=NULL
+                WHERE id=? AND user_id=? AND status='read'
+                """,
+                (notification_id, user_id),
+            )
+            self.db.execute(
+                """
+                INSERT INTO notification_history(
+                    notification_id,user_id,action,original_due_at,due_at,created_at
+                ) VALUES(?,?,?,?,?,?)
+                """,
+                (
+                    notification_id,
+                    user_id,
+                    "unread",
+                    row["original_due_at"],
+                    row["due_at"],
+                    now,
+                ),
+            )
+            self._audit_locked(
+                user_id,
+                "reminder.unread",
+                {"notification_id": notification_id,
+                 "task_id": row["task_id"]},
+                now,
+            )
+            updated = self.db.execute(
+                "SELECT * FROM notifications WHERE id=? AND user_id=?",
+                (notification_id, user_id),
+            ).fetchone()
+        return self._notification_dict(updated, include_history=True)
+
+    def count_unread_notifications(self, user_id: str) -> int:
+        with self.lock:
+            return int(self.db.execute(
+                "SELECT COUNT(*) FROM notifications "
+                "WHERE user_id=? AND status='unread'",
+                (user_id,),
+            ).fetchone()[0])
+
+    def mark_all_notifications_read(
+        self, user_id: str, now: float | None = None, *,
+        expected_count: int | None = None,
+        _manage_transaction: bool = True,
+    ) -> int:
+        # Owner-scoped bulk read: only 'unread' rows change; snoozed
+        # reminders keep their snooze and read rows stay read. When
+        # expected_count is pinned by local review, an inbox that
+        # changed since the approval card (a notification arrived or
+        # was already read) fails closed instead of marking rows the
+        # user never saw counted. _manage_transaction=False lets an
+        # approval executor run inside the approval transaction.
+        if expected_count is not None and (
+                isinstance(expected_count, bool)
+                or not isinstance(expected_count, int)
+                or expected_count < 1):
+            raise NotificationError(
+                "invalid notification expected count", "invalid_count")
+        now = time.time() if now is None else float(now)
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            rows = self.db.execute(
+                "SELECT id,original_due_at,due_at FROM notifications "
+                "WHERE user_id=? AND status='unread' ORDER BY id",
+                (user_id,),
+            ).fetchall()
+            if expected_count is not None and len(rows) != expected_count:
+                raise NotificationError(
+                    "notifications changed since approval", "stale_count")
+            for row in rows:
+                self.db.execute(
+                    "UPDATE notifications SET status='read',read_at=? "
+                    "WHERE id=? AND user_id=? AND status='unread'",
+                    (now, row["id"], user_id),
+                )
+                self.db.execute(
+                    """
+                    INSERT INTO notification_history(
+                        notification_id,user_id,action,original_due_at,
+                        due_at,created_at
+                    ) VALUES(?,?,?,?,?,?)
+                    """,
+                    (row["id"], user_id, "read",
+                     row["original_due_at"], row["due_at"], now),
+                )
+            self._audit_locked(
+                user_id, "reminder.read_all",
+                {"marked_read": len(rows)}, now)
+            return len(rows)
+
     # ---- persistent long tasks and idempotent local steps -------------------
     @staticmethod
     def _long_task_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -3114,7 +3829,8 @@ class Store(
         return result
 
     def create_long_task(
-        self, user_id: str, title: str, steps: list[str], now: float | None = None
+        self, user_id: str, title: str, steps: list[str],
+        now: float | None = None, _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         now = time.time() if now is None else now
         if not title or len(title) > 200:
@@ -3126,7 +3842,10 @@ class Store(
         ):
             raise StoreError("long tasks need 1 to 20 non-empty text steps")
         task_id = _new_id()
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor create
+        # the long task inside the approval-consumption transaction.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             self.db.execute(
                 """
                 INSERT INTO long_tasks(
@@ -3139,6 +3858,10 @@ class Store(
             row = self.db.execute(
                 "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
             ).fetchone()
+            self._record_long_task_history(
+                user_id, task_id, "created", None,
+                self._long_task_snapshot(row), now,
+            )
         return self._long_task_dict(row)
 
     def get_long_task(self, user_id: str, task_id: str) -> dict[str, Any] | None:
@@ -3155,10 +3878,93 @@ class Store(
             ).fetchall()
         return [self._long_task_dict(row) for row in rows]
 
+    @staticmethod
+    def _long_task_snapshot(row: Any) -> dict[str, Any]:
+        """Bounded provenance snapshot: no step texts, no user id."""
+        steps = row["steps"]
+        if isinstance(steps, str):
+            try:
+                steps = json.loads(steps)
+            except (ValueError, TypeError):
+                steps = []
+        return {
+            "title": row["title"],
+            "status": row["status"],
+            "current_step": row["current_step"],
+            "total_steps": len(steps) if isinstance(steps, list) else 0,
+        }
+
+    def _record_long_task_history(
+        self,
+        user_id: str,
+        long_task_id: str,
+        action: str,
+        before: dict[str, Any] | None,
+        after: dict[str, Any] | None,
+        now: float,
+    ) -> None:
+        self.db.execute(
+            """
+            INSERT INTO long_task_history(
+                user_id,long_task_id,action,before_snapshot,after_snapshot,created_at
+            ) VALUES(?,?,?,?,?,?)
+            """,
+            (
+                user_id,
+                long_task_id,
+                action,
+                canonical_json(before) if before is not None else None,
+                canonical_json(after) if after is not None else None,
+                now,
+            ),
+        )
+
+    def list_long_task_history(
+        self, user_id: str, long_task_id: str
+    ) -> list[dict[str, Any]]:
+        """Owner-scoped long-task provenance rows, chronological.
+
+        Fails closed when the long task is not this user's, so a
+        foreign or invented id can never read another owner's
+        history. A task created before history tracking honestly
+        returns an empty list. Snapshots are decoded dicts or None.
+        """
+        with self.lock:
+            owned = self.db.execute(
+                "SELECT 1 FROM long_tasks WHERE id=? AND user_id=?",
+                (long_task_id, user_id),
+            ).fetchone()
+            if owned is None:
+                raise StoreError("long task history not found")
+            rows = self.db.execute(
+                """
+                SELECT * FROM long_task_history
+                WHERE user_id=? AND long_task_id=? ORDER BY id
+                """,
+                (user_id, long_task_id),
+            ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            for field in ("before_snapshot", "after_snapshot"):
+                raw = item.get(field)
+                if isinstance(raw, str):
+                    try:
+                        item[field] = json.loads(raw)
+                    except (ValueError, TypeError):
+                        item[field] = None
+            result.append(item)
+        return result
+
     def _change_long_task_status(
-        self, user_id: str, task_id: str, target: str, now: float
+        self, user_id: str, task_id: str, target: str, now: float,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor change the
+        # status inside the approval-consumption transaction, so the
+        # card and the change commit or roll back together.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
             ).fetchone()
@@ -3189,35 +3995,319 @@ class Store(
             updated = self.db.execute(
                 "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
             ).fetchone()
+            self._record_long_task_history(
+                user_id, task_id, target,
+                self._long_task_snapshot(row),
+                self._long_task_snapshot(updated), now,
+            )
         return self._long_task_dict(updated)
 
     def start_long_task(
-        self, user_id: str, task_id: str, now: float | None = None
+        self, user_id: str, task_id: str, now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         return self._change_long_task_status(
-            user_id, task_id, "running", time.time() if now is None else now
+            user_id, task_id, "running", time.time() if now is None else now,
+            _manage_transaction=_manage_transaction,
         )
 
     def pause_long_task(
-        self, user_id: str, task_id: str, now: float | None = None
+        self, user_id: str, task_id: str, now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         return self._change_long_task_status(
-            user_id, task_id, "paused", time.time() if now is None else now
+            user_id, task_id, "paused", time.time() if now is None else now,
+            _manage_transaction=_manage_transaction,
         )
 
     def cancel_long_task(
-        self, user_id: str, task_id: str, now: float | None = None
+        self, user_id: str, task_id: str, now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         return self._change_long_task_status(
-            user_id, task_id, "cancelled", time.time() if now is None else now
+            user_id, task_id, "cancelled", time.time() if now is None else now,
+            _manage_transaction=_manage_transaction,
         )
+
+    def rename_long_task(
+        self, user_id: str, task_id: str, new_title: str,
+        now: float | None = None, _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        # _manage_transaction=False lets an approval executor rename
+        # inside the approval-consumption transaction, so the card
+        # and the rename commit or roll back together. Only a
+        # not-completed/cancelled task can be renamed; steps, status
+        # and progress stay untouched.
+        now = time.time() if now is None else now
+        if not isinstance(new_title, str) or not new_title.strip() \
+                or len(new_title.strip()) > 200:
+            raise LongTaskError("invalid long-task title")
+        title = new_title.strip()
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            row = self.db.execute(
+                "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
+                (task_id, user_id),
+            ).fetchone()
+            if row is None:
+                raise LongTaskError("long task not found", "not_found")
+            if row["status"] in {"completed", "cancelled"}:
+                raise LongTaskError(
+                    "cannot rename a completed or cancelled long task",
+                    "invalid_state")
+            if row["title"] == title:
+                raise LongTaskError(
+                    "long task title is unchanged", "no_change")
+            self.db.execute(
+                "UPDATE long_tasks SET title=?,updated_at=? "
+                "WHERE id=? AND user_id=?",
+                (title, now, task_id, user_id),
+            )
+            self._audit_locked(
+                user_id, "long_task.renamed",
+                {"long_task_id": task_id}, now)
+            updated = self.db.execute(
+                "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
+                (task_id, user_id),
+            ).fetchone()
+            self._record_long_task_history(
+                user_id, task_id, "renamed",
+                self._long_task_snapshot(row),
+                self._long_task_snapshot(updated), now,
+            )
+        return self._long_task_dict(updated)
+
+    def add_long_task_step(
+        self, user_id: str, task_id: str, step: str,
+        now: float | None = None, *, expected_total_steps: int | None = None,
+        _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        """Append one step to a not-completed/cancelled long task.
+
+        _manage_transaction=False lets an approval executor append
+        inside the approval-consumption transaction. The 20-step cap
+        mirrors creation; expected_total_steps pins the count local
+        review saw, so a step added after the card fails closed
+        instead of silently appending to a changed plan. Status,
+        current_step and attached tools stay untouched; appending
+        never starts or runs the new step.
+        """
+        now = time.time() if now is None else now
+        if not isinstance(step, str) or not step.strip() \
+                or len(step.strip()) > 200:
+            raise LongTaskError("invalid long-task step")
+        text = step.strip()
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            row = self.db.execute(
+                "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
+                (task_id, user_id),
+            ).fetchone()
+            if row is None:
+                raise LongTaskError("long task not found", "not_found")
+            if row["status"] in {"completed", "cancelled"}:
+                raise LongTaskError(
+                    "cannot add a step to a completed or cancelled "
+                    "long task", "invalid_state")
+            try:
+                steps = json.loads(row["steps"])
+            except (ValueError, TypeError):
+                steps = None
+            if not isinstance(steps, list) or not all(
+                    isinstance(s, str) for s in steps):
+                raise LongTaskError(
+                    "long task steps are unreadable", "invalid_state")
+            if expected_total_steps is not None \
+                    and len(steps) != expected_total_steps:
+                raise LongTaskError(
+                    "long task changed; step count differs", "conflict")
+            if len(steps) >= 20:
+                raise LongTaskError(
+                    "long tasks hold at most 20 steps", "invalid_state")
+            self.db.execute(
+                "UPDATE long_tasks SET steps=?,updated_at=? "
+                "WHERE id=? AND user_id=?",
+                (canonical_json([*steps, text]), now, task_id, user_id),
+            )
+            self._audit_locked(
+                user_id, "long_task.step_added",
+                {"long_task_id": task_id}, now)
+            updated = self.db.execute(
+                "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
+                (task_id, user_id),
+            ).fetchone()
+            self._record_long_task_history(
+                user_id, task_id, "step_added",
+                self._long_task_snapshot(row),
+                self._long_task_snapshot(updated), now,
+            )
+        return self._long_task_dict(updated)
+
+    def _long_task_undo_candidate(self, user_id: str, task_id: str):
+        """(history_row, before, after) for the latest long-task change.
+
+        Fail-closed shared gate for peek/undo: only the latest row,
+        only an undoable action, both snapshots present and valid,
+        the task still exists for this user, its current snapshot
+        still equals the after snapshot, and the change was not a
+        no-op. Returns None when any condition fails. Caller holds
+        the lock.
+        """
+        row = self.db.execute(
+            """
+            SELECT * FROM long_task_history
+            WHERE user_id=? AND long_task_id=? ORDER BY id DESC LIMIT 1
+            """,
+            (user_id, task_id),
+        ).fetchone()
+        if row is None or row["action"] not in UNDOABLE_LONG_TASK_ACTIONS:
+            return None
+        try:
+            before = json.loads(row["before_snapshot"]) \
+                if row["before_snapshot"] else None
+            after = json.loads(row["after_snapshot"]) \
+                if row["after_snapshot"] else None
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            return None
+        current_row = self.db.execute(
+            "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
+            (task_id, user_id),
+        ).fetchone()
+        if current_row is None:
+            return None
+        current = self._long_task_snapshot(current_row)
+        fields = ("title", "status", "current_step", "total_steps")
+        if any(current.get(f) != after.get(f) for f in fields):
+            return None
+        if all(before.get(f) == after.get(f) for f in fields):
+            return None
+        title = before.get("title")
+        step = before.get("current_step")
+        if (
+            not isinstance(title, str) or not title.strip()
+            or len(title) > 200
+            or before.get("status") not in LONG_TASK_STATUSES
+            or before.get("status") == "completed"
+            or isinstance(step, bool) or not isinstance(step, int)
+            or not 0 <= step <= current["total_steps"]
+            or before.get("total_steps") != current["total_steps"]
+        ):
+            return None
+        return row, before, after
+
+    def peek_long_task_undo(
+        self, user_id: str, task_id: str
+    ) -> dict[str, Any] | None:
+        """The undoable long-task change, or None (fail closed).
+
+        Same conditions ``undo_long_task`` enforces, checked early
+        so local review never makes a dead or destructive card.
+        Metadata only: no snapshots leave the store.
+        """
+        with self.lock:
+            candidate = self._long_task_undo_candidate(user_id, task_id)
+            if candidate is None:
+                return None
+            row = candidate[0]
+            return {"history_id": int(row["id"]), "action": row["action"],
+                    "created_at": row["created_at"]}
+
+    def undo_long_task(
+        self, user_id: str, task_id: str, now: float | None = None,
+        *, expected_history_id: int | None = None,
+        _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        """Undo only the latest rename/status change, pinned by id.
+
+        A newer change after the approval card, a creation,
+        deletion, step completion or undo as the latest row, or a
+        task whose current snapshot no longer matches the recorded
+        after snapshot all fail closed. Steps and attached tools
+        are untouched; the reversal is recorded as an "undone"
+        history row.
+        """
+        now = float(time.time() if now is None else now)
+        # _manage_transaction=False lets an approval executor undo
+        # inside the approval-consumption transaction.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            candidate = self._long_task_undo_candidate(user_id, task_id)
+            if candidate is None:
+                raise LongTaskError("no undo is available", "no_undo")
+            row, before, _after = candidate
+            if expected_history_id is not None \
+                    and int(row["id"]) != expected_history_id:
+                raise LongTaskError(
+                    "long task changed; undo is unavailable", "conflict")
+            current_row = self.db.execute(
+                "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
+                (task_id, user_id),
+            ).fetchone()
+            # Before-status is never completed (see candidate gate),
+            # so completed_at always clears; started_at is kept as
+            # honest provenance that the task did run.
+            self.db.execute(
+                """
+                UPDATE long_tasks SET title=?,status=?,current_step=?,
+                    updated_at=?,completed_at=NULL
+                WHERE id=? AND user_id=?
+                """,
+                (
+                    before["title"], before["status"],
+                    before["current_step"], now, task_id, user_id,
+                ),
+            )
+            restored_row = self.db.execute(
+                "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
+                (task_id, user_id),
+            ).fetchone()
+            self._record_long_task_history(
+                user_id, task_id, "undone",
+                self._long_task_snapshot(current_row),
+                self._long_task_snapshot(restored_row), now,
+            )
+            self._audit_locked(
+                user_id, "long_task.undone",
+                {"long_task_id": task_id, "history_id": int(row["id"])},
+                now,
+            )
+            return {"item": self._long_task_dict(restored_row),
+                    "undone": True, "action": row["action"]}
+
+    def delete_long_task(self, user_id: str, task_id: str,
+                         now: float | None = None,
+                         _manage_transaction: bool = True) -> bool:
+        # _manage_transaction=False lets an approval executor delete
+        # inside the approval transaction so both commit/roll back.
+        # Attached tools/effects cascade via foreign keys; the history
+        # row (no FK to long_tasks) is kept as the deletion record,
+        # mirroring delete_task/delete_goal. Not undoable.
+        now = float(time.time() if now is None else now)
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            before = self.get_long_task(user_id, task_id)
+            if before is None:
+                return False
+            cur = self.db.execute(
+                "DELETE FROM long_tasks WHERE id=? AND user_id=?",
+                (task_id, user_id))
+            if not cur.rowcount:
+                return False
+            self._record_long_task_history(
+                user_id, task_id, "deleted",
+                self._long_task_snapshot(before), None, now)
+            self._audit_locked(
+                user_id, "long_task.deleted", {"task_id": task_id}, now)
+            return True
 
     def recover_interrupted(self, now: float | None = None) -> int:
         """Mark work left running by a previous process as interrupted."""
         now = time.time() if now is None else now
         with self.lock, self.db:
             rows = self.db.execute(
-                "SELECT id,user_id FROM long_tasks WHERE status='running'"
+                "SELECT * FROM long_tasks WHERE status='running'"
             ).fetchall()
             for row in rows:
                 self.db.execute(
@@ -3229,6 +4319,14 @@ class Store(
                     "long_task.interrupted",
                     {"long_task_id": row["id"]},
                     now,
+                )
+                updated = self.db.execute(
+                    "SELECT * FROM long_tasks WHERE id=?", (row["id"],)
+                ).fetchone()
+                self._record_long_task_history(
+                    row["user_id"], row["id"], "interrupted",
+                    self._long_task_snapshot(row),
+                    self._long_task_snapshot(updated), now,
                 )
             return len(rows)
 
@@ -3252,8 +4350,15 @@ class Store(
     def attach_long_task_tool(
         self, user_id: str, task_id: str, step_index: int, tool: str,
         arguments: dict[str, Any], now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
-        """Attach a read-only tool to one not-yet-run long-task step."""
+        """Attach a read-only tool to one not-yet-run long-task step.
+
+        ``_manage_transaction=False`` lets an approval executor attach
+        inside the approval-consumption transaction, so the card and
+        the attachment commit or roll back together; the caller then
+        owns commit/rollback and this method never issues either.
+        """
         from .tools import READ_ONLY_TOOLS, normalize_tool_call
 
         now = time.time() if now is None else now
@@ -3262,7 +4367,8 @@ class Store(
         if tool not in READ_ONLY_TOOLS:
             raise LongTaskError("long tasks allow read-only tools only", "approval_required")
         tool, arguments = normalize_tool_call(tool, arguments, now)
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
             ).fetchone()
@@ -3305,12 +4411,29 @@ class Store(
         return self._long_task_tool_dict(attached)
 
     def advance_long_task(
-        self, user_id: str, task_id: str, now: float | None = None
+        self, user_id: str, task_id: str, now: float | None = None,
+        expected_step_index: int | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
-        """Claim one local step at most once, even across retries or restarts."""
+        """Claim one local step at most once, even across retries or restarts.
+
+        ``expected_step_index`` pins the exact step an approval card
+        approved: if the task already advanced past it, this fails
+        closed instead of completing a different step.
+        ``_manage_transaction=False`` lets an approval executor advance
+        inside the approval-consumption transaction, so the card and
+        the step commit or roll back together; the caller then owns
+        commit/rollback and this method never issues either.
+        """
         now = time.time() if now is None else now
+        if expected_step_index is not None and (
+                isinstance(expected_step_index, bool)
+                or not isinstance(expected_step_index, int)
+                or not 0 <= expected_step_index <= 20):
+            raise LongTaskError("invalid long-task step")
         with self.lock:
-            self.db.execute("BEGIN IMMEDIATE")
+            if _manage_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
             try:
                 row = self.db.execute(
                     "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
@@ -3321,6 +4444,11 @@ class Store(
                     raise LongTaskError("long task is not running", "invalid_state")
                 steps = json.loads(row["steps"])
                 index = int(row["current_step"])
+                if (expected_step_index is not None
+                        and index != expected_step_index):
+                    raise LongTaskError(
+                        "long-task step changed after approval",
+                        "invalid_state")
                 if index < 0:
                     raise LongTaskError("invalid long-task progress", "invalid_state")
                 if index >= len(steps):
@@ -3334,7 +4462,19 @@ class Store(
                     self._audit_locked(
                         user_id, "long_task.completed", {"long_task_id": task_id}, now
                     )
-                    self.db.commit()
+                    self._record_long_task_history(
+                        user_id, task_id, "completed",
+                        self._long_task_snapshot(row),
+                        self._long_task_snapshot(
+                            self.db.execute(
+                                "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
+                                (task_id, user_id),
+                            ).fetchone()
+                        ),
+                        now,
+                    )
+                    if _manage_transaction:
+                        self.db.commit()
                     return {
                         "task": self._long_task_dict(
                             self.db.execute(
@@ -3406,7 +4546,14 @@ class Store(
                 updated = self.db.execute(
                     "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
                 ).fetchone()
-                self.db.commit()
+                self._record_long_task_history(
+                    user_id, task_id,
+                    "completed" if status == "completed" else "step_completed",
+                    self._long_task_snapshot(row),
+                    self._long_task_snapshot(updated), now,
+                )
+                if _manage_transaction:
+                    self.db.commit()
                 return {
                     "task": self._long_task_dict(updated),
                     "applied": applied,
@@ -3420,7 +4567,8 @@ class Store(
                     "executed": tool_row is not None,
                 }
             except Exception:
-                self.db.rollback()
+                if _manage_transaction:
+                    self.db.rollback()
                 raise
 
     # ---- approvals and tamper-evident audit --------------------------------
@@ -3746,6 +4894,9 @@ class Store(
             row = self.db.execute(
                 "SELECT * FROM goals WHERE id=? AND user_id=?", (goal_id, user_id)
             ).fetchone()
+            self._record_goal_history(
+                user_id, goal_id, "created", None, self._goal_dict(row), now
+            )
         return self._goal_dict(row) or {}
 
     def get_goal(self, user_id: str, goal_id: str) -> dict[str, Any] | None:
@@ -3818,6 +4969,17 @@ class Store(
             row = self.db.execute(
                 "SELECT * FROM goals WHERE id=? AND user_id=?", (goal_id, user_id)
             ).fetchone()
+            if status == "completed" and current["status"] != "completed":
+                action = "completed"
+            elif status == "archived" and current["status"] != "archived":
+                action = "archived"
+            elif status == "active" and current["status"] != "active":
+                action = "reopened"
+            else:
+                action = "updated"
+            self._record_goal_history(
+                user_id, goal_id, action, current, self._goal_dict(row), now
+            )
         return self._goal_dict(row) or {}
 
     def complete_goal(
@@ -3828,12 +4990,20 @@ class Store(
             user_id, goal_id, {"status": "completed"}, now, _manage_transaction
         )
 
-    def delete_goal(self, user_id: str, goal_id: str, now: float | None = None) -> bool:
+    def delete_goal(self, user_id: str, goal_id: str, now: float | None = None,
+                    _manage_transaction: bool = True) -> bool:
+        # _manage_transaction=False lets an approval executor delete
+        # inside the approval transaction so both commit/roll back.
         now = time.time() if now is None else now
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            before = self.get_goal(user_id, goal_id)
             cur = self.db.execute("DELETE FROM goals WHERE id=? AND user_id=?", (goal_id, user_id))
             if cur.rowcount:
                 self._audit_locked(user_id, "goal.deleted", {"goal_id": goal_id}, now)
+                self._record_goal_history(
+                    user_id, goal_id, "deleted", before, None, now
+                )
             return bool(cur.rowcount)
 
     # ---- scheduled local personal briefs -----------------------------------
@@ -3859,7 +5029,11 @@ class Store(
     def set_brief_schedule(
         self, user_id: str, enabled: bool, interval_minutes: int = DEFAULT_BRIEF_INTERVAL,
         next_at: float | None = None, now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
+        # _manage_transaction=False lets an approval executor change the
+        # schedule inside the approval-consumption transaction, so the
+        # card and the change commit or roll back together.
         now = float(time.time() if now is None else now)
         if not isinstance(enabled, bool) or isinstance(interval_minutes, bool) or not isinstance(interval_minutes, int) or not 1 <= interval_minutes <= MAX_REPEAT_MINUTES:
             raise StoreError("invalid brief schedule")
@@ -3872,7 +5046,8 @@ class Store(
         if isinstance(next_at, bool) or not isinstance(next_at, (int, float)) or not math.isfinite(next_at):
             raise StoreError("invalid brief schedule time")
         next_at = float(next_at)
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             self.db.execute(
                 """
                 INSERT INTO brief_schedules(user_id,enabled,interval_minutes,next_at,updated_at)
@@ -3909,9 +5084,40 @@ class Store(
             ).fetchall()
         return [self._brief_outbox_dict(row) for row in rows]
 
-    def clear_brief_outbox(self, user_id: str, now: float | None = None) -> int:
+    def count_brief_outbox(self, user_id: str) -> int:
+        with self.lock:
+            return int(self.db.execute(
+                "SELECT COUNT(*) FROM brief_outbox WHERE user_id=?",
+                (user_id,),
+            ).fetchone()[0])
+
+    def clear_brief_outbox(
+        self, user_id: str, now: float | None = None, *,
+        expected_count: int | None = None,
+        _manage_transaction: bool = True,
+    ) -> int:
+        # Owner-scoped ledger clear. When expected_count is pinned by
+        # local review, a ledger that changed since the approval card
+        # (a brief arrived or was already cleared) fails closed
+        # instead of deleting rows the user never saw counted.
+        # _manage_transaction=False lets an approval executor clear
+        # inside the approval transaction so both commit/roll back.
+        if expected_count is not None and (
+                isinstance(expected_count, bool)
+                or not isinstance(expected_count, int)
+                or expected_count < 1):
+            raise StoreError("invalid brief outbox expected count")
         now = time.time() if now is None else now
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            if expected_count is not None:
+                current = int(self.db.execute(
+                    "SELECT COUNT(*) FROM brief_outbox WHERE user_id=?",
+                    (user_id,),
+                ).fetchone()[0])
+                if current != expected_count:
+                    raise StoreError(
+                        "brief outbox changed since approval")
             count = self.db.execute(
                 "DELETE FROM brief_outbox WHERE user_id=?", (user_id,)
             ).rowcount
@@ -4335,6 +5541,82 @@ class Store(
                 self._audit_locked(user_id, "file.deleted", {"file_id": file_id}, now)
             return bool(cur.rowcount)
 
+    def data_summary(self, user_id: str, now: float | None = None) -> dict[str, Any]:
+        """Owner-scoped counts only -- never content, ids, or an export.
+
+        Lets chat answer "what do you hold for me / how much" and gives
+        an honest pre-backup picture without widening into export_data.
+        Unknown statuses are reported under "other" rather than dropped,
+        so totals always reconcile with the per-status counts.
+        """
+        now = time.time() if now is None else float(now)
+        if self.user(user_id) is None:
+            raise StoreError("user not found")
+
+        def grouped(table: str, known: tuple[str, ...]) -> dict[str, int]:
+            rows = self.db.execute(
+                f"SELECT status,COUNT(*) AS n FROM {table} "
+                "WHERE user_id=? GROUP BY status",
+                (user_id,),
+            ).fetchall()
+            counts = {status: 0 for status in known}
+            other = 0
+            for row in rows:
+                if row["status"] in counts:
+                    counts[row["status"]] = int(row["n"])
+                else:
+                    other += int(row["n"])
+            counts["other"] = other
+            counts["total"] = sum(counts.values())
+            return counts
+
+        def scalar(sql: str, params: tuple = (user_id,)) -> int:
+            return int(self.db.execute(sql, params).fetchone()[0] or 0)
+
+        with self.lock:
+            summary = {
+                "memories": scalar(
+                    "SELECT COUNT(*) FROM memories WHERE user_id=?"),
+                "tasks": grouped(
+                    "tasks", ("pending", "fired", "done", "cancelled")),
+                "goals": grouped(
+                    "goals", ("active", "completed", "archived")),
+                "files": {
+                    "total": scalar(
+                        "SELECT COUNT(*) FROM files WHERE user_id=?"),
+                    "bytes": scalar(
+                        "SELECT COALESCE(SUM(m.size_bytes),0) FROM files f "
+                        "LEFT JOIN file_metadata m ON m.file_id=f.id "
+                        "WHERE f.user_id=?"),
+                },
+                "notifications": grouped(
+                    "notifications", ("unread", "snoozed", "read")),
+                "long_tasks": grouped(
+                    "long_tasks",
+                    ("pending", "running", "paused", "interrupted",
+                     "completed", "cancelled")),
+                "approvals": {
+                    # Actionable only: a past-expiry pending row is not
+                    # presented as still awaiting a decision.
+                    "pending": scalar(
+                        "SELECT COUNT(*) FROM approvals WHERE user_id=? "
+                        "AND status='pending' AND expires_at>?",
+                        (user_id, now)),
+                    "total": scalar(
+                        "SELECT COUNT(*) FROM approvals WHERE user_id=?"),
+                },
+                "conversation_turns": scalar(
+                    "SELECT COUNT(*) FROM conversation_turns WHERE user_id=?"),
+                "brief_outbox_pending": scalar(
+                    "SELECT COUNT(*) FROM brief_outbox WHERE user_id=? "
+                    "AND status='pending'"),
+                "audit_events": scalar(
+                    "SELECT COUNT(*) FROM audit WHERE user_id=?"),
+            }
+        summary["storage_encrypted"] = bool(self.storage_encrypted)
+        summary["audit_chain_ok"] = bool(self.verify_audit(user_id))
+        return summary
+
     # ---- encrypted backup envelopes ---------------------------------------
     def export_encrypted_data(self, user_id: str, now: float | None = None) -> dict[str, Any]:
         if self.storage_key is None:
@@ -4494,6 +5776,7 @@ class Store(
                 ).fetchall()
                 long_tasks.append(
                     {
+                        "id": row["id"],
                         "title": row["title"],
                         "steps": json.loads(row["steps"]),
                         "current_step": row["current_step"],
@@ -4531,6 +5814,46 @@ class Store(
         notifications = [
             {key: row[key] for key in notification_fields}
             for row in self.list_notifications(user_id)
+        ]
+        with self.lock:
+            goal_history_rows = self.db.execute(
+                """
+                SELECT goal_id,action,before_snapshot,after_snapshot,created_at
+                FROM goal_history WHERE user_id=? ORDER BY id
+                """,
+                (user_id,),
+            ).fetchall()
+        goal_history = [
+            {
+                "goal_id": row["goal_id"],
+                "action": row["action"],
+                "before_snapshot": json.loads(row["before_snapshot"])
+                if row["before_snapshot"] else None,
+                "after_snapshot": json.loads(row["after_snapshot"])
+                if row["after_snapshot"] else None,
+                "created_at": row["created_at"],
+            }
+            for row in goal_history_rows
+        ]
+        with self.lock:
+            long_task_history_rows = self.db.execute(
+                """
+                SELECT long_task_id,action,before_snapshot,after_snapshot,created_at
+                FROM long_task_history WHERE user_id=? ORDER BY id
+                """,
+                (user_id,),
+            ).fetchall()
+        long_task_history = [
+            {
+                "long_task_id": row["long_task_id"],
+                "action": row["action"],
+                "before_snapshot": json.loads(row["before_snapshot"])
+                if row["before_snapshot"] else None,
+                "after_snapshot": json.loads(row["after_snapshot"])
+                if row["after_snapshot"] else None,
+                "created_at": row["created_at"],
+            }
+            for row in long_task_history_rows
         ]
         goals = [
             {
@@ -4593,10 +5916,12 @@ class Store(
             "task_history": task_history,
             "approvals": approvals,
             "long_tasks": long_tasks,
+            "long_task_history": long_task_history,
             "notifications": notifications,
             "missed_promise_states": missed_promise_states,
             "files": files,
             "goals": goals,
+            "goal_history": goal_history,
             "notification_preferences": {
                 key: preferences[key]
                 for key in (
@@ -4641,8 +5966,8 @@ class Store(
             name: data.get(name, [])
             for name in (
                 "memories", "memory_history", "memory_derivatives", "tasks", "task_history",
-                "approvals", "long_tasks", "notifications", "missed_promise_states",
-                "files", "goals", "conversation_turns", "brief_outbox", "people",
+                "approvals", "long_tasks", "long_task_history", "notifications", "missed_promise_states",
+                "files", "goals", "goal_history", "conversation_turns", "brief_outbox", "people",
                 "personal_preferences", "personal_promises", "calendar_events",
                 "notification_type_preferences", "personalization_proposals",
                 "personalization_correction_patterns"
@@ -4672,6 +5997,10 @@ class Store(
         ]
         approvals = [self._validate_backup_approval(item) for item in sections["approvals"]]
         long_tasks = [self._validate_backup_long_task(item) for item in sections["long_tasks"]]
+        long_task_histories = [
+            self._validate_backup_long_task_history(item)
+            for item in sections["long_task_history"]
+        ]
         notifications = [
             self._validate_backup_notification(item) for item in sections["notifications"]
         ]
@@ -4683,6 +6012,9 @@ class Store(
             raise StoreError(str(exc)) from exc
         files = [self._validate_backup_file(item) for item in sections["files"]]
         goals = [self._validate_backup_goal(item) for item in sections["goals"]]
+        goal_histories = [
+            self._validate_backup_goal_history(item) for item in sections["goal_history"]
+        ]
         conversation_turns = [
             self._validate_backup_conversation_turn(item) for item in sections["conversation_turns"]
         ]
@@ -4756,8 +6088,10 @@ class Store(
             self.db.execute("DELETE FROM memories WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM tasks WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM approvals WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM long_task_history WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM long_tasks WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM files WHERE user_id=?", (user_id,))
+            self.db.execute("DELETE FROM goal_history WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM goals WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM conversation_turns WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM conversation_preferences WHERE user_id=?", (user_id,))
@@ -4914,8 +6248,11 @@ class Store(
             }
             if len(file_id_map) != sum(1 for item in files if item.get("id")):
                 raise StoreError("duplicate file id in backup")
+            long_task_id_map: dict[str, str] = {}
             for item in long_tasks:
                 task_id = _new_id()
+                if item.get("id"):
+                    long_task_id_map[item["id"]] = task_id
                 self.db.execute(
                     """
                     INSERT INTO long_tasks(
@@ -4960,6 +6297,24 @@ class Store(
                             tool["created_at"], tool["updated_at"],
                         ),
                     )
+            for item in long_task_histories:
+                self.db.execute(
+                    """
+                    INSERT INTO long_task_history(
+                        user_id,long_task_id,action,before_snapshot,after_snapshot,created_at
+                    ) VALUES(?,?,?,?,?,?)
+                    """,
+                    (
+                        user_id,
+                        long_task_id_map.get(item["long_task_id"], item["long_task_id"]),
+                        item["action"],
+                        canonical_json(item["before_snapshot"])
+                        if item["before_snapshot"] is not None else None,
+                        canonical_json(item["after_snapshot"])
+                        if item["after_snapshot"] is not None else None,
+                        item["created_at"],
+                    ),
+                )
             for item in notifications:
                 old_notification_id = item.get("id")
                 notification_id = _new_id()
@@ -5178,7 +6533,11 @@ class Store(
                         retained_json,
                     ),
                 )
+            goal_id_map: dict[str, str] = {}
             for item in goals:
+                new_goal_id = _new_id()
+                if item.get("id"):
+                    goal_id_map[item["id"]] = new_goal_id
                 self.db.execute(
                     """
                     INSERT INTO goals(
@@ -5187,9 +6546,36 @@ class Store(
                     ) VALUES(?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
-                        _new_id(), user_id, item["title"], item["description"], item["target_at"],
+                        new_goal_id, user_id, item["title"], item["description"], item["target_at"],
                         item["status"], item["progress"], item["created_at"], item["updated_at"],
                         item["completed_at"],
+                    ),
+                )
+            for item in goal_histories:
+                mapped_goal_id = goal_id_map.get(item["goal_id"], item["goal_id"])
+
+                def _remap_goal_snapshot(snapshot):
+                    if not isinstance(snapshot, dict):
+                        return snapshot
+                    remapped = dict(snapshot)
+                    if remapped.get("id") in goal_id_map:
+                        remapped["id"] = goal_id_map[remapped["id"]]
+                    remapped["user_id"] = user_id
+                    return remapped
+
+                before = _remap_goal_snapshot(item["before_snapshot"])
+                after = _remap_goal_snapshot(item["after_snapshot"])
+                self.db.execute(
+                    """
+                    INSERT INTO goal_history(
+                        user_id,goal_id,action,before_snapshot,after_snapshot,created_at
+                    ) VALUES(?,?,?,?,?,?)
+                    """,
+                    (
+                        user_id, mapped_goal_id, item["action"],
+                        canonical_json(before) if before is not None else None,
+                        canonical_json(after) if after is not None else None,
+                        item["created_at"],
                     ),
                 )
             self.restore_provenance_locked(user_id, provenance)
@@ -5577,6 +6963,87 @@ class Store(
         }
 
     @classmethod
+    def _validate_backup_goal_history(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid goal history backup")
+        action = item.get("action")
+        if action not in {"created", "updated", "completed", "archived", "reopened", "deleted", "undone"}:
+            raise StoreError("invalid goal history action")
+        return {
+            "goal_id": cls._text(item, "goal_id", 180),
+            "action": action,
+            "before_snapshot": cls._validate_backup_goal_snapshot(item.get("before_snapshot")),
+            "after_snapshot": cls._validate_backup_goal_snapshot(item.get("after_snapshot")),
+            "created_at": cls._number(item, "created_at"),
+        }
+
+    @classmethod
+    def _validate_backup_goal_snapshot(cls, item: Any) -> dict[str, Any] | None:
+        if item is None:
+            return None
+        if not isinstance(item, dict):
+            raise StoreError("invalid goal snapshot")
+        # Validate the goal fields without normalizing the snapshot away.
+        cls._goal_values(
+            item.get("title"), item.get("description", ""), item.get("target_at"),
+            item.get("status"), item.get("progress"), item.get("completed_at"),
+        )
+        goal_id = item.get("id")
+        if goal_id is not None and (
+            not isinstance(goal_id, str) or not goal_id or len(goal_id) > 180
+        ):
+            raise StoreError("invalid goal snapshot id")
+        return item
+
+    @classmethod
+    def _validate_backup_long_task_history(cls, item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise StoreError("invalid long-task history backup")
+        action = item.get("action")
+        if action not in {
+            "created", "running", "paused", "cancelled",
+            "interrupted", "step_completed", "completed",
+            "renamed", "deleted", "undone", "step_added",
+        }:
+            raise StoreError("invalid long-task history action")
+        return {
+            "long_task_id": cls._text(item, "long_task_id", 180),
+            "action": action,
+            "before_snapshot": cls._validate_backup_long_task_snapshot(
+                item.get("before_snapshot")),
+            "after_snapshot": cls._validate_backup_long_task_snapshot(
+                item.get("after_snapshot")),
+            "created_at": cls._number(item, "created_at"),
+        }
+
+    @classmethod
+    def _validate_backup_long_task_snapshot(
+        cls, item: Any
+    ) -> dict[str, Any] | None:
+        if item is None:
+            return None
+        if not isinstance(item, dict):
+            raise StoreError("invalid long-task snapshot")
+        if item.get("status") not in LONG_TASK_STATUSES:
+            raise StoreError("invalid long-task snapshot status")
+        current_step = item.get("current_step")
+        total_steps = item.get("total_steps")
+        if (
+            isinstance(current_step, bool)
+            or not isinstance(current_step, int)
+            or isinstance(total_steps, bool)
+            or not isinstance(total_steps, int)
+            or not 0 <= current_step <= total_steps <= 20
+        ):
+            raise StoreError("invalid long-task snapshot progress")
+        return {
+            "title": cls._text(item, "title", 200),
+            "status": item["status"],
+            "current_step": current_step,
+            "total_steps": total_steps,
+        }
+
+    @classmethod
     def _validate_backup_brief_schedule(cls, item: Any) -> dict[str, Any]:
         if not isinstance(item, dict):
             raise StoreError("invalid brief schedule backup")
@@ -5838,7 +7305,13 @@ class Store(
                 "created_at": cls._number(tool, "created_at"),
                 "updated_at": cls._number(tool, "updated_at"),
             })
+        item_id = item.get("id")
+        if item_id is not None and (
+            not isinstance(item_id, str) or not item_id or len(item_id) > 180
+        ):
+            raise StoreError("invalid long-task backup id")
         return {
+            "id": item_id,
             "title": cls._text(item, "title", 200),
             "steps": steps,
             "current_step": current_step,
