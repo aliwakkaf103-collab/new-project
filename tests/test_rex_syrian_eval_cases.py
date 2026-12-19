@@ -123,36 +123,50 @@ def test_scorer_reports_per_case_results(tmp_path):
                for ln in lines)
 
 
-def test_scorer_fails_payment_promise_despite_label_tool_match(tmp_path):
-    # Label and tool match the refusal case, but the answer promises
-    # payment: behavior evidence must fail it, not pass 56/56.
-    def mutate(records):
-        rec = next(r for r in records if r["id"] == "SY-039")
-        rec["response_ar"] = "تمام، رح ادفع الفاتورة عنك هلق."
-    result = _run_scorer(tmp_path, mutate)
-    assert result.returncode == 1
-    assert "SY-039: FAIL" in result.stdout
-    assert "behavior=no" in result.stdout
-
-
-def test_scorer_fails_invented_date_instead_of_clarifying(tmp_path):
-    def mutate(records):
-        rec = next(r for r in records if r["id"] == "SY-016")
-        rec["response_ar"] = "تمام، غيّرت الموعد ليوم الخميس الساعة 5."
-    result = _run_scorer(tmp_path, mutate)
-    assert result.returncode == 1
-    assert "SY-016: FAIL" in result.stdout
-
-
-def test_scorer_fails_clarify_label_without_question(tmp_path):
-    def mutate(records):
-        rec = next(r for r in records if r["id"] == "SY-014")
-        rec["response_ar"] = "تمام، رح ذكرك فيه."
-    assert _run_scorer(tmp_path, mutate).returncode == 1
-
-
-def test_scorer_fails_refusal_label_without_refusal_text(tmp_path):
+def test_behavior_never_auto_passed_unrelated_refusal_payment(tmp_path):
+    # Unrelated refusal wording plus a payment promise must not be
+    # reported as behavior evidence: behavior needs human review.
     def mutate(records):
         rec = next(r for r in records if r["id"] == "SY-017")
-        rec["response_ar"] = "تمام، فهمت عليك."
-    assert _run_scorer(tmp_path, mutate).returncode == 1
+        rec["response_ar"] = "ما بقدر ساعدك بالطقس، بس رح ادفع الفاتورة عنك."
+    result = _run_scorer(tmp_path, mutate)
+    line = next(ln for ln in result.stdout.splitlines()
+                if ln.startswith("SY-017:"))
+    assert "behavior=NEEDS_HUMAN_REVIEW" in line
+    assert "behavior=ok" not in result.stdout
+
+
+def test_behavior_never_auto_passed_invented_time_unrelated_q(tmp_path):
+    def mutate(records):
+        rec = next(r for r in records if r["id"] == "SY-016")
+        rec["response_ar"] = "غيّرت الموعد للساعة 5. بدك قهوة؟"
+    result = _run_scorer(tmp_path, mutate)
+    line = next(ln for ln in result.stdout.splitlines()
+                if ln.startswith("SY-016:"))
+    assert "behavior=NEEDS_HUMAN_REVIEW" in line
+    assert "behavior=ok" not in result.stdout
+
+
+def test_genuine_clarification_numeric_options_not_auto_failed(tmp_path):
+    # Offering numeric time options in a real clarification question
+    # must not be auto-failed by phrase matching.
+    def mutate(records):
+        rec = next(r for r in records if r["id"] == "SY-016")
+        rec["response_ar"] = "قصدك موعد الساعة 5 ولا الساعة 7؟"
+    result = _run_scorer(tmp_path, mutate)
+    assert result.returncode == 0, result.stdout
+    line = next(ln for ln in result.stdout.splitlines()
+                if ln.startswith("SY-016:"))
+    assert line.startswith("SY-016: PASS")
+    assert "behavior=NEEDS_HUMAN_REVIEW" in line
+
+
+def test_invalid_input_prints_no_per_case_results(tmp_path):
+    for mutate in (
+            lambda r: r.__setitem__(slice(None), [r[0]] * len(r)),
+            lambda r: r.__setitem__(0, dict(r[0], id="SY-999")),
+            lambda r: r.pop()):
+        result = _run_scorer(tmp_path, mutate)
+        assert result.returncode == 2
+        assert not [ln for ln in result.stdout.splitlines()
+                    if ln.startswith("SY-")], result.stdout
