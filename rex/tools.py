@@ -34,6 +34,7 @@ READ_ONLY_TOOLS = {
     "longtask.history", "memory.derivatives", "followup.local",
     "upcoming.local", "conversation.history",
     "conversation.search", "data.summary", "memory.review",
+    "preference.list",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -196,6 +197,10 @@ TOOL_DEFINITIONS = {
     "memory.review": {
         "title": "عرض قائمة مراجعة الذاكرة المحلية", "kind": "read",
         "description": "عرض الروابط المحلية المملوكة التي تحتاج مراجعة بعد تصحيح ذاكرة (مفتاح/نوع/عنوان مقصوص/وقت) بحد أقصى محدود ودون معرّفات داخلية؛ قراءة فقط لا تحلّ المراجعة ولا تحذف ولا تلغي شيئًا.",
+    },
+    "preference.list": {
+        "title": "عرض التفضيلات الشخصية المحلية", "kind": "read",
+        "description": "عرض التفضيلات الشخصية المسجلة محليًا بموافقة المستخدم (تصنيف/مفتاح/قيمة مقصوصة/وقت تأكيد) بحد أقصى محدود وبحث اختياري بالتصنيف أو المفتاح أو القيمة، دون معرّفات مستخدم؛ قراءة فقط لا تحفظ ولا تعدّل ولا تحذف أي تفضيل.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -581,7 +586,7 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             query = _string(query, "query", 200)
         limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
         return {"status": status, "query": query, "limit": limit}
-    if tool in {"memory.list", "file.list"}:
+    if tool in {"memory.list", "file.list", "preference.list"}:
         # Read-only listing: optional query + bounded limit only. The
         # model can never name another user, widen the projection, or
         # pull file contents / memory provenance through a list call.
@@ -2234,6 +2239,39 @@ def execute_local_tool(
             ],
             "total": len(rows),
             "truncated": len(rows) > args["limit"],
+            "citation_scope": "owner_only",
+        }
+    elif tool == "preference.list":
+        # Owner-scoped consent-gated preferences: category/key and a
+        # bounded value preview only, no user_id, and nothing saved,
+        # changed, or deleted. Query matches category, key, or value
+        # locally; the store caps an owner at 500 rows, so total is
+        # exact.
+        rows = store.list_personal_preferences(user_id)
+        if args["query"]:
+            wanted = normalise_text(args["query"])
+            rows = [
+                r for r in rows
+                if wanted in normalise_text(str(r.get("category", "")))
+                or wanted in normalise_text(str(r.get("key", "")))
+                or wanted in normalise_text(str(r.get("value", "")))
+            ]
+        result = {
+            "items": [
+                {
+                    "category": r.get("category"), "key": r.get("key"),
+                    "value": str(r.get("value", ""))[:500],
+                    "value_truncated": len(str(r.get("value", ""))) > 500,
+                    "consent": bool(r.get("consent")),
+                    "confirmed_at": r.get("confirmed_at"),
+                    "updated_at": r.get("updated_at"),
+                }
+                for r in rows[:args["limit"]]
+            ],
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
+            "live": False,
+            "external_delivery": False,
             "citation_scope": "owner_only",
         }
     elif tool == "memory.history":
