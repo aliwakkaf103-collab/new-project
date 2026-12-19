@@ -287,3 +287,90 @@ def test_brief_full_outbox_drains_ready_and_retains_capped_slot(tmp_path):
     assert len(claimed["items"]) == 1
     assert store.count_brief_outbox(capped["id"]) == MAX_BRIEF_OUTBOX
     assert store.claim_due_briefs(capped["id"], NOW + 3601)["items"] == []
+
+
+def test_brief_pending_claimed_once_after_long_idle_gap(tmp_path):
+    store = Store(tmp_path / "brief-idle-gap.db")
+    auth = make_user(store, "brief-idle-gap")
+    other = make_user(store, "brief-idle-gap-other")
+    store.update_notification_type_preference(
+        auth["id"], "brief", True, frequency_cap=1, window_minutes=60, now=NOW
+    )
+    with store.lock, store.db:
+        store.db.execute(
+            """
+            INSERT INTO brief_outbox(id,user_id,due_at,status,created_at,claimed_at)
+            VALUES(?,?,?,'pending',?,NULL)
+            """,
+            ("synthetic-idle-pending", auth["id"], NOW - 60, NOW),
+        )
+    store.set_brief_schedule(
+        auth["id"], True, interval_minutes=1, next_at=NOW, now=NOW
+    )
+    # Idle far beyond any bounded catch-up loop (20,000 missed minutes):
+    # the ready pending brief must claim exactly once, not roll back when
+    # the schedule catch-up is computed, and next_at lands in the future.
+    idle_now = NOW + 20_000 * 60
+    claimed = store.claim_due_briefs(auth["id"], idle_now)
+    assert [item["id"] for item in claimed["items"]] == ["synthetic-idle-pending"]
+    schedule = store.get_brief_schedule(auth["id"])
+    assert idle_now < schedule["next_at"] <= idle_now + 60
+    assert store.claim_due_briefs(auth["id"], idle_now)["items"] == []
+    # Another owner is unaffected by this owner's idle gap and cap.
+    store.set_brief_schedule(
+        other["id"], True, interval_minutes=60, next_at=NOW - 1, now=NOW
+    )
+    assert len(store.claim_due_briefs(other["id"], idle_now)["items"]) == 1
+
+
+def test_brief_cap_lowered_below_claim_count_defers_to_real_expiry(tmp_path):
+    store = Store(tmp_path / "brief-cap-lowered.db")
+    auth = make_user(store, "brief-cap-lowered")
+    other = make_user(store, "brief-cap-lowered-other")
+    store.update_notification_type_preference(
+        auth["id"], "brief", True, frequency_cap=5, window_minutes=60, now=NOW
+    )
+    with store.lock, store.db:
+        store.db.executemany(
+            """
+            INSERT INTO brief_outbox(id,user_id,due_at,status,created_at,claimed_at)
+            VALUES(?,?,?,'claimed',?,?)
+            """,
+            [
+                (f"synthetic-claim-{index}", auth["id"], NOW + index * 600,
+                 NOW, NOW + index * 600)
+                for index in range(3)
+            ],
+        )
+        store.db.execute(
+            """
+            INSERT INTO brief_outbox(id,user_id,due_at,status,created_at,claimed_at)
+            VALUES(?,?,?,'pending',?,NULL)
+            """,
+            ("synthetic-cap-pending", auth["id"], NOW + 1300, NOW),
+        )
+    # Lower the cap below the in-window count (3 claims, cap 1): delivery
+    # is allowed only when the last of the three claims ages out.
+    store.update_notification_type_preference(
+        auth["id"], "brief", True, frequency_cap=1, window_minutes=60, now=NOW + 1300
+    )
+    store.set_brief_schedule(
+        auth["id"], True, interval_minutes=60, next_at=NOW + 100_000, now=NOW
+    )
+    deferred = store.claim_due_briefs(auth["id"], NOW + 1300)
+    assert deferred["items"] == []
+    assert deferred["deferred"][0]["reason"] == "frequency_cap"
+    assert deferred["deferred"][0]["deliver_at"] == NOW + 1200 + 3600
+    # The oldest claim expiring is not enough while the count stays >= cap.
+    still = store.claim_due_briefs(auth["id"], NOW + 3600)
+    assert still["items"] == []
+    assert still["deferred"][0]["deliver_at"] == NOW + 1200 + 3600
+    # Another owner claims on its own controls meanwhile.
+    store.set_brief_schedule(
+        other["id"], True, interval_minutes=60, next_at=NOW - 1, now=NOW
+    )
+    assert len(store.claim_due_briefs(other["id"], NOW + 3600)["items"]) == 1
+    # At the real expiry the held slot claims exactly once.
+    claimed = store.claim_due_briefs(auth["id"], NOW + 1200 + 3600)
+    assert [item["id"] for item in claimed["items"]] == ["synthetic-cap-pending"]
+    assert store.claim_due_briefs(auth["id"], NOW + 1201 + 3600)["items"] == []

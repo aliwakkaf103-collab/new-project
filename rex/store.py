@@ -5362,6 +5362,20 @@ class Store(
                 items: list[dict[str, Any]] = []
                 deferred: list[dict[str, Any]] = []
 
+                def cap_deliver_at() -> float:
+                    # claimed_times is ascending. When the cap was lowered
+                    # below the in-window count, delivery is allowed only
+                    # once enough claims age out for the count to fall
+                    # below the cap: that is the expiry of the claim at
+                    # index len-cap, not the oldest claim. With fewer
+                    # claims than the cap (retained-slot allocation), the
+                    # oldest expiry governs.
+                    if frequency_cap > 0 and len(claimed_times) >= frequency_cap:
+                        pivot = claimed_times[len(claimed_times) - frequency_cap]
+                    else:
+                        pivot = min(claimed_times)
+                    return pivot + window_minutes * 60
+
                 def drain(rows: list[Any]) -> None:
                     for row in rows:
                         digest_at = float(row["due_at"]) + digest_after * 60
@@ -5374,7 +5388,7 @@ class Store(
                         if frequency_cap > 0 and len(claimed_times) >= frequency_cap:
                             deferred.append({
                                 "kind": "brief", "id": row["id"], "due_at": row["due_at"],
-                                "deliver_at": min(claimed_times) + window_minutes * 60,
+                                "deliver_at": cap_deliver_at(),
                                 "reason": "frequency_cap",
                             })
                             continue
@@ -5449,15 +5463,15 @@ class Store(
                                         "deliver_at": digest_at,
                                         "reason": "digest",
                                     })
-                                elif frequency_cap > 0 and claimed_times:
+                                elif (
+                                    frequency_cap > 0
+                                    and len(claimed_times) >= frequency_cap
+                                ):
                                     deferred.append({
                                         "kind": "brief",
                                         "id": earliest_pending["id"],
                                         "due_at": earliest_pending["due_at"],
-                                        "deliver_at": (
-                                            min(claimed_times)
-                                            + window_minutes * 60
-                                        ),
+                                        "deliver_at": cap_deliver_at(),
                                         "reason": "frequency_cap",
                                     })
                         else:
@@ -5489,10 +5503,7 @@ class Store(
                                     retained = True
                                     deferred.append({
                                         "kind": "brief", "due_at": due_at,
-                                        "deliver_at": (
-                                            min(claimed_times)
-                                            + window_minutes * 60
-                                        ),
+                                        "deliver_at": cap_deliver_at(),
                                         "reason": "frequency_cap",
                                     })
                                 else:
@@ -5523,14 +5534,12 @@ class Store(
                                 ).fetchall())
                     if not retained:
                         interval = int(schedule["interval_minutes"]) * 60
-                        next_due = due_at + interval
-                        # Coalesce missed intervals rather than creating a burst of briefs.
-                        for _ in range(10_000):
-                            if next_due > now:
-                                break
-                            next_due += interval
-                        else:
-                            raise StoreError("cannot advance brief schedule")
+                        # Coalesce missed intervals rather than creating a
+                        # burst of briefs. Compute the next slot directly:
+                        # after a long idle gap a bounded catch-up loop
+                        # would fail and roll back claims already drained.
+                        missed = int((now - due_at) // interval)
+                        next_due = due_at + (missed + 1) * interval
                         self.db.execute(
                             "UPDATE brief_schedules SET next_at=?,updated_at=? WHERE user_id=?",
                             (next_due, now, user_id),
