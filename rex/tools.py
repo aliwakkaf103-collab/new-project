@@ -34,6 +34,7 @@ READ_ONLY_TOOLS = {
     "longtask.history", "memory.derivatives", "followup.local",
     "upcoming.local", "conversation.history",
     "conversation.search", "data.summary", "memory.review",
+    "promise.list",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -196,6 +197,10 @@ TOOL_DEFINITIONS = {
     "memory.review": {
         "title": "عرض قائمة مراجعة الذاكرة المحلية", "kind": "read",
         "description": "عرض الروابط المحلية المملوكة التي تحتاج مراجعة بعد تصحيح ذاكرة (مفتاح/نوع/عنوان مقصوص/وقت) بحد أقصى محدود ودون معرّفات داخلية؛ قراءة فقط لا تحلّ المراجعة ولا تحذف ولا تلغي شيئًا.",
+    },
+    "promise.list": {
+        "title": "عرض الوعود الشخصية المحلية", "kind": "read",
+        "description": "عرض الوعود الشخصية المسجلة محليًا بموافقة المستخدم (تصنيف/عنوان/حالة/أوقات) بحد أقصى محدود وفلتر حالة وبحث اختياريان، دون معرّفات مستخدم؛ قراءة فقط لا تنشئ ولا تكمل ولا تلغي أي وعد.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -608,6 +613,20 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "status", "pending" if tool == "approval.list" else "all")
         if status not in allowed_statuses:
             raise ToolError(f"invalid {tool} status")
+        query = arguments.get("query")
+        if query is not None:
+            query = _string(query, "query", 200)
+        limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
+        return {"status": status, "query": query, "limit": limit}
+    if tool == "promise.list":
+        # Read-only listing: optional status word + query + bounded
+        # limit only. The model can never name another user, create,
+        # complete, or cancel a promise through a list call.
+        if not set(arguments) <= {"status", "query", "limit"}:
+            raise ToolError("invalid promise.list arguments")
+        status = arguments.get("status", "all")
+        if status not in {"pending", "completed", "cancelled", "all"}:
+            raise ToolError("invalid promise.list status")
         query = arguments.get("query")
         if query is not None:
             query = _string(query, "query", 200)
@@ -2234,6 +2253,43 @@ def execute_local_tool(
             ],
             "total": len(rows),
             "truncated": len(rows) > args["limit"],
+            "citation_scope": "owner_only",
+        }
+    elif tool == "promise.list":
+        # Owner-scoped consent-gated promises: category/title/status
+        # and times only, no user_id, and nothing created, completed,
+        # or cancelled. Query matches category or title locally; the
+        # store caps an owner at 500 rows, so total is exact.
+        rows = store.list_promises(
+            user_id,
+            status=None if args["status"] == "all" else args["status"],
+        )
+        if args["query"]:
+            wanted = normalise_text(args["query"])
+            rows = [
+                r for r in rows
+                if wanted in normalise_text(str(r.get("category", "")))
+                or wanted in normalise_text(str(r.get("title", "")))
+            ]
+        result = {
+            "items": [
+                {
+                    "id": r.get("id"),
+                    "category": r.get("category"),
+                    "title": str(r.get("title", ""))[:500],
+                    "status": r.get("status"),
+                    "consent": bool(r.get("consent")),
+                    "confirmed_at": r.get("confirmed_at"),
+                    "created_at": r.get("created_at"),
+                    "updated_at": r.get("updated_at"),
+                    "completed_at": r.get("completed_at"),
+                }
+                for r in rows[:args["limit"]]
+            ],
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
+            "live": False,
+            "external_delivery": False,
             "citation_scope": "owner_only",
         }
     elif tool == "memory.history":
