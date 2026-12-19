@@ -4639,11 +4639,15 @@ class Store(
         self, user_id: str, approval_id: str, now: float | None = None,
         *, _manage_transaction: bool = True,
     ) -> dict[str, Any]:
-        """Reject one owned pending approval so it can never execute.
+        """Reject one owned pending/approved approval; it never executes.
 
         The owner declining a card is a first-class outcome, not just
         expiry: status becomes 'rejected', an audit event records it,
-        and approve/execute afterwards fail closed on the status.
+        and approve/execute afterwards fail closed on the status. An
+        approved-but-not-yet-executed card is rejectable too, so an
+        approval given by mistake (or left live by a failed execution,
+        which rolls back to 'approved') can still be cancelled before
+        anyone executes it.
         _manage_transaction=False lets an approval executor reject a
         different card inside its own approval transaction.
         """
@@ -4655,8 +4659,9 @@ class Store(
             ).fetchone()
             if row is None:
                 raise ApprovalError("approval not found", "not_found")
-            if row["status"] != "pending":
-                raise ApprovalError("approval is not pending", "invalid_state")
+            if row["status"] not in {"pending", "approved"}:
+                raise ApprovalError(
+                    "approval is not pending or approved", "invalid_state")
             if row["expires_at"] <= now:
                 raise ApprovalError("approval expired", "expired")
             self.db.execute(
@@ -4747,10 +4752,14 @@ class Store(
                     # Only the factory's synthetic fixture callback is eligible
                     # for non-tool cards. Ordinary simulation cards remain inert.
                     result = executor(row["action"], payload)
-                self.db.execute(
-                    "UPDATE approvals SET status='used',used_at=? WHERE id=? AND user_id=?",
+                consumed = self.db.execute(
+                    "UPDATE approvals SET status='used',used_at=? "
+                    "WHERE id=? AND user_id=? AND status='approved'",
                     (now, approval_id, user_id),
                 )
+                if consumed.rowcount != 1:
+                    raise ApprovalError(
+                        "approval changed during execution", "invalid_state")
                 self._audit_locked(
                     user_id,
                     "approval.executed_local" if is_tool else "approval.executed_simulation",

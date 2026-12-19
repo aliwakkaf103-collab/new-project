@@ -24,9 +24,10 @@ def _store(tmp_path):
     return store, user, other
 
 
-def _pinned(row):
+def _pinned(row, status="pending"):
     return {"approval_id": row["id"], "expected_action": row["action"],
-            "expected_created_at": float(row["created_at"])}
+            "expected_created_at": float(row["created_at"]),
+            "expected_status": status}
 
 
 def test_catalog_prompt_and_normalize():
@@ -44,6 +45,8 @@ def test_catalog_prompt_and_normalize():
                  "expected_created_at": float("nan")},
                 {"approval_id": "x", "expected_action": "a",
                  "expected_created_at": -1},
+                {"approval_id": "x", "expected_action": "a",
+                 "expected_created_at": 1, "expected_status": "used"},
                 {"query": "x", "user_id": "u"}):
         with pytest.raises(ToolError):
             normalize_tool_call("approval.cancel", bad, NOW)
@@ -165,3 +168,36 @@ def test_service_review_pins_target_and_rejects_missing(tmp_path):
                               reason_ar="إلغاء")
     item, card = service._review_model_proposal(user["id"], missing, NOW)
     assert item["status"] == "rejected_local_review" and card is None
+
+
+def test_approved_unexecuted_card_is_cancellable(tmp_path):
+    store, user, _other = _store(tmp_path)
+    target = store.create_approval(
+        user["id"], "local_tool:task.delete",
+        {"tool": "task.delete", "arguments": {"task_id": "t1"}}, NOW)
+    store.approve(user["id"], target["id"], NOW)
+    # An approval given by mistake is still cancellable before execute.
+    row = resolve_cancellable_approval(
+        store, user["id"], {"approval_id": target["id"]}, NOW)
+    assert row["status"] == "approved"
+    # A pin taken while pending fails closed once the card is approved.
+    with pytest.raises(ToolError):
+        execute_local_tool(store, user["id"], "approval.cancel",
+                           _pinned(target, "pending"), NOW)
+    assert store.get_approval(user["id"], target["id"])["status"] == "approved"
+    result = execute_local_tool(
+        store, user["id"], "approval.cancel",
+        _pinned(target, "approved"), NOW)["result"]
+    assert result["status"] == "rejected" and result["executed"] is False
+    # The rejected approved card can never execute.
+    with pytest.raises(ApprovalError):
+        store.execute_approval(
+            user["id"], target["id"],
+            {"tool": "task.delete", "arguments": {"task_id": "t1"}}, NOW)
+    # Direct store rejection of an approved card works the same way.
+    second = store.create_approval(
+        user["id"], "local_tool:goal.delete",
+        {"tool": "goal.delete", "arguments": {}}, NOW)
+    store.approve(user["id"], second["id"], NOW)
+    assert store.reject_approval(
+        user["id"], second["id"], NOW)["status"] == "rejected"

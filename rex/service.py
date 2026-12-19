@@ -454,13 +454,19 @@ class RexService:
                 + " title=" + str(row.get("title") or "")[:120]]
             normalized = {**normalized, "derivative_id": row["id"]}
         if tool == "approval.cancel":
-            # Resolve to exactly one pending unexpired owned approval
-            # before any card, pin its id + action + created_at, and
+            # Resolve to exactly one cancellable (pending or approved
+            # but unexecuted) unexpired owned approval before any
+            # card, pin its id + action + created_at + status, and
             # reject missing/ambiguous/already-resolved selectors
             # visibly instead of a dead card. The card itself is the
-            # user's explicit confirmation of the cancellation.
+            # user's explicit confirmation of the cancellation, and
+            # the findings name the target's status and bounded
+            # argument summary so the user can tell which card it is.
             try:
-                from .tools import resolve_cancellable_approval
+                from .tools import (
+                    _approval_argument_summary,
+                    resolve_cancellable_approval,
+                )
 
                 row = resolve_cancellable_approval(
                     self.store, user_id, normalized, now)
@@ -469,11 +475,14 @@ class RexService:
                 return item, None
             findings = findings + [
                 f"approval.cancel action={row.get('action')} "
-                f"expires_at={row.get('expires_at')}"]
+                f"status={row.get('status')} "
+                f"expires_at={row.get('expires_at')} "
+                f"arguments={_approval_argument_summary(row.get('payload'))}"]
             normalized = {
                 "approval_id": row["id"],
                 "expected_action": row["action"],
                 "expected_created_at": float(row["created_at"]),
+                "expected_status": row["status"],
             }
         if tool == "brief.outbox.clear":
             # Pin the exact current ledger size now, so the approval

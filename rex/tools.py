@@ -163,7 +163,7 @@ TOOL_DEFINITIONS = {
     },
     "approval.cancel": {
         "title": "إلغاء طلب موافقة معلّق", "kind": "write",
-        "description": "رفض طلب موافقة محلي معلّق واحد مملوك قبل تنفيذه، بموافقة صريحة على الإلغاء نفسه؛ لا ينفّذ الطلب الأصلي ولا يوافق عليه ولا يمسّ أي طلب آخر.",
+        "description": "رفض طلب موافقة محلي واحد مملوك معلّق أو معتمد ولسا ما تنفّذ، بموافقة صريحة على الإلغاء نفسه؛ لا ينفّذ الطلب الأصلي ولا يوافق عليه ولا يمسّ أي طلب آخر.",
     },
     "brief.outbox": {
         "title": "عرض سجل موجزات محلية", "kind": "read",
@@ -722,11 +722,18 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         # Proposal form: one selector only (known approval_id, or the
         # action query as the user said it); the model never names an
         # expected_* field. Local review resolves exactly one pending
-        # unexpired owned approval and pins approval_id +
-        # expected_action + expected_created_at into the approval
-        # payload; that pinned form is re-validated here.
-        if set(arguments) == {"approval_id", "expected_action",
-                              "expected_created_at"}:
+        # or approved-but-unexecuted unexpired owned approval and pins
+        # approval_id + expected_action + expected_created_at +
+        # expected_status into the approval payload; that pinned form
+        # is re-validated here. A pre-status pin (no expected_status)
+        # means the card was pending when reviewed.
+        if set(arguments) in ({"approval_id", "expected_action",
+                               "expected_created_at"},
+                              {"approval_id", "expected_action",
+                               "expected_created_at", "expected_status"}):
+            status = arguments.get("expected_status", "pending")
+            if status not in {"pending", "approved"}:
+                raise ToolError("invalid tool field: expected_status")
             created = arguments.get("expected_created_at")
             if isinstance(created, bool) \
                     or not isinstance(created, (int, float)) \
@@ -740,6 +747,7 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
                     arguments.get("expected_action"),
                     "expected_action", 200),
                 "expected_created_at": float(created),
+                "expected_status": status,
             }
         return _approval_selector(tool, arguments)
     if tool == "brief.outbox":
@@ -2021,14 +2029,16 @@ def _resolve_approval(store: Store, user_id: str,
 def resolve_cancellable_approval(store: Store, user_id: str,
                                  selector: dict[str, Any],
                                  now: float) -> dict[str, Any]:
-    """Exactly one pending unexpired owned approval, fail closed.
+    """Exactly one cancellable unexpired owned approval, fail closed.
 
-    A query resolves only among cancellable cards, so an old used or
-    rejected card with the same action never makes the pending one
-    ambiguous; an id must itself be pending and unexpired.
+    Cancellable means pending, or approved but not yet executed: an
+    approval given by mistake must still be cancellable. A query
+    resolves only among cancellable cards, so an old used or rejected
+    card with the same action never makes the live one ambiguous; an
+    id must itself be cancellable and unexpired.
     """
     def cancellable(row: dict[str, Any]) -> bool:
-        return row.get("status") == "pending" \
+        return row.get("status") in {"pending", "approved"} \
             and (row.get("expires_at") or 0) > now
     approval_id = selector.get("approval_id")
     if approval_id:
@@ -2037,7 +2047,7 @@ def resolve_cancellable_approval(store: Store, user_id: str,
             raise ToolError("approval not found for this user", "not_found")
         if not cancellable(row):
             raise ToolError(
-                "approval is not pending and unexpired", "invalid_state")
+                "approval is not cancellable and unexpired", "invalid_state")
         return row
     wanted = normalise_text(selector.get("query") or "")
     if not wanted:
@@ -2049,7 +2059,7 @@ def resolve_cancellable_approval(store: Store, user_id: str,
         r for r in rows if wanted in normalise_text(r.get("action", ""))]
     if len(matches) != 1:
         raise ToolError(
-            f"approval selector matched {len(matches)} pending approvals",
+            f"approval selector matched {len(matches)} cancellable approvals",
             "ambiguous_approval" if matches else "not_found",
         )
     return matches[0]
@@ -2744,7 +2754,7 @@ def execute_local_tool(
     elif tool == "approval.cancel":
         # Execution requires the review-pinned form: a bare selector
         # never rejects anything. The target is re-resolved and must
-        # still be the same pending unexpired card the user saw;
+        # still be the same card, in the same status, the user saw;
         # rejection runs inside the approval transaction and the
         # original action is never executed or approved.
         if "expected_action" not in args:
@@ -2753,6 +2763,8 @@ def execute_local_tool(
                 "invalid_state")
         row = resolve_cancellable_approval(store, user_id, args, now)
         if row.get("action") != args["expected_action"] \
+                or row.get("status") != args.get("expected_status",
+                                                 "pending") \
                 or float(row.get("created_at") or 0) \
                 != args["expected_created_at"]:
             raise ToolError(
