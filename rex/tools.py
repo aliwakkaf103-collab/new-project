@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from .provenance import MAX_ALIASES_PER_PERSON, ProvenanceError, identity
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, get_zone
 from .service import RexService, normalise_text, parse_datetime, parse_reminder
 from .store import (
@@ -54,7 +55,7 @@ WRITE_TOOLS = {
     "conversation.preferences.set", "brief.outbox.clear",
     "conversation.clear", "task.delete", "goal.delete",
     "longtask.delete", "notification.read_all", "notification.unsnooze",
-    "notification.unread",
+    "notification.unread", "people.merge",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -272,6 +273,10 @@ TOOL_DEFINITIONS = {
     "memory.remember": {
         "title": "حفظ ذاكرة محلية جديدة", "kind": "write",
         "description": "حفظ معلومة جديدة بمفتاح غير موجود بعد موافقة تطابق الحمولة تماماً؛ لا يستبدل ذاكرة موجودة (التصحيح عبر memory.correct).",
+    },
+    "people.merge": {
+        "title": "دمج أشخاص محليين", "kind": "write",
+        "description": "دمج سجلات أشخاص محلية مملوكة (مصادر) في سجل هدف واحد بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت الأسماء والأسماء البديلة الدقيقة قبل البطاقة وأي تغيّر بعدها يفشل مغلقًا، ولا تواصل مع أحد ولا بيانات اتصال.",
     },
     "memory.forget": {
         "title": "نسيان ذاكرة محلية", "kind": "write",
@@ -1158,6 +1163,36 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
                 raise ToolError("recurrence and repeat_minutes disagree")
         return {**selector, "recurrence": recurrence,
                 "repeat_minutes": repeat}
+    if tool == "people.merge":
+        # Proposal form: target + 1-5 source selectors as the user
+        # named them (exact name/alias or a known id); the model
+        # never supplies expected_* pins. Local review resolves and
+        # pins the exact identities; that pinned form is re-validated
+        # here at execution.
+        if set(arguments) == {"target", "sources"} and isinstance(
+                arguments.get("target"), dict):
+            sources = arguments.get("sources")
+            if not isinstance(sources, list) or not 1 <= len(sources) <= 5:
+                raise ToolError("invalid people.merge sources")
+            pinned_sources = [_pinned_person(item, "sources")
+                              for item in sources]
+            target = _pinned_person(arguments.get("target"), "target")
+            ids = [item["person_id"] for item in pinned_sources]
+            if target["person_id"] in ids or len(set(ids)) != len(ids):
+                raise ToolError("people.merge target and sources must differ")
+            return {"target": target, "sources": pinned_sources}
+        if set(arguments) != {"target", "sources"}:
+            raise ToolError("invalid people.merge arguments")
+        sources = arguments.get("sources")
+        if not isinstance(sources, list) or not 1 <= len(sources) <= 5:
+            raise ToolError("invalid people.merge sources")
+        selectors = [_person_selector(item, "sources") for item in sources]
+        if len({identity(item) for item in selectors}) != len(selectors):
+            raise ToolError("people.merge sources must differ")
+        return {
+            "target": _person_selector(arguments.get("target"), "target"),
+            "sources": selectors,
+        }
     if tool == "goal.create":
         allowed = {"title", "description", "target_at"}
         if not set(arguments) <= allowed or "title" not in arguments:
@@ -1494,6 +1529,86 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             raise ToolError("conversation.clear needs no arguments")
         return {}
     raise ToolError("unknown local tool", "unknown_tool")
+
+
+
+def _person_selector(value: Any, key: str) -> str:
+    selector = _string(value, key, 180)
+    if any(ord(ch) < 32 for ch in selector):
+        raise ToolError(f"invalid tool field: {key}")
+    return selector
+
+
+def _pinned_person(value: Any, key: str) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != {
+            "person_id", "expected_name", "expected_aliases"}:
+        raise ToolError("invalid people.merge pinned person")
+    aliases = value.get("expected_aliases")
+    if not isinstance(aliases, list) or len(aliases) > MAX_ALIASES_PER_PERSON:
+        raise ToolError("invalid people.merge expected_aliases")
+    clean = [_person_selector(alias, "expected_aliases") for alias in aliases]
+    if len({identity(alias) for alias in clean}) != len(clean):
+        raise ToolError("invalid people.merge expected_aliases")
+    return {
+        "person_id": _person_selector(value.get("person_id"), "person_id"),
+        "expected_name": _person_selector(
+            value.get("expected_name"), "expected_name"),
+        "expected_aliases": clean,
+    }
+
+
+def _resolve_person(rows: list[dict[str, Any]], selector: str) -> dict[str, Any]:
+    matches = [
+        row for row in rows
+        if row.get("id") == selector
+        or identity(str(row.get("name") or "")) == identity(selector)
+        or any(identity(str(alias)) == identity(selector)
+               for alias in (row.get("aliases") or []))
+    ]
+    if not matches:
+        raise ToolError("person not found for this user", "not_found")
+    if len(matches) > 1:
+        raise ToolError("person selector is ambiguous", "ambiguous")
+    return matches[0]
+
+
+def resolve_people_merge(
+        store: Store, user_id: str,
+        arguments: dict[str, Any]) -> dict[str, Any]:
+    """Resolve a people.merge proposal to its pinned approval form.
+
+    Owner-scoped exact name/alias/id matching only; missing or
+    ambiguous selectors, the target among the sources, duplicate
+    sources, and a merged alias set over the per-person cap all fail
+    closed before any approval card is issued.
+    """
+    rows = [row for row in store.list_people(user_id)
+            if isinstance(row, dict)]
+    target = _resolve_person(rows, arguments["target"])
+    sources = [_resolve_person(rows, selector)
+               for selector in arguments["sources"]]
+    source_ids = [row["id"] for row in sources]
+    if target["id"] in source_ids or len(set(source_ids)) != len(source_ids):
+        raise ToolError("people.merge target and sources must differ")
+    merged_identities = {identity(target["name"])}
+    merged_identities.update(
+        identity(alias) for alias in (target.get("aliases") or []))
+    for row in sources:
+        merged_identities.add(identity(row["name"]))
+        merged_identities.update(
+            identity(alias) for alias in (row.get("aliases") or []))
+    if len(merged_identities) - 1 > MAX_ALIASES_PER_PERSON:
+        raise ToolError(
+            "merged person would exceed the alias limit", "alias_limit")
+
+    def pin(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "person_id": row["id"],
+            "expected_name": row["name"],
+            "expected_aliases": sorted(row.get("aliases") or []),
+        }
+
+    return {"target": pin(target), "sources": [pin(row) for row in sources]}
 
 
 def normalize_tool_call(tool: Any, arguments: Any, now: float) -> tuple[str, dict[str, Any]]:
@@ -2946,6 +3061,44 @@ def execute_local_tool(
         )
         if result is None:
             raise ToolError("task not found for this user", "not_found")
+    elif tool == "people.merge":
+        # Only the pinned form may execute: re-resolve every person
+        # by id and require the exact names/aliases the card showed,
+        # so a registry change after approval fails closed instead
+        # of merging identities the user never saw together.
+        if not isinstance(args.get("target"), dict):
+            raise ToolError("people.merge needs the pinned approval form")
+        rows = {row["id"]: row for row in store.list_people(user_id)
+                if isinstance(row, dict)}
+        for pinned in [args["target"], *args["sources"]]:
+            row = rows.get(pinned["person_id"])
+            if row is None:
+                raise ToolError("person not found for this user", "not_found")
+            if row.get("name") != pinned["expected_name"] or sorted(
+                    row.get("aliases") or []) != sorted(
+                    pinned["expected_aliases"]):
+                raise ToolError(
+                    "person changed after approval", "stale_approval")
+        try:
+            merged = store.merge_people(
+                user_id, args["target"]["person_id"],
+                [item["person_id"] for item in args["sources"]],
+                now=now, confirm=True,
+                _manage_transaction=manage_transaction,
+            )
+        except ProvenanceError as exc:
+            raise ToolError(str(exc), exc.code) from exc
+        person = merged.get("item") or {}
+        result = {
+            "id": person.get("id"), "name": person.get("name"),
+            "aliases": list(person.get("aliases") or [])[:20],
+            "merged_count": merged.get("merged_count"),
+            "updated_memory_count": merged.get("updated_memory_count"),
+            "created_at": person.get("created_at"),
+            "updated_at": person.get("updated_at"),
+            "live": False, "external_delivery": False,
+            "citation_scope": "owner_only",
+        }
     elif tool == "goal.create":
         result = store.create_goal(
             user_id,

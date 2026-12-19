@@ -10,6 +10,7 @@ import math
 import secrets
 import time
 import unicodedata
+from contextlib import nullcontext
 from typing import Any
 
 MAX_PEOPLE_PER_USER = 200
@@ -184,6 +185,7 @@ class ProvenanceMixin:
     def merge_people(
         self, user_id: str, target_id: str, source_ids: list[str],
         now: float | None = None, *, confirm: bool = False,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         """Merge only after explicit confirmation; never contact another service."""
         if confirm is not True:
@@ -196,7 +198,11 @@ class ProvenanceMixin:
         if len(set(source_ids)) != len(source_ids) or target_id in source_ids:
             raise ProvenanceError("invalid source people")
         now = float(time.time() if now is None else now)
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor merge
+        # inside its approval transaction, so a later failure rolls
+        # the merge back with the approval consumption.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             target = self._person_row_locked(user_id, target_id)
             if target is None:
                 raise ProvenanceError("target person not found", "not_found")
@@ -232,6 +238,17 @@ class ProvenanceMixin:
                 if row["person_id"] not in allowed_ids and identity(row["alias"]) in source_identities:
                     raise ProvenanceError("person alias belongs to another record", "identity_conflict")
 
+            # The merged alias set must stay within the per-person cap
+            # the backup validator enforces, or a later export could
+            # never restore; refuse the merge instead of overflowing.
+            resulting_aliases = (target_identities | source_identities) - {
+                identity(target["name"])
+            }
+            if len(resulting_aliases) > MAX_ALIASES_PER_PERSON:
+                raise ProvenanceError(
+                    "merged person would exceed the alias limit",
+                    "alias_limit",
+                )
             memory_rows = self.db.execute(
                 """
                 SELECT memories.memory_key,memory_metadata.person

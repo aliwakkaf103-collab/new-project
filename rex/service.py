@@ -435,6 +435,25 @@ class RexService:
                     item["review"]["findings"] = findings + [
                         "memory.forget preview failed"]
                     return item, None
+        if tool == "people.merge":
+            # Resolve target/sources to exact owned identities now
+            # and pin names/aliases into the approval payload; a
+            # missing/ambiguous selector or an over-cap merged alias
+            # set is rejected visibly instead of a dead/wrong card.
+            try:
+                from .tools import resolve_people_merge
+
+                pinned = resolve_people_merge(self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                "people.merge target="
+                + pinned["target"]["expected_name"][:120]
+                + " sources=" + ",".join(
+                    item["expected_name"][:120]
+                    for item in pinned["sources"])]
+            normalized = pinned
         if tool == "memory.review.resolve":
             # Resolve key+kind+title to exactly one needs_review link
             # now, so the approval payload pins its derivative_id and
