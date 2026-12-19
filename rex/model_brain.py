@@ -20,7 +20,11 @@ holds no secrets and performs no network I/O by itself.
 from __future__ import annotations
 
 import json
+import math
+import re
+import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -366,6 +370,115 @@ def _degrade(reason: str, retry_after: Optional[float] = None) -> BrainResponse:
         retry_after_seconds=retry_after)
 
 
+class RouterCounters:
+    """Local in-memory observability for the free-model router.
+
+    Counts only: per (provider, model) requests/successes/errors, latency
+    aggregates, 429s and cooldown state, plus a bounded ring of recent
+    error reasons. Never stores conversation content, prompts, headers,
+    credentials, or response bodies. Process-local; resets on restart.
+    """
+
+    MAX_RECENT_ERRORS = 10
+    MAX_MODELS = 16
+    _KNOWN_REASONS = frozenset({"timeout", "network_error",
+                                "rate_limited_429", "malformed_response"})
+    _HTTP_REASON = re.compile(r"http_[1-5][0-9][0-9]\Z")
+    _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,79}\Z")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._per_model: dict[str, dict[str, Any]] = {}
+        self._recent_errors: deque = deque(maxlen=self.MAX_RECENT_ERRORS)
+        self._cooldown_blocks = 0
+
+    @classmethod
+    def _clean_label(cls, value: Any) -> str:
+        # Only short identifier-shaped labels are stored; anything else
+        # (e.g. a header/body fragment) collapses to "unknown".
+        return value if isinstance(value, str) and cls._LABEL.match(value) \
+            else "unknown"
+
+    @classmethod
+    def _clean_reason(cls, reason: Any) -> Optional[str]:
+        # Error reasons are a closed set plus http_<100-599>; arbitrary
+        # strings are never stored, so counters stay bounded and cannot
+        # carry provider response bodies or credentials.
+        if reason is None:
+            return None
+        if isinstance(reason, str) and (reason in cls._KNOWN_REASONS
+                                        or cls._HTTP_REASON.match(reason)):
+            return reason
+        return "unknown_error"
+
+    def _slot(self, provider: str, model: str):
+        if f"{provider}/{model}" not in self._per_model \
+                and len(self._per_model) >= self.MAX_MODELS:
+            provider = model = "unknown"  # fold overflow into one slot
+        return provider, model, self._per_model.setdefault(
+            f"{provider}/{model}", {
+            "provider": provider, "model": model, "requests": 0,
+            "successes": 0, "errors": {}, "rate_limited_429": 0,
+            "latency_count": 0, "latency_total_seconds": 0.0,
+            "latency_max_seconds": 0.0, "last_error_reason": None,
+            "last_error_at": None, "last_success_at": None})
+
+    def record_attempt(self, provider: str, model: str,
+                       latency_seconds: float,
+                       error_reason: Optional[str]) -> None:
+        provider = self._clean_label(provider)
+        model = self._clean_label(model)
+        error_reason = self._clean_reason(error_reason)
+        try:
+            latency = float(latency_seconds)
+        except (TypeError, ValueError):
+            latency = 0.0
+        if not math.isfinite(latency) or latency < 0:
+            latency = 0.0
+        now = time.time()
+        with self._lock:
+            provider, model, slot = self._slot(provider, model)
+            slot["requests"] += 1
+            slot["latency_count"] += 1
+            slot["latency_total_seconds"] += latency
+            slot["latency_max_seconds"] = max(
+                slot["latency_max_seconds"], latency)
+            if error_reason is None:
+                slot["successes"] += 1
+                slot["last_success_at"] = now
+            else:
+                slot["errors"][error_reason] = \
+                    slot["errors"].get(error_reason, 0) + 1
+                if error_reason == "rate_limited_429":
+                    slot["rate_limited_429"] += 1
+                slot["last_error_reason"] = error_reason
+                slot["last_error_at"] = now
+                self._recent_errors.append({
+                    "provider": provider, "model": model,
+                    "reason": error_reason, "at": now})
+
+    def record_cooldown_block(self) -> None:
+        with self._lock:
+            self._cooldown_blocks += 1
+
+    def snapshot(self, cooldown_until: Optional[dict] = None) -> dict:
+        now = time.time()
+        with self._lock:
+            models = {}
+            for key, slot in self._per_model.items():
+                item = dict(slot)
+                item["errors"] = dict(slot["errors"])
+                count = slot["latency_count"]
+                item["latency_avg_seconds"] = (
+                    slot["latency_total_seconds"] / count if count else None)
+                until = (cooldown_until or {}).get(slot["provider"], 0)
+                item["cooldown_remaining_seconds"] = max(0.0, until - now)
+                models[key] = item
+            return {"models": models,
+                    "cooldown_blocks": self._cooldown_blocks,
+                    "recent_errors": [dict(e) for e in self._recent_errors]}
+
+
 class RexModelBrain:
     def __init__(self, transport: Optional[Transport] = None,
                  credential: Optional[str] = None,
@@ -378,6 +491,11 @@ class RexModelBrain:
         self.timeout_seconds = timeout_seconds
         self.max_tokens = max_tokens
         self._rate_limited_until: dict[str, float] = {}
+        self.counters = RouterCounters()
+
+    def router_snapshot(self) -> dict:
+        """Counts-only router observability; no content or secrets."""
+        return self.counters.snapshot(self._rate_limited_until)
 
     def chat(self, user_text: str, privacy: PrivacyClass = PrivacyClass.PRIVATE,
              caller_opt_in_private: bool = False,
@@ -396,6 +514,7 @@ class RexModelBrain:
             except PrivacyViolation:
                 return _degrade("privacy_blocked")
             if time.time() < self._rate_limited_until.get(provider, 0):
+                self.counters.record_cooldown_block()
                 return _degrade("rate_limited",
                                 self._rate_limited_until[provider] - time.time())
             messages = [{"role": "system", "content": SYRIAN_SYSTEM_PROMPT}]
@@ -414,28 +533,42 @@ class RexModelBrain:
             headers = {"Authorization": f"Bearer {self._credential}",
                        "Content-Type": "application/json",
                        "User-Agent": "Rex-V1-FreeModel/1.0"}
+            started = time.monotonic()
             try:
                 status, resp_headers, body = self.transport(
                     endpoint, headers, payload, self.timeout_seconds)
             except TimeoutError:
+                self.counters.record_attempt(
+                    provider, model, time.monotonic() - started, "timeout")
                 last_reason = "timeout"
                 continue
             except OSError:
+                self.counters.record_attempt(
+                    provider, model, time.monotonic() - started,
+                    "network_error")
                 last_reason = "network_error"
                 continue
+            latency = time.monotonic() - started
             if status == 429:
+                self.counters.record_attempt(
+                    provider, model, latency, "rate_limited_429")
                 retry = _retry_after_seconds(resp_headers)
                 self._rate_limited_until[provider] = time.time() + retry
                 # Hard stop: no retry, no alternate key, no quota bypass.
                 return _degrade("rate_limited_429", retry)
             if status != 200:
+                self.counters.record_attempt(
+                    provider, model, latency, f"http_{status}")
                 last_reason = f"http_{status}"
                 continue
             try:
                 content = body["choices"][0]["message"]["content"] or ""
             except (KeyError, IndexError, TypeError):
+                self.counters.record_attempt(
+                    provider, model, latency, "malformed_response")
                 last_reason = "malformed_response"
                 continue
+            self.counters.record_attempt(provider, model, latency, None)
             clean, proposals = parse_tool_proposals(content)
             return BrainResponse(text=clean, mode="live_free", live=True,
                                  provider=provider, model=model,
