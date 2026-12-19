@@ -10,7 +10,6 @@ import math
 from typing import Any
 
 from .calendar import MAX_CALENDAR_EVENT_SECONDS, CalendarError
-from .notifications import MAX_BRIEF_FREQUENCY_CAP
 from .provenance import MAX_ALIASES_PER_PERSON, ProvenanceError, identity
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, get_zone
 from .service import RexService, normalise_text, parse_datetime, parse_reminder
@@ -1096,13 +1095,10 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             else:
                 lo, hi = bounds[base_key]
                 result[key] = _integer(arguments[key], key, lo, hi)
-        if (result["kind"] == "brief" and not (set(arguments) & expected)
-                and result.get("frequency_cap", 0) > MAX_BRIEF_FREQUENCY_CAP):
-            # Proposal form only: the pinned form may carry an unchanged
-            # legacy cap in target/expected, which the store grandfathers.
-            raise ToolError(
-                "notification.type.set brief frequency_cap must be at most "
-                f"{MAX_BRIEF_FREQUENCY_CAP}")
+        # No brief-cap bound here: normalization has no owner, so it
+        # cannot tell an explicitly restated unchanged legacy cap from
+        # a new over-bound one. Owner-scoped local review (service)
+        # makes that distinction and the store enforces it at save.
         return result
     if tool == "conversation.preferences.set":
         # Proposal form: any subset of enabled / max_turns /

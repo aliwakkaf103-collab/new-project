@@ -11,14 +11,17 @@ before the bound (or restored from an older backup) is grandfathered
 so toggling other controls and restoring backups keep working. The
 task kind keeps its 1000 cap. Synthetic data, real SQLite, no network.
 """
+from types import SimpleNamespace
+
 import pytest
 
 from rex.notifications import (
     MAX_BRIEF_FREQUENCY_CAP,
     NotificationControlError,
 )
+from rex.service import RexService
 from rex.store import MAX_BRIEF_OUTBOX, Store
-from rex.tools import ToolError, normalize_tool_call
+from rex.tools import normalize_tool_call
 
 NOW = 1_800_000_000.0
 
@@ -94,11 +97,14 @@ def test_legacy_brief_cap_grandfathered_only_unchanged(tmp_path):
     assert updated["frequency_cap"] == 200
 
 
-def test_tool_proposal_rejects_over_bound_brief_cap():
-    with pytest.raises(ToolError):
-        normalize_tool_call(
-            "notification.type.set",
-            {"kind": "brief", "frequency_cap": 201}, NOW)
+def test_tool_proposal_defers_brief_cap_bound_to_owner_review():
+    # Normalization has no owner, so an over-bound proposal cap is
+    # deferred to owner-scoped review instead of rejected outright:
+    # it may be an explicitly restated unchanged legacy value.
+    _tool, args = normalize_tool_call(
+        "notification.type.set",
+        {"kind": "brief", "frequency_cap": 201}, NOW)
+    assert args["frequency_cap"] == 201
     _tool, args = normalize_tool_call(
         "notification.type.set",
         {"kind": "brief", "frequency_cap": 200}, NOW)
@@ -133,3 +139,43 @@ def test_backup_validation_keeps_legacy_brief_cap(tmp_path):
         "updated_at": NOW,
     }])
     assert controls[0]["frequency_cap"] == 500
+
+
+def test_legacy_cap_read_explicit_review_and_save_consistent(tmp_path):
+    store, owner, other = _store_with_users(tmp_path)
+    _seed_legacy_brief_cap(store, owner, 500)
+    service = RexService(store, environ={})
+    # Read keeps the legacy value.
+    assert store.get_notification_type_preference(
+        owner, "brief")["frequency_cap"] == 500
+    # Explicitly restating the same legacy cap while changing another
+    # control passes owner-scoped review and saves unchanged.
+    proposal = SimpleNamespace(
+        tool="notification.type.set",
+        arguments={"kind": "brief", "enabled": False,
+                   "frequency_cap": 500},
+        reason_ar="")
+    item, card = service._review_model_proposal(owner, proposal, NOW + 1)
+    assert item["status"] == "pending_approval", item["review"]
+    assert card["arguments"]["frequency_cap"] == 500
+    assert card["arguments"]["expected_frequency_cap"] == 500
+    saved = store.update_notification_type_preference(
+        owner, "brief", False, frequency_cap=500, window_minutes=10080,
+        now=NOW + 2)
+    assert saved["enabled"] is False
+    assert saved["frequency_cap"] == 500
+    # A new over-bound cap is still rejected in review for this owner,
+    # and the same legacy value is not grandfathered for another owner.
+    for user_id, cap in ((owner, 501), (other, 500)):
+        proposal = SimpleNamespace(
+            tool="notification.type.set",
+            arguments={"kind": "brief", "enabled": True,
+                       "frequency_cap": cap},
+            reason_ar="")
+        item, card = service._review_model_proposal(
+            user_id, proposal, NOW + 3)
+        assert item["status"] == "rejected_local_review"
+        assert card is None
+        assert any("at most 200" in f for f in item["review"]["findings"])
+    assert store.get_notification_type_preference(
+        other, "brief")["frequency_cap"] == 0
