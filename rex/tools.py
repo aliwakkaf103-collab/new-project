@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from .provenance import ProvenanceError, identity
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, get_zone
 from .service import RexService, normalise_text, parse_datetime, parse_reminder
 from .store import (
@@ -54,7 +55,7 @@ WRITE_TOOLS = {
     "conversation.preferences.set", "brief.outbox.clear",
     "conversation.clear", "task.delete", "goal.delete",
     "longtask.delete", "notification.read_all", "notification.unsnooze",
-    "notification.unread",
+    "notification.unread", "people.add",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -272,6 +273,10 @@ TOOL_DEFINITIONS = {
     "memory.remember": {
         "title": "حفظ ذاكرة محلية جديدة", "kind": "write",
         "description": "حفظ معلومة جديدة بمفتاح غير موجود بعد موافقة تطابق الحمولة تماماً؛ لا يستبدل ذاكرة موجودة (التصحيح عبر memory.correct).",
+    },
+    "people.add": {
+        "title": "تسجيل شخص محلي", "kind": "write",
+        "description": "تسجيل شخص محلي (اسم وأسماء بديلة كما ذكرها المستخدم) بعد موافقة تطابق الحمولة تماماً؛ لا يدمج ولا يتواصل مع أحد ولا يخزّن بيانات اتصال.",
     },
     "memory.forget": {
         "title": "نسيان ذاكرة محلية", "kind": "write",
@@ -1158,6 +1163,28 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
                 raise ToolError("recurrence and repeat_minutes disagree")
         return {**selector, "recurrence": recurrence,
                 "repeat_minutes": repeat}
+    if tool == "people.add":
+        # Name + stated aliases only; the model can never name another
+        # user, merge identities, or attach contact details. Bounds and
+        # control-character rejection mirror the store so a proposal
+        # that passes here cannot die at execution for shape reasons.
+        if not set(arguments) <= {"name", "aliases"} or "name" not in arguments:
+            raise ToolError("invalid people.add arguments")
+        name = _string(arguments.get("name"), "name", 120)
+        raw_aliases = arguments.get("aliases", [])
+        if not isinstance(raw_aliases, list) or len(raw_aliases) > 20:
+            raise ToolError("invalid tool field: aliases")
+        aliases: list[str] = []
+        seen = {identity(name)}
+        for raw in raw_aliases:
+            alias = _string(raw, "alias", 120)
+            if identity(alias) not in seen:
+                seen.add(identity(alias))
+                aliases.append(alias)
+        if any(ord(ch) < 32 for ch in name) or any(
+                ord(ch) < 32 for alias in aliases for ch in alias):
+            raise ToolError("invalid people.add name or alias")
+        return {"name": name, "aliases": aliases}
     if tool == "goal.create":
         allowed = {"title", "description", "target_at"}
         if not set(arguments) <= allowed or "title" not in arguments:
@@ -2946,6 +2973,26 @@ def execute_local_tool(
         )
         if result is None:
             raise ToolError("task not found for this user", "not_found")
+    elif tool == "people.add":
+        # Duplicate identity / registry cap fail closed here too, not
+        # only in proposal review (state may change after the card);
+        # replaying the same approved payload hits the duplicate gate
+        # instead of registering the person twice.
+        try:
+            person = store.create_person(
+                user_id, args["name"], args["aliases"], now=now,
+                _manage_transaction=manage_transaction,
+            )
+        except ProvenanceError as exc:
+            raise ToolError(str(exc), exc.code) from exc
+        result = {
+            "id": person["id"], "name": person["name"],
+            "aliases": list(person.get("aliases") or [])[:20],
+            "created_at": person.get("created_at"),
+            "updated_at": person.get("updated_at"),
+            "live": False, "external_delivery": False,
+            "citation_scope": "owner_only",
+        }
     elif tool == "goal.create":
         result = store.create_goal(
             user_id,

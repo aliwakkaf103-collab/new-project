@@ -10,6 +10,7 @@ import math
 import secrets
 import time
 import unicodedata
+from contextlib import nullcontext
 from typing import Any
 
 MAX_PEOPLE_PER_USER = 200
@@ -129,14 +130,18 @@ class ProvenanceMixin:
 
     def create_person(
         self, user_id: str, name: str, aliases: list[str] | None = None,
-        now: float | None = None,
+        now: float | None = None, *, _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
         canonical = _text(name, "person name", 120)
         alias_list = _aliases(aliases)
         canonical_key = identity(canonical)
         alias_list = [alias for alias in alias_list if identity(alias) != canonical_key]
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor create the
+        # person inside its approval transaction, so a later failure
+        # rolls the person back with the approval consumption.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             count = self.db.execute(
                 "SELECT COUNT(*) FROM person_registry WHERE user_id=?", (user_id,)
             ).fetchone()[0]

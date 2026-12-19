@@ -435,6 +435,37 @@ class RexService:
                     item["review"]["findings"] = findings + [
                         "memory.forget preview failed"]
                     return item, None
+        if tool == "people.add":
+            # A duplicate identity or a full registry can never execute,
+            # so reject visibly instead of issuing a dead approval card.
+            try:
+                from .provenance import MAX_PEOPLE_PER_USER, identity
+
+                rows = self.store.list_people(user_id)
+                occupied = {
+                    identity(row.get("name", ""))
+                    for row in rows if isinstance(row, dict)
+                }
+                occupied.update(
+                    identity(alias)
+                    for row in rows if isinstance(row, dict)
+                    for alias in (row.get("aliases") or [])
+                )
+                wanted = [normalized["name"], *normalized["aliases"]]
+                if len(rows) >= MAX_PEOPLE_PER_USER:
+                    item["review"]["findings"] = findings + [
+                        "people.add registry is full"]
+                    return item, None
+                if any(identity(value) in occupied for value in wanted):
+                    item["review"]["findings"] = findings + [
+                        "people.add identity already registered"]
+                    return item, None
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                "people.add name=" + normalized["name"][:120]
+                + " aliases=" + str(len(normalized["aliases"]))]
         if tool == "memory.review.resolve":
             # Resolve key+kind+title to exactly one needs_review link
             # now, so the approval payload pins its derivative_id and
