@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import time
+from contextlib import nullcontext
 from typing import Any
 
 MISSED_PROMISE_SNOOZE_OPTIONS = (5, 15, 30, 60)
@@ -389,7 +390,8 @@ class MissedPromiseMixin:
             return self._missed_promise_for_action(user_id, item["id"], current)
 
     def snooze_missed_promise(
-        self, user_id: str, promise_id: str, minutes: int, now: float | None = None
+        self, user_id: str, promise_id: str, minutes: int, now: float | None = None,
+        *, _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         """Defer only the local prompt using the established bounded options."""
         if (
@@ -399,7 +401,8 @@ class MissedPromiseMixin:
             raise MissedPromiseError("choose a bounded snooze option", "invalid_snooze")
         current = self._missed_promise_time(time.time() if now is None else now)
         snoozed_until = current + minutes * 60
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             item = self._missed_promise_for_action(user_id, promise_id, current)
             if item["status"] == "acknowledged":
                 raise MissedPromiseError(
