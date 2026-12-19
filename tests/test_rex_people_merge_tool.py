@@ -32,7 +32,7 @@ def test_people_merge_in_catalog_as_write():
     entry = {i["id"]: i for i in tool_catalog()}["people.merge"]
     assert entry["kind"] == "write"
     assert entry["live"] is False and entry["external_action"] is False
-    assert len(tool_catalog()) == 108
+    assert len(tool_catalog()) == 111
 
 
 def test_people_merge_brain_and_prompt_wiring():
