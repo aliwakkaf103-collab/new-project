@@ -35,7 +35,11 @@ def test_catalog_prompt_and_normalize():
     assert "approval.cancel" not in READ_ONLY_TOOLS
     assert "approval.cancel" in BRAIN_WRITE_TOOLS
     assert "approval.cancel" in SYRIAN_SYSTEM_PROMPT
-    assert "notification.unread, approval.cancel" in SYRIAN_SYSTEM_PROMPT
+    write_line = next(
+        line for line in SYRIAN_SYSTEM_PROMPT.splitlines()
+        if line.startswith("أدوات الكتابة (بدها موافقة):"))
+    assert "approval.cancel" in {
+        name.strip() for name in write_line.split(":", 1)[1].split(",")}
     entry = [t for t in tool_catalog() if t["id"] == "approval.cancel"]
     assert entry and entry[0]["kind"] == "write"
     assert normalize_tool_call("approval.cancel", {"query": "task.delete"}, NOW)
