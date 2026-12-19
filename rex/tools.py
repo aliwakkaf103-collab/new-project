@@ -111,7 +111,7 @@ TOOL_DEFINITIONS = {
     },
     "notification.preferences": {
         "title": "عرض تفضيلات الإشعارات المحلية", "kind": "read",
-        "description": "عرض المنطقة الزمنية وساعات الهدوء المحلية للمستخدم فقط؛ لا إرسال خارجي.",
+        "description": "عرض المنطقة الزمنية وساعات الهدوء المحلية وضوابط كل نوع إشعار (مفعّل/تأخير تجميع/حد تكرار/نافذة) للمستخدم فقط؛ قراءة فقط لا تغيّر شيئًا ولا إرسال خارجي.",
     },
     "conversation.preferences": {
         "title": "عرض تفضيلات سياق المحادثة المحلية", "kind": "read",
@@ -2155,7 +2155,25 @@ def execute_local_tool(
     elif tool == "notification.preferences":
         prefs = store.get_notification_preferences(user_id)
         quiet = store.notification_quiet_status(user_id, now)
+        # Per-type controls (task/brief) live in the store but were
+        # invisible from chat, so "are task notifications on?" could
+        # not be answered. Project only the control fields: the
+        # stored rows also carry user_id/channel_consent internals.
+        types = []
+        for row in store.get_notification_type_preferences(user_id):
+            if not isinstance(row, dict):
+                continue
+            types.append({
+                "kind": str(row.get("kind", ""))[:40],
+                "enabled": bool(row.get("enabled")),
+                "channel": str(row.get("channel", "in_app"))[:40],
+                "digest_after_minutes": row.get("digest_after_minutes"),
+                "frequency_cap": row.get("frequency_cap"),
+                "window_minutes": row.get("window_minutes"),
+                "updated_at": row.get("updated_at"),
+            })
         result = {
+            "types": types,
             "timezone": prefs.get("timezone"),
             "quiet_enabled": bool(prefs.get("quiet_enabled")),
             "quiet_start": prefs.get("quiet_start"),
