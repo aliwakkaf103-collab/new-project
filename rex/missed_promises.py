@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import time
+from contextlib import nullcontext
 from typing import Any
 
 MISSED_PROMISE_SNOOZE_OPTIONS = (5, 15, 30, 60)
@@ -351,11 +352,13 @@ class MissedPromiseMixin:
             )
 
     def acknowledge_missed_promise(
-        self, user_id: str, promise_id: str, now: float | None = None
+        self, user_id: str, promise_id: str, now: float | None = None,
+        *, _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         """Acknowledge only the local prompt, never the underlying commitment."""
         current = self._missed_promise_time(time.time() if now is None else now)
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             item = self._missed_promise_for_action(user_id, promise_id, current)
             if item["status"] != "acknowledged":
                 self._ensure_missed_promise_capacity_locked(

@@ -54,7 +54,7 @@ WRITE_TOOLS = {
     "conversation.preferences.set", "brief.outbox.clear",
     "conversation.clear", "task.delete", "goal.delete",
     "longtask.delete", "notification.read_all", "notification.unsnooze",
-    "notification.unread",
+    "notification.unread", "followup.acknowledge",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -196,6 +196,10 @@ TOOL_DEFINITIONS = {
     "memory.review": {
         "title": "عرض قائمة مراجعة الذاكرة المحلية", "kind": "read",
         "description": "عرض الروابط المحلية المملوكة التي تحتاج مراجعة بعد تصحيح ذاكرة (مفتاح/نوع/عنوان مقصوص/وقت) بحد أقصى محدود ودون معرّفات داخلية؛ قراءة فقط لا تحلّ المراجعة ولا تحذف ولا تلغي شيئًا.",
+    },
+    "followup.acknowledge": {
+        "title": "تأكيد تنبيه وعد فائت محلي", "kind": "write",
+        "description": "تأكيد تنبيه واحد ظاهر لوعد/مهمة فات موعدها (query كما ذكره المستخدم) بموافقة صريحة؛ المراجعة المحلية تثبّت التنبيه الدقيق قبل البطاقة، والمفقود أو الغامض أو المؤكّد/المؤجّل أصلًا يُرفض ظاهرًا، والتأكيد يخفي التنبيه فقط ولا يكمل المهمة ولا يلغيها ولا يرسل شيئًا.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -1284,6 +1288,41 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "key": _string(arguments.get("key"), "key", 120),
             "value": _string(arguments.get("value"), "value", 5000),
         }
+    if tool == "followup.acknowledge":
+        # Proposal form: one query as the user stated it only; the
+        # model must never set promise/occurrence ids or expected_*
+        # metadata. Local review pins the exact visible missed-promise
+        # prompt into the approval payload; that pinned form is
+        # re-validated here at execution.
+        if set(arguments) == {"query", "promise_id", "expected_title",
+                              "expected_due_at"}:
+            due = arguments.get("expected_due_at")
+            if (isinstance(due, bool)
+                    or not isinstance(due, (int, float))
+                    or not math.isfinite(float(due))
+                    or not 0 < float(due) < 4_102_444_800):
+                raise ToolError(
+                    "followup.acknowledge expected_due_at is invalid")
+            result = {
+                "query": _string(arguments.get("query"), "query", 200),
+                "promise_id": _string(arguments.get("promise_id"),
+                                      "promise_id", 200),
+                "expected_title": _string(
+                    arguments.get("expected_title"),
+                    "expected_title", 500),
+                "expected_due_at": float(due),
+            }
+        elif set(arguments) == {"query"}:
+            result = {"query": _string(arguments.get("query"),
+                                       "query", 200)}
+        else:
+            raise ToolError("followup.acknowledge needs only query")
+        if any(any(ord(c) < 32 for c in value)
+               for value in result.values() if isinstance(value, str)):
+            raise ToolError(
+                "followup.acknowledge fields must not contain "
+                "control characters")
+        return result
     if tool == "memory.forget":
         # Only the exact key: no query/fuzzy deletion, no confirm flag
         # from the model -- the approval card is the confirmation.
@@ -3014,6 +3053,42 @@ def execute_local_tool(
             source="user_approved_proposal", confidence=1.0, now=now,
             _manage_transaction=manage_transaction,
         )
+    elif tool == "followup.acknowledge":
+        # Execution only after exact-payload approval and only in the
+        # review-pinned form: the prompt must still be the same
+        # visible (pending) owned missed promise, so a stale or
+        # replayed card fails closed instead of acknowledging a
+        # different, rescheduled, snoozed, or already-acknowledged
+        # prompt. Acknowledgement hides only the local prompt; the
+        # underlying task/reminder is never completed or cancelled.
+        if "promise_id" not in args:
+            raise ToolError(
+                "followup.acknowledge needs review-pinned arguments",
+                "invalid_arguments")
+        rows = store.list_missed_promises(
+            user_id, now, visible_only=True, limit=1000)
+        matches = [row for row in rows
+                   if isinstance(row, dict)
+                   and row.get("id") == args["promise_id"]]
+        if (len(rows) >= 1000 or len(matches) != 1
+                or matches[0].get("status") != "pending"
+                or matches[0].get("title") != args["expected_title"]
+                or float(matches[0].get("due_at") or 0)
+                != args["expected_due_at"]):
+            raise ToolError(
+                "followup.acknowledge target changed since review",
+                "stale")
+        saved = store.acknowledge_missed_promise(
+            user_id, args["promise_id"], now=now,
+            _manage_transaction=manage_transaction,
+        )
+        result = {
+            "title": str(saved.get("title", ""))[:200],
+            "due_at": saved.get("due_at"),
+            "status": saved.get("status"),
+            "acknowledged_at": saved.get("acknowledged_at"),
+            "live": False, "external_delivery": False,
+        }
     elif tool == "memory.forget":
         # Preview first: missing/foreign key fails closed, and the
         # derivative count is reported. confirm=True is safe here

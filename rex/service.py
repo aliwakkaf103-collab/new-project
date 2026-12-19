@@ -435,6 +435,40 @@ class RexService:
                     item["review"]["findings"] = findings + [
                         "memory.forget preview failed"]
                     return item, None
+        if tool == "followup.acknowledge":
+            # Resolve the query to exactly one visible (pending)
+            # owned missed-promise prompt now, so the approval
+            # payload pins its exact id/title/due time and a
+            # missing/ambiguous/acknowledged/snoozed prompt is
+            # rejected visibly instead of becoming a dead card. A
+            # full 1000-item page could hide a duplicate beyond the
+            # cap, so it fails closed too, as does a store failure.
+            try:
+                rows = self.store.list_missed_promises(
+                    user_id, now, visible_only=True, limit=1000)
+            except Exception:
+                item["review"]["findings"] = findings + [
+                    "followup.acknowledge preview failed"]
+                return item, None
+            wanted = normalise_text(normalized["query"])
+            matches = [row for row in rows
+                       if isinstance(row, dict)
+                       and row.get("status") == "pending"
+                       and wanted in normalise_text(
+                           str(row.get("title", "")))]
+            if len(rows) >= 1000 or len(matches) != 1:
+                item["review"]["findings"] = findings + [
+                    "followup.acknowledge needs exactly one visible "
+                    "missed promise matching that query"]
+                return item, None
+            row = matches[0]
+            findings = findings + [
+                "followup.acknowledge title="
+                + str(row.get("title") or "")[:120]
+                + " due_at=" + str(row.get("due_at"))]
+            normalized = {**normalized, "promise_id": row["id"],
+                          "expected_title": row["title"],
+                          "expected_due_at": float(row["due_at"])}
         if tool == "memory.review.resolve":
             # Resolve key+kind+title to exactly one needs_review link
             # now, so the approval payload pins its derivative_id and
