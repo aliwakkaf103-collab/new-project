@@ -494,3 +494,75 @@ def test_reschedule_onto_existing_next_slot_rejected_at_review(tmp_path):
             arguments={"query": "دوا الضغط", "new_due_at": due + 7200.0},
             reason_ar="نقل"), now)
     assert item["status"] == "pending_approval" and card is not None
+
+
+def test_reschedule_fired_recurring_delivers_once_at_chosen_time(tmp_path):
+    # Regression (review round 4): a daily reminder fired Saturday
+    # 09:00 and rescheduled to a free Saturday 11:00 slot reported
+    # success, but the scheduler never delivered the moved
+    # occurrence: its notification turned unread immediately with a
+    # future time and the occurrence stayed pending even after
+    # Sunday's recurrence.  The detached occurrence now delivers
+    # exactly once at the chosen time, series untouched.
+    from datetime import datetime, timezone
+
+    store, owner, _ = _store_with_users(tmp_path)
+    due = datetime(2027, 1, 16, 9, 0, tzinfo=timezone.utc).timestamp()
+    assert datetime.fromtimestamp(due, timezone.utc).weekday() == 5
+    moved_to = due + 7200.0  # Saturday 11:00, a free slot
+    next_slot = due + 86_400.0  # Sunday 09:00
+    now = due + 3600.0
+    task = store.create_task(owner, "دوا الضغط", due, now=due - 3600.0,
+                             recurrence="daily", timezone_name="UTC")
+    # Saturday 09:00 fires; the series pointer advances to Sunday.
+    fired = store.deliver_due(owner, due)
+    assert len(fired["notifications"]) == 1
+    assert store.get_task(owner, task["id"])["due_at"] == next_slot
+    row = _visible(store, owner, now)[0]
+    assert float(row["due_at"]) == due
+    args = {"query": "دوا الضغط", "new_due_at": moved_to,
+            "promise_id": row["id"], "expected_title": row["title"],
+            "expected_due_at": due}
+    out = execute_local_tool(store, owner, "followup.reschedule", args,
+                             now)["result"]
+    assert out["series_preserved"] is True
+    assert out["due_at"] == moved_to
+    # Not unread early, and the series still points at Sunday 09:00.
+    notes = store.list_notifications(owner)
+    assert len(notes) == 1
+    assert notes[0]["status"] == "snoozed"
+    assert notes[0]["due_at"] == moved_to
+    assert store.count_unread_notifications(owner) == 0
+    assert store.get_task(owner, task["id"])["due_at"] == next_slot
+    # Before the chosen time the scheduler delivers nothing for it.
+    early = store.deliver_due(owner, moved_to - 60)
+    assert early["notifications"] == [] and early["claimed"] == []
+    # At the intended actual time it delivers exactly once and the
+    # moved occurrence fires; the series is unchanged.
+    delivered = store.deliver_due(owner, moved_to)
+    assert len(delivered["notifications"]) == 1
+    assert delivered["notifications"][0]["due_at"] == moved_to
+    assert delivered["notifications"][0]["status"] == "unread"
+    occurrences = {
+        float(item["due_at"]): item["status"]
+        for item in store.list_task_occurrences(owner, task["id"])
+    }
+    assert occurrences[moved_to] == "fired"
+    assert occurrences[next_slot] == "pending"
+    assert store.get_task(owner, task["id"])["due_at"] == next_slot
+    again = store.deliver_due(owner, moved_to)
+    assert again["notifications"] == [] and again["claimed"] == []
+    assert len(store.list_notifications(owner)) == 1
+    # Sunday's recurrence then fires normally and advances the
+    # series; the moved occurrence does not stay pending.
+    sunday = store.deliver_due(owner, next_slot)
+    assert len(sunday["claimed"]) == 1
+    assert len(sunday["notifications"]) == 1
+    assert sunday["notifications"][0]["due_at"] == next_slot
+    assert store.get_task(owner, task["id"])["due_at"] == next_slot + 86_400.0
+    occurrences = {
+        float(item["due_at"]): item["status"]
+        for item in store.list_task_occurrences(owner, task["id"])
+    }
+    assert occurrences[moved_to] == "fired"
+    assert occurrences[next_slot] == "fired"

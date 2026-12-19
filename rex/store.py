@@ -2722,6 +2722,22 @@ class Store(
                     )
                     if cursor.rowcount != 1:
                         continue
+                    # A rescheduled occurrence detached from the
+                    # series pointer is delivered through this
+                    # snoozed notification (the task row already
+                    # points at the next series slot), so delivering
+                    # it also fires that occurrence exactly once.
+                    # Ordinary snoozes already fired their occurrence,
+                    # making this a no-op for them.
+                    self.db.execute(
+                        """
+                        UPDATE task_occurrences
+                        SET status='fired',completed_at=?
+                        WHERE task_id=? AND occurrence_key=?
+                          AND status='pending'
+                        """,
+                        (now, row["task_id"], row["occurrence_key"]),
+                    )
                     self.db.execute(
                         """
                         INSERT INTO notification_history(
@@ -3217,6 +3233,17 @@ class Store(
                 self.db.execute(
                     "UPDATE task_metadata SET completed_at=NULL WHERE task_id=?", (task_id,)
                 )
+            # An occurrence detached from the series pointer (it
+            # already fired and the task row advanced to the next
+            # series slot) is invisible to the task-driven scheduler,
+            # so its notification carries the delivery instead: it
+            # stays snoozed until the chosen time rather than turning
+            # unread immediately with a future due time, and
+            # deliver_due fires the occurrence when it delivers that
+            # notification.  The current-pointer occurrence keeps the
+            # existing behaviour because the task row itself moves
+            # and the scheduler claims it at the new time.
+            detached = float(old_due) != float(task["due_at"])
             notes = self.db.execute(
                 """
                 SELECT * FROM notifications
@@ -3224,17 +3251,55 @@ class Store(
                 """,
                 (user_id, task_id, occurrence_key),
             ).fetchall()
-            for note in notes:
-                if note["status"] == "cancelled":
-                    continue
+            # Detached delivery reuses any existing notification row
+            # (the table is unique per occurrence); only a missing
+            # row is created.
+            live_notes = list(notes) if detached else [
+                note for note in notes if note["status"] != "cancelled"
+            ]
+            if detached and not live_notes:
+                notification_id = _new_id()
                 self.db.execute(
                     """
-                    UPDATE notifications
-                    SET due_at=?,status='unread',read_at=NULL,snoozed_until=NULL
-                    WHERE id=? AND user_id=?
+                    INSERT INTO notifications(
+                        id,user_id,task_id,occurrence_key,title,original_due_at,
+                        due_at,status,created_at,read_at,snoozed_until
+                    ) VALUES(?,?,?,?,?,?,?,'snoozed',?,NULL,?)
                     """,
-                    (due_at, note["id"], user_id),
+                    (
+                        notification_id,
+                        user_id,
+                        task_id,
+                        occurrence_key,
+                        task["title"],
+                        float(old_due),
+                        due_at,
+                        now,
+                        due_at,
+                    ),
                 )
+                live_notes = self.db.execute(
+                    "SELECT * FROM notifications WHERE id=?", (notification_id,)
+                ).fetchall()
+            for note in live_notes:
+                if detached:
+                    self.db.execute(
+                        """
+                        UPDATE notifications
+                        SET due_at=?,status='snoozed',read_at=NULL,snoozed_until=?
+                        WHERE id=? AND user_id=?
+                        """,
+                        (due_at, due_at, note["id"], user_id),
+                    )
+                else:
+                    self.db.execute(
+                        """
+                        UPDATE notifications
+                        SET due_at=?,status='unread',read_at=NULL,snoozed_until=NULL
+                        WHERE id=? AND user_id=?
+                        """,
+                        (due_at, note["id"], user_id),
+                    )
                 self.db.execute(
                     """
                     INSERT INTO notification_history(
