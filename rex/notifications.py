@@ -8,6 +8,13 @@ from typing import Any
 NOTIFICATION_KINDS = ("task", "brief")
 MAX_NOTIFICATION_WINDOW_MINUTES = 7 * 24 * 60
 MAX_NOTIFICATION_FREQUENCY_CAP = 1000
+# Brief claims are accounted in the bounded brief outbox ledger
+# (store.MAX_BRIEF_OUTBOX). A brief cap above that bound could never be
+# honoured exactly -- claims beyond the ledger size would be deferred
+# conservatively -- so new brief caps are limited to the ledger size
+# instead of silently behaving as a lower cap. Keep in sync with
+# store.MAX_BRIEF_OUTBOX.
+MAX_BRIEF_FREQUENCY_CAP = 200
 
 
 class NotificationControlError(ValueError):
@@ -83,6 +90,22 @@ class NotificationMixin:
         now = float(time.time() if now is None else now)
         transaction = self.db if _manage_transaction else nullcontext()
         with self.lock, transaction:
+            if kind == "brief" and cap > MAX_BRIEF_FREQUENCY_CAP:
+                # Grandfather an unchanged legacy value (stored before
+                # this bound, or restored from an older backup) so
+                # toggling other controls still works; any change to a
+                # new over-bound cap fails closed with a clear error.
+                existing = self.db.execute(
+                    "SELECT frequency_cap FROM notification_type_preferences"
+                    " WHERE user_id=? AND kind=?",
+                    (user_id, kind),
+                ).fetchone()
+                if existing is None or int(existing[0]) != cap:
+                    raise NotificationControlError(
+                        "brief frequency cap must be at most "
+                        f"{MAX_BRIEF_FREQUENCY_CAP}",
+                        "brief_frequency_cap_too_large",
+                    )
             self.db.execute(
                 """
                 INSERT INTO notification_type_preferences(
@@ -188,5 +211,7 @@ class NotificationMixin:
 
 
 __all__ = [
-    "NOTIFICATION_KINDS", "NotificationControlError", "NotificationMixin",
+    "MAX_BRIEF_FREQUENCY_CAP", "MAX_NOTIFICATION_FREQUENCY_CAP",
+    "MAX_NOTIFICATION_WINDOW_MINUTES", "NOTIFICATION_KINDS",
+    "NotificationControlError", "NotificationMixin",
 ]
