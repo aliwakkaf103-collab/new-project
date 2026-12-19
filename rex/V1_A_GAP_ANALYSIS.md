@@ -2,6 +2,8 @@
 
 This is a working inventory against the uploaded specification, not a claim that the prototype is tier-complete. Live providers, payments, publishing, real account access, and external approvals remain disabled.
 
+> **Historical note (WhatsApp):** By owner decision on 2026-12-18, WhatsApp was removed from the Rex scope entirely. Every WhatsApp section below — the disabled channel/voice preparation batch, the WhatsApp consent binding/validation fixes, and the durable WhatsApp consent preparation — is retained only as a historical record of work that was later deleted (modules, routes, and tests removed). Those sections are superseded and no longer operative: they describe no current surface, no planned activation, and no remaining work. Do not implement, restore, or link WhatsApp from them.
+
 ## Completed batch B1: owner-scoped provenance registry and consent records (additive v7 tables)
 
 Implemented and tested together:
@@ -427,6 +429,8 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 
 ## Completed batch: disabled channel and voice preparation boundaries (WhatsApp, Telegram, voice)
 
+> **Historical / superseded (2026-12-18):** WhatsApp was removed from the Rex scope by owner decision; the WhatsApp parts of this section are a historical record only and are no longer operative. The Telegram and voice parts, where present, are unaffected by this note.
+
 Implemented and tested together:
 
 1. WhatsApp preparation (`rex/whatsapp.py`): a disabled readiness manifest with explicit activation blockers (owner approval, official verification, zero-spend cost review, durable consent store, privacy/support readiness, synthetic-number end-to-end tests), the official-route label, forbidden unofficial-automation list, and plain-Arabic alternative channels; a five-template Arabic registry covering reminder, approval request, task completion, delivery update, and support reply, each with variables, 24-hour expiry, and opt-out wording; deterministic template validation that rejects missing/extra/overlong variables, control and bidi-override characters, and credential-shaped content instead of rendering it; process-local opt-in/opt-out records with synthetic letter-led contact labels (a phone number cannot be recorded), purpose/surface allowlists, and withdrawal propagation that suppresses that contact's queued messages; an explicit 24-hour conversation-window model; and a deterministic delivery simulator whose five states (accepted, read, failed, blocked, template-rejected) stay separate, with consent and window as hard gates.
@@ -450,6 +454,8 @@ Acceptance focus: every probe from the defect review is locked by a regression t
 Evidence: the complete Rex suite passed **251 tests in 36.02s** (245 before this batch plus 6 new); Ruff reported all checks passed; the full repository run reached **1629 passed, 10 skipped, 16 deselected, 0 failed in 122.58s**. This is deterministic local behaviour evidence only: no live model, channel, or external delivery was exercised.
 
 ## Completed batch: WhatsApp consent binding and validation fixes (review defect follow-up)
+
+> **Historical / superseded (2026-12-18):** WhatsApp was removed from the Rex scope by owner decision; the WhatsApp parts of this section are a historical record only and are no longer operative. The Telegram and voice parts, where present, are unaffected by this note.
 
 The independent PR #11 review raised five consent/validation defects plus one minor
 note in the disabled WhatsApp preparation surface; all five are fixed with
@@ -680,6 +686,8 @@ explicitly approved test-bot batch. Instinct coordinates merges; activation
 remains gated on Ali's explicit approval.
 
 ## Completed batch: durable WhatsApp consent preparation (store design, withdrawal evidence, template lifecycle)
+
+> **Historical / superseded (2026-12-18):** WhatsApp was removed from the Rex scope by owner decision; the WhatsApp parts of this section are a historical record only and are no longer operative. The Telegram and voice parts, where present, are unaffected by this note.
 
 Deepens the disabled WhatsApp surface around durable consent — as a **design**,
 **evidence**, and **lifecycle** batch. Simulation only: no table is created, no
