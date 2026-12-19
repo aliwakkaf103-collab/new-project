@@ -180,6 +180,60 @@ def test_execute_recurring_preserves_series(tmp_path, tool):
         assert occurrences[0]["status"] == "pending"
 
 
+def test_reschedule_recurring_occurrence_keeps_next_series_time(tmp_path):
+    # Regression: moving one overdue daily 09:00 occurrence to 11:00
+    # reported series_preserved yet shifted the next daily occurrence
+    # to 11:00.  The next occurrence must keep the series time.
+    from datetime import datetime, timezone
+
+    store, owner, _ = _store_with_users(tmp_path)
+    due = datetime(2027, 1, 15, 9, 0, tzinfo=timezone.utc).timestamp()
+    now = due + 3600.0  # 10:00, the 09:00 occurrence is overdue
+    moved_to = due + 7200.0  # 11:00 the same day
+    task = store.create_task(owner, "دوا الضغط", due, now=due - 3600.0,
+                             recurrence="daily", timezone_name="UTC")
+    row = _visible(store, owner, now)[0]
+    assert float(row["due_at"]) == due
+    args = {"query": "دوا الضغط", "new_due_at": moved_to,
+            "promise_id": row["id"], "expected_title": row["title"],
+            "expected_due_at": due}
+    out = execute_local_tool(store, owner, "followup.reschedule", args,
+                             now)["result"]
+    assert out["series_preserved"] is True
+    assert out["due_at"] == moved_to
+    # The moved occurrence fires at 11:00; the series then advances
+    # to tomorrow 09:00, not tomorrow 11:00.
+    store.deliver_due(owner, moved_to)
+    after = store.get_task(owner, task["id"])
+    assert after["due_at"] == due + 86_400.0
+    occurrences = store.list_task_occurrences(owner, task["id"])
+    assert occurrences[-1]["due_at"] == due + 86_400.0
+    assert occurrences[-1]["status"] == "pending"
+
+
+def test_reschedule_interval_occurrence_keeps_series_phase(tmp_path):
+    # Same guarantee for interval recurrence: the phase anchor left
+    # by the move keeps the next occurrence on the original phase.
+    from datetime import datetime, timezone
+
+    store, owner, _ = _store_with_users(tmp_path)
+    due = datetime(2027, 1, 15, 9, 0, tzinfo=timezone.utc).timestamp()
+    now = due + 3600.0
+    moved_to = due + 7200.0
+    task = store.create_task(owner, "دوا الضغط", due, 1440,
+                             now=due - 3600.0, recurrence="interval",
+                             timezone_name="UTC")
+    row = _visible(store, owner, now)[0]
+    args = {"query": "دوا الضغط", "new_due_at": moved_to,
+            "promise_id": row["id"], "expected_title": row["title"],
+            "expected_due_at": due}
+    out = execute_local_tool(store, owner, "followup.reschedule", args,
+                             now)["result"]
+    assert out["series_preserved"] is True
+    store.deliver_due(owner, moved_to)
+    assert store.get_task(owner, task["id"])["due_at"] == due + 86_400.0
+
+
 @pytest.mark.parametrize("tool", TOOLS)
 def test_execute_bare_stale_replay_fail_closed(tmp_path, tool):
     store, owner, _ = _store_with_users(tmp_path)

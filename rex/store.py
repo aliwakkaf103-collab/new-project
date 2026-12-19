@@ -3111,11 +3111,19 @@ class Store(
                 (due_at, task_id, occurrence_key),
             )
             if float(old_due) == float(task["due_at"]):
-                anchor = (
-                    make_recurrence_anchor(due_at, task["timezone"])
-                    if task["recurrence"] in {"daily", "weekly"}
-                    else None
-                )
+                # Moving one occurrence must not move the series: keep
+                # the original recurrence anchor so the next occurrence
+                # is still generated from the series schedule (a daily
+                # 09:00 occurrence moved to 11:00 leaves tomorrow at
+                # 09:00).  For interval rules the anchor records the
+                # series phase; a legacy row without one anchors at
+                # the occurrence's original due time.
+                if task["recurrence"] in {"daily", "weekly", "interval"}:
+                    anchor = task["recurrence_anchor"] or make_recurrence_anchor(
+                        float(old_due), task["timezone"]
+                    )
+                else:
+                    anchor = None
                 self.db.execute(
                     """
                     UPDATE tasks SET due_at=?,recurrence_anchor=?,status='pending',updated_at=?
@@ -7102,6 +7110,14 @@ class Store(
                     parse_recurrence_anchor(anchor)
                 except ScheduleError as exc:
                     raise StoreError(str(exc)) from exc
+        elif recurrence == "interval" and anchor is not None:
+            # An interval anchor records the series phase left by a
+            # single-occurrence move; keep it so restore does not
+            # silently shift the series to the moved occurrence.
+            try:
+                parse_recurrence_anchor(anchor)
+            except ScheduleError as exc:
+                raise StoreError(str(exc)) from exc
         else:
             anchor = None
         list_name = cls._text(item, "list_name", 80) if item.get("list_name") is not None else "personal"
