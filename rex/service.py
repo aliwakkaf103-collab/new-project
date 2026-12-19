@@ -435,6 +435,30 @@ class RexService:
                     item["review"]["findings"] = findings + [
                         "memory.forget preview failed"]
                     return item, None
+        if tool == "preference.set":
+            # Reject a no-op visibly instead of a dead approval card,
+            # and surface replacement so the card is informed. The
+            # approval itself is the explicit consent to save.
+            try:
+                rows = self.store.list_personal_preferences(user_id)
+            except Exception:
+                rows = []
+            existing = [
+                row for row in rows if isinstance(row, dict)
+                and row.get("category") == normalized["category"]
+                and row.get("key") == normalized["key"]
+            ]
+            if existing and existing[0].get("value") == normalized["value"]:
+                item["review"]["findings"] = findings + [
+                    "preference.set changes nothing; value already saved"]
+                return item, None
+            if existing:
+                findings = findings + [
+                    "preference.set replaces the existing saved value"]
+            elif len(rows) >= 500:
+                item["review"]["findings"] = findings + [
+                    "preference.set storage limit reached"]
+                return item, None
         if tool == "memory.review.resolve":
             # Resolve key+kind+title to exactly one needs_review link
             # now, so the approval payload pins its derivative_id and

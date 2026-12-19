@@ -53,6 +53,7 @@ WRITE_TOOLS = {
     "occurrence.reschedule", "notification.preferences.set",
     "conversation.preferences.set", "brief.outbox.clear",
     "conversation.clear", "task.delete", "goal.delete",
+    "preference.set",
     "longtask.delete", "notification.read_all", "notification.unsnooze",
     "notification.unread",
 }
@@ -196,6 +197,10 @@ TOOL_DEFINITIONS = {
     "memory.review": {
         "title": "عرض قائمة مراجعة الذاكرة المحلية", "kind": "read",
         "description": "عرض الروابط المحلية المملوكة التي تحتاج مراجعة بعد تصحيح ذاكرة (مفتاح/نوع/عنوان مقصوص/وقت) بحد أقصى محدود ودون معرّفات داخلية؛ قراءة فقط لا تحلّ المراجعة ولا تحذف ولا تلغي شيئًا.",
+    },
+    "preference.set": {
+        "title": "حفظ تفضيل شخصي محلي", "kind": "write",
+        "description": "حفظ أو تحديث تفضيل شخصي واحد محليًا (تصنيف/مفتاح/قيمة كما ذكرها المستخدم) بموافقة صريحة هي الموافقة على الحفظ؛ لا معرّفات مستخدم ولا بيانات اتصال ولا إرسال خارجي، والقيمة نفسها المسجلة تُرفض كلا-تغيير.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -1284,6 +1289,21 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "key": _string(arguments.get("key"), "key", 120),
             "value": _string(arguments.get("value"), "value", 5000),
         }
+    if tool == "preference.set":
+        # Only category/key/value as the user stated them: the model
+        # must never set consent/confirmed_at metadata -- the approval
+        # card itself is the explicit consent to save.
+        if set(arguments) != {"category", "key", "value"}:
+            raise ToolError("preference.set needs only category, key and value")
+        result = {
+            "category": _string(arguments.get("category"), "category", 80),
+            "key": _string(arguments.get("key"), "key", 120),
+            "value": _string(arguments.get("value"), "value", 2000),
+        }
+        if any(any(ord(c) < 32 for c in result[field])
+               for field in ("category", "key", "value")):
+            raise ToolError("preference.set fields must not contain control characters")
+        return result
     if tool == "memory.forget":
         # Only the exact key: no query/fuzzy deletion, no confirm flag
         # from the model -- the approval card is the confirmation.
@@ -3014,6 +3034,34 @@ def execute_local_tool(
             source="user_approved_proposal", confidence=1.0, now=now,
             _manage_transaction=manage_transaction,
         )
+    elif tool == "preference.set":
+        # Consent-gated personal preference: execution only happens
+        # after exact-payload approval, and that approval is the
+        # explicit consent recorded with the row. A no-op (same value
+        # already stored) fails closed here too, not only in review,
+        # so a replayed card cannot silently re-confirm.
+        existing = [
+            row for row in store.list_personal_preferences(user_id)
+            if row.get("category") == args["category"]
+            and row.get("key") == args["key"]
+        ]
+        if existing and existing[0].get("value") == args["value"]:
+            raise ToolError(
+                "preference.set changes nothing", "no_change")
+        saved = store.set_personal_preference(
+            user_id, args["category"], args["key"], args["value"],
+            consent=True, confirmed_at=now, now=now,
+            _manage_transaction=manage_transaction,
+        )
+        result = {
+            "category": saved.get("category"), "key": saved.get("key"),
+            "value": str(saved.get("value", ""))[:500],
+            "value_truncated": len(str(saved.get("value", ""))) > 500,
+            "consent": bool(saved.get("consent")),
+            "confirmed_at": saved.get("confirmed_at"),
+            "replaced_existing": bool(existing),
+            "live": False, "external_delivery": False,
+        }
     elif tool == "memory.forget":
         # Preview first: missing/foreign key fails closed, and the
         # derivative count is reported. confirm=True is safe here

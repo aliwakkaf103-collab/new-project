@@ -10,6 +10,7 @@ import math
 import secrets
 import time
 import unicodedata
+from contextlib import nullcontext
 from typing import Any
 
 MAX_PEOPLE_PER_USER = 200
@@ -327,14 +328,15 @@ class ProvenanceMixin:
     def set_personal_preference(
         self, user_id: str, category: str, key: str, value: str,
         consent: bool = False, confirmed_at: float | None = None,
-        now: float | None = None,
+        now: float | None = None, *, _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
         category = _category(category)
         key = _text(key, "preference key", 120)
         value = _text(value, "preference value", 10_000, preserve=True)
         confirmed = _consent(consent, confirmed_at, now)
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             count = self.db.execute(
                 "SELECT COUNT(*) FROM personal_preferences WHERE user_id=?", (user_id,)
             ).fetchone()[0]
