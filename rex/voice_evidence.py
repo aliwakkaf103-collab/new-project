@@ -39,6 +39,21 @@ _TRAIL_FIELDS = {
     "hashes_only", "raw_text_included", "append_only", "audio_processed",
     "persisted", "live",
 }
+# Exactly the fields simulate_transcript emits. Anything else is rejected
+# rather than copied into the purged record: a renamed raw-text field
+# (``note``, ``nested.transcript``) must not survive a proof that certifies
+# zero raw text remains.
+_TRANSCRIPT_FIELDS = {
+    "mode", "source", "simulated", "owner_user_id", "language",
+    "language_verified", "text", "characters", "text_sha256",
+    "audio_processed", "live", "persisted", "retention",
+}
+_RETENTION_BLOCK = {
+    "storage": "none",
+    "persisted": False,
+    "raw_text_in_persistent_audit": False,
+    "durable_copies": 0,
+}
 _ENTRY_FIELDS = {"seq", "before_sha256", "after_sha256", "changed", "source"}
 
 # Synthetic corpus only — six coverage buckets matching the dialect evidence
@@ -248,6 +263,37 @@ def retention_deletion_proof(
         or transcript.get("mode") != "transcript_preparation_only"
     ):
         raise VoicePreparationError("a simulated transcript record is required")
+    unknown = set(transcript) - _TRANSCRIPT_FIELDS
+    if unknown:
+        raise VoicePreparationError(
+            f"unknown transcript fields: {sorted(unknown)}"
+        )
+    missing = (_TRANSCRIPT_FIELDS - {"text"}) - set(transcript)
+    if missing:
+        raise VoicePreparationError(
+            f"missing transcript fields: {sorted(missing)}"
+        )
+    if (
+        transcript.get("source") not in TRANSCRIPT_SOURCES
+        or transcript.get("simulated") is not True
+        or transcript.get("language_verified") is not False
+    ):
+        raise VoicePreparationError(
+            "retention proof requires a simulated transcript record"
+        )
+    retention = transcript.get("retention")
+    if (
+        not isinstance(retention, dict)
+        or set(retention) != set(_RETENTION_BLOCK)
+        or retention.get("storage") != _RETENTION_BLOCK["storage"]
+        or retention.get("persisted") is not False
+        or retention.get("raw_text_in_persistent_audit") is not False
+        or type(retention.get("durable_copies")) is not int
+        or retention.get("durable_copies") != 0
+    ):
+        raise VoicePreparationError(
+            "retention proof requires a zero-copy retention block"
+        )
     transcript_hash = transcript.get("text_sha256")
     if not isinstance(transcript_hash, str) or not _SHA256_PATTERN.match(
         transcript_hash
@@ -268,11 +314,46 @@ def retention_deletion_proof(
         raise VoicePreparationError(
             "retention proof requires a disabled transcript record"
         )
+    # The retained hash must bind to the text being purged; otherwise the
+    # certificate could retain an arbitrary hash while the real text's
+    # hash is lost. simulate_transcript stores the whitespace-normalised
+    # text, so the stored form must already be normalised.
+    characters = transcript.get("characters")
+    if type(characters) is not int or characters <= 0:
+        raise VoicePreparationError(
+            "retention proof requires a valid character count"
+        )
+    text = transcript.get("text")
+    if text is not None:
+        try:
+            text_hash = (
+                hashlib.sha256(text.encode("utf-8")).hexdigest()
+                if isinstance(text, str)
+                else None
+            )
+        except UnicodeEncodeError:
+            text_hash = None
+        if (
+            not isinstance(text, str)
+            or not text
+            or text != " ".join(text.split())
+            or characters != len(text)
+            or text_hash != transcript_hash
+        ):
+            raise VoicePreparationError(
+                "retention proof hash does not match the transcript text"
+            )
     if trail is not None:
         validate_correction_audit_trail(trail)
         if trail.get("owner_user_id") != owner:
             raise VoicePreparationError(
                 "retention proof trail belongs to another owner"
+            )
+        # The trail must correct this transcript, not merely share its
+        # owner: its root is the hash of the text corrections started from.
+        if trail.get("root_sha256") != transcript_hash:
+            raise VoicePreparationError(
+                "retention proof trail does not belong to this transcript"
             )
     raw_before = _count_raw_text_fields(transcript) + (
         _count_raw_text_fields(trail) if trail is not None else 0

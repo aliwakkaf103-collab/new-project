@@ -345,3 +345,26 @@ def test_voice_evidence_rejects_live_or_malformed_claims():
     )
     with pytest.raises(VoicePreparationError):
         retention_deletion_proof(transcript, other_trail)
+    # A renamed raw-text field must not survive into the purged record,
+    # and contradictory simulation/retention claims fail closed.
+    for forged in (
+        {**transcript, "note": transcript["text"]},
+        {**transcript, "simulated": False},
+        {**transcript, "source": "real_stt"},
+        {**transcript, "language_verified": True},
+        {**transcript, "retention": {
+            "storage": "disk", "persisted": True,
+            "raw_text_in_persistent_audit": True, "durable_copies": 5,
+        }},
+        {**transcript, "text_sha256": "0" * 64},
+        {**transcript, "characters": 999},
+    ):
+        with pytest.raises(VoicePreparationError):
+            retention_deletion_proof(forged)
+    # A same-owner trail correcting a different transcript is not bound
+    # to this record and must not enter its certificate.
+    unrelated = build_correction_audit_trail(
+        "نص ثاني مختلف", ["نص ثاني معدّل"], owner_user_id="owner-1", now=NOW,
+    )
+    with pytest.raises(VoicePreparationError):
+        retention_deletion_proof(transcript, unrelated)
