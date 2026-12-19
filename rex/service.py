@@ -435,6 +435,39 @@ class RexService:
                     item["review"]["findings"] = findings + [
                         "memory.forget preview failed"]
                     return item, None
+        if tool == "promise.cancel":
+            # Resolve category+title to exactly one pending owned
+            # promise now, so the approval payload pins its exact id
+            # and a missing/completed/cancelled/ambiguous promise is
+            # rejected visibly instead of becoming a dead card. A
+            # store-read failure fails closed.
+            try:
+                rows = self.store.list_promises(user_id)
+            except Exception:
+                item["review"]["findings"] = findings + [
+                    "promise.cancel preview failed"]
+                return item, None
+            wanted = (normalise_text(normalized["category"]),
+                      normalise_text(normalized["title"]))
+            matches = [row for row in rows
+                       if isinstance(row, dict)
+                       and row.get("status") == "pending"
+                       and (normalise_text(str(row.get("category", ""))),
+                            normalise_text(str(row.get("title", ""))))
+                       == wanted]
+            if len(matches) != 1:
+                item["review"]["findings"] = findings + [
+                    "promise.cancel needs exactly one pending "
+                    "promise with that category and title"]
+                return item, None
+            row = matches[0]
+            findings = findings + [
+                "promise.cancel category="
+                + str(row.get("category") or "")[:80]
+                + " title=" + str(row.get("title") or "")[:120]]
+            normalized = {**normalized, "promise_id": row["id"],
+                          "expected_category": row["category"],
+                          "expected_title": row["title"]}
         if tool == "memory.review.resolve":
             # Resolve key+kind+title to exactly one needs_review link
             # now, so the approval payload pins its derivative_id and
