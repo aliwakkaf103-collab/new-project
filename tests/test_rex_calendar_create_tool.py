@@ -85,6 +85,40 @@ def test_real_sqlite_create_conflict_replay_and_foreign():
     assert len(store.list_calendar_events(u2, now=NOW)["items"]) == 1
 
 
+def test_service_review_rejects_known_conflict_without_card():
+    # Conflict confirmation is never carried, so a proposal already
+    # overlapping a confirmed event can never execute: local review
+    # must reject it visibly instead of issuing a dead approval card.
+    from types import SimpleNamespace
+
+    from rex.service import RexService
+
+    store = Store(":memory:")
+    u1 = store.create_user("cal-create-review", "synthetic-password",
+                           now=NOW)["id"]
+    run(store, dict(ARGS), user=u1)
+    service = RexService.__new__(RexService)
+    service.store = store
+
+    def review(args):
+        return service._review_model_proposal(
+            u1, SimpleNamespace(tool="calendar.create", arguments=args,
+                                reason_ar="إنشاء"), NOW)
+
+    clash, no_card = review({**ARGS, "title": "متعارض",
+                             "start_at": NOW + 5400,
+                             "end_at": NOW + 9000})
+    assert clash["status"] == "rejected_local_review"
+    assert no_card is None
+    assert any("overlaps confirmed event" in f
+               for f in clash["review"]["findings"])
+    ok, card = review({**ARGS, "title": "بعده",
+                       "start_at": NOW + 7200, "end_at": NOW + 10800})
+    assert ok["status"] == "pending_approval"
+    assert card is not None
+    assert any("conflicts=0" in f for f in ok["review"]["findings"])
+
+
 def test_create_is_atomic_with_approval_transaction():
     # Regression: create_calendar_event used to commit on its own
     # (with self.db) even inside execute_approval, so a failure after

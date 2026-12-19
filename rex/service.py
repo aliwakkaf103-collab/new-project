@@ -403,6 +403,42 @@ class RexService:
                 item["review"]["findings"] = [str(exc)[:200]]
                 return item, None
             findings = ["local tool argument validation passed"]
+        if tool == "calendar.create":
+            # Conflict confirmation is never carried by this tool, so
+            # an event already overlapping a confirmed event (or a
+            # calendar already at its per-owner cap) can never
+            # execute: reject visibly now instead of issuing a dead
+            # approval card. A conflict appearing after the card
+            # still fails closed at execution.
+            try:
+                preview = self.store.preview_calendar_event(user_id, {
+                    "title": normalized["title"],
+                    "start_at": normalized["start_at"],
+                    "end_at": normalized["end_at"],
+                    "timezone": normalized["timezone"],
+                    "location": normalized["location"],
+                    "description": normalized["description"],
+                })
+                existing = self.store.list_calendar_events(
+                    user_id, start_at=0, end_at=4102444800,
+                    now=now).get("items") or []
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            if preview.get("has_conflicts"):
+                clash = (preview.get("conflicts") or [{}])[0]
+                item["review"]["findings"] = findings + [
+                    "calendar.create overlaps confirmed event "
+                    f"title={str(clash.get('title'))[:120]}; "
+                    "choose another time"]
+                return item, None
+            if len(existing) >= 500:
+                item["review"]["findings"] = findings + [
+                    "calendar.create calendar event limit reached"]
+                return item, None
+            findings = findings + [
+                f"calendar.create title={normalized['title'][:120]} "
+                f"timezone={normalized['timezone']} conflicts=0"]
         if tool in {"memory.remember", "memory.forget"}:
             # Remember must target a new key and forget an existing
             # one; reject visibly instead of a dead or overwriting
