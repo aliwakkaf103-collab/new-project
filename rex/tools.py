@@ -1095,6 +1095,10 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             else:
                 lo, hi = bounds[base_key]
                 result[key] = _integer(arguments[key], key, lo, hi)
+        # No brief-cap bound here: normalization has no owner, so it
+        # cannot tell an explicitly restated unchanged legacy cap from
+        # a new over-bound one. Owner-scoped local review (service)
+        # makes that distinction and the store enforces it at save.
         return result
     if tool == "conversation.preferences.set":
         # Proposal form: any subset of enabled / max_turns /
