@@ -31,6 +31,10 @@ class RecordingStore:
                    "steps": ["x", "x", "y"]},
         }
         self.removes = []
+        self.attached = {"l1": [{"step_index": 2, "tool": "task.list"}]}
+
+    def list_long_task_tools(self, user_id, task_id):
+        return list(self.attached.get(task_id, []))
 
     def get_long_task(self, user_id, task_id):
         row = self.rows.get(task_id)
@@ -96,6 +100,7 @@ def test_resolver_rejects_completed_missing_ambiguous():
                            ({"longtask_id": "l1"}, "غير موجودة"),
                            ({"longtask_id": "l2"}, "a"),
                            ({"longtask_id": "l3"}, "x"),
+                           ({"longtask_id": "l1"}, "تأمين"),
                            ({"longtask_id": "nope"}, "x")):
         with pytest.raises(ToolError):
             resolve_step_removable_longtask(store, "u1", selector, step)
@@ -138,6 +143,11 @@ def test_real_sqlite_remove_shifts_attached_and_backup(tmp_path):
         uid, "خطة", ["أ", "ب", "ج", "د"], now=NOW)
     tid = task["id"]
     store.attach_long_task_tool(uid, tid, 3, "task.list", {}, now=NOW)
+    # Review-time resolver rejects the attached step visibly, so no
+    # dead approval card is created for a removal that cannot run.
+    with pytest.raises(ToolError):
+        resolve_step_removable_longtask(
+            store, uid, {"longtask_id": tid}, "د")
     with pytest.raises(Exception):
         store.remove_long_task_step(
             uid, tid, 3, "د", now=NOW, expected_total_steps=4)

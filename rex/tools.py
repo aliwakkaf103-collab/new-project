@@ -1907,7 +1907,9 @@ def resolve_step_removable_longtask(
     (index >= current_step) of a not-completed/cancelled owned long
     task with at least two steps; a completed, missing, or
     duplicated match fails closed so review never makes a dead or
-    ambiguous card. Attached-tool refusal stays in the store.
+    ambiguous card. A step carrying an attached tool is also
+    rejected here (the store re-checks under its lock at
+    execution), so review never cards a removal that cannot run.
     """
     row = _resolve_longtask(
         store, user_id, selector,
@@ -1925,6 +1927,15 @@ def resolve_step_removable_longtask(
         raise ToolError(
             "longtask.step_remove step is missing, already run, "
             "or ambiguous", "invalid_state")
+    list_tools = getattr(store, "list_long_task_tools", None)
+    if callable(list_tools):
+        attached = list_tools(user_id, row["id"]) or []
+        if any(isinstance(tool, dict)
+               and tool.get("step_index") == matches[0]
+               for tool in attached):
+            raise ToolError(
+                "longtask.step_remove step carries an attached tool",
+                "invalid_state")
     return row, matches[0]
 
 
