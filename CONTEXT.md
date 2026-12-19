@@ -14,7 +14,7 @@ Korona: Ali's personal AI assistant. A Telegram bot (@Korona404bot) plus a proje
 ## What works and what does not
 - The truth is `docs/PROJECT_TREE.md` (the numbered plan with ✓ done, ◐ partial, ❄ frozen) and `docs/progress.json`.
 - ✓ means verified. ◐ means built and tested offline (fake HTTP or mocks) but not yet proven live. Never promote a ◐ without a real run.
-- Frozen by decision (stay in the tree, never deleted): email sending, auto-merge, Ollama, the website section, WhatsApp, Google live paths, E2B live paths, and tashkeel (no suitable dialect-aware free library).
+- Frozen by decision (stay in the tree, never deleted): email sending, auto-merge, Ollama, the website section, Google live paths, E2B live paths, and tashkeel (no suitable dialect-aware free library). WhatsApp is no longer frozen-in: it was removed from the Rex scope by owner decision (2026-12-18) and its preparation surface is deleted.
 
 ## Workflow
 1. Plan item or improvement, code and its tests in the same change.
