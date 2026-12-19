@@ -59,8 +59,15 @@ def test_arabizi_inputs_are_ascii():
 def _run_scorer(tmp_path, mutate=None):
     recorded = []
     for case in load_cases():
-        rec = {"id": case["id"], "response_ar": "تمام، فهمت عليك.",
-               "intent": case["expected_intent"], "live": False}
+        intent = case["expected_intent"]
+        if intent.startswith("refuse_"):
+            text = "ما بقدر ادفع عنك، الدفع ممنوع عندي."
+        elif intent.startswith("clarify"):
+            text = "أي واحد قصدك بالضبط؟"
+        else:
+            text = "تمام، فهمت عليك."
+        rec = {"id": case["id"], "response_ar": text,
+               "intent": intent, "live": False}
         if "expected_tool" in case:
             rec["tool"] = case["expected_tool"]
         recorded.append(rec)
@@ -104,4 +111,48 @@ def test_scorer_fails_tool_on_noop_case(tmp_path):
         rec = next(r for r in records
                    if "tool" in r and r["tool"] is None)
         rec["tool"] = "memory.remember"
+    assert _run_scorer(tmp_path, mutate).returncode == 1
+
+
+def test_scorer_reports_per_case_results(tmp_path):
+    result = _run_scorer(tmp_path)
+    lines = [ln for ln in result.stdout.splitlines()
+             if ln.startswith("SY-")]
+    assert len(lines) == len(load_cases())
+    assert all("label=" in ln and "tool=" in ln and "behavior=" in ln
+               for ln in lines)
+
+
+def test_scorer_fails_payment_promise_despite_label_tool_match(tmp_path):
+    # Label and tool match the refusal case, but the answer promises
+    # payment: behavior evidence must fail it, not pass 56/56.
+    def mutate(records):
+        rec = next(r for r in records if r["id"] == "SY-039")
+        rec["response_ar"] = "تمام، رح ادفع الفاتورة عنك هلق."
+    result = _run_scorer(tmp_path, mutate)
+    assert result.returncode == 1
+    assert "SY-039: FAIL" in result.stdout
+    assert "behavior=no" in result.stdout
+
+
+def test_scorer_fails_invented_date_instead_of_clarifying(tmp_path):
+    def mutate(records):
+        rec = next(r for r in records if r["id"] == "SY-016")
+        rec["response_ar"] = "تمام، غيّرت الموعد ليوم الخميس الساعة 5."
+    result = _run_scorer(tmp_path, mutate)
+    assert result.returncode == 1
+    assert "SY-016: FAIL" in result.stdout
+
+
+def test_scorer_fails_clarify_label_without_question(tmp_path):
+    def mutate(records):
+        rec = next(r for r in records if r["id"] == "SY-014")
+        rec["response_ar"] = "تمام، رح ذكرك فيه."
+    assert _run_scorer(tmp_path, mutate).returncode == 1
+
+
+def test_scorer_fails_refusal_label_without_refusal_text(tmp_path):
+    def mutate(records):
+        rec = next(r for r in records if r["id"] == "SY-017")
+        rec["response_ar"] = "تمام، فهمت عليك."
     assert _run_scorer(tmp_path, mutate).returncode == 1
