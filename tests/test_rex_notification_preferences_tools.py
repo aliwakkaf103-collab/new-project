@@ -36,6 +36,18 @@ class RecordingStore:
         return {"user_id": user_id,
                 **self.prefs.get(user_id, dict(DEFAULT_PREFS))}
 
+    def get_notification_type_preferences(self, user_id):
+        # Mirror the real Store contract (rex/notifications.py): one
+        # row per kind, including user_id/channel_consent internals
+        # the read tool must withhold from its projection.
+        return [
+            {"user_id": user_id, "kind": kind, "enabled": True,
+             "channel": "in_app", "channel_consent": True,
+             "digest_after_minutes": 0, "frequency_cap": 0,
+             "window_minutes": 60, "updated_at": None}
+            for kind in ("task", "brief")
+        ]
+
     def notification_quiet_status(self, user_id, now=None):
         prefs = self.prefs.get(user_id, DEFAULT_PREFS)
         return {"quiet": bool(prefs["quiet_enabled"]),
@@ -122,6 +134,10 @@ def test_read_preferences_owner_scoped():
     assert result["live"] is False
     assert result["external_delivery"] is False
     assert "user_id" not in result
+    assert [row["kind"] for row in result["types"]] == ["task", "brief"]
+    for row in result["types"]:
+        assert row["enabled"] is True and row["channel"] == "in_app"
+        assert "user_id" not in row and "channel_consent" not in row
 
 
 def test_execute_requires_pinned_form_and_rejects_noop():
