@@ -25,8 +25,8 @@ def test_telegram_preparation_is_disabled_and_has_no_delivery_capability():
     assert "publish" in plan["blocked_capabilities"]
     assert plan["activation_blockers"]
     catalog = channels_catalog()
-    assert len(catalog) == 2
-    assert {item["provider"] for item in catalog} == {"telegram", "whatsapp"}
+    assert len(catalog) == 1
+    assert {item["provider"] for item in catalog} == {"telegram"}
     assert all(item["enabled"] is False and item["live"] is False for item in catalog)
 
 
@@ -52,6 +52,14 @@ def test_channels_api_is_authenticated_and_never_activates_telegram(monkeypatch)
         catalog = client.get("/api/channels").json()
         assert catalog["live"] is False and catalog["external_delivery"] is False
         assert catalog["items"][0]["activation_approved"] is False
+        assert [item["provider"] for item in catalog["items"]] == ["telegram"]
+        # WhatsApp was removed from the Rex scope by owner decision
+        # (2026-12-18): no readiness or simulation surface remains.
+        assert client.get("/api/channels/whatsapp/readiness").status_code == 404
+        # POST to a removed path hits the static mount: 405, never a handler.
+        assert client.post(
+            "/api/channels/whatsapp/simulate", headers=headers, json={}
+        ).status_code in {404, 405}
         # There is deliberately no send/publish endpoint to activate delivery.
         assert client.post("/api/channels/telegram/send", headers=headers, json={}).status_code in {
             404,
