@@ -41,6 +41,7 @@ from .scheduling import (
     RECURRENCE_KINDS,
     ScheduleError,
     get_zone,
+    is_ambiguous_local,
     make_recurrence_anchor,
     next_occurrence,
     parse_recurrence_anchor,
@@ -2721,6 +2722,22 @@ class Store(
                     )
                     if cursor.rowcount != 1:
                         continue
+                    # A rescheduled occurrence detached from the
+                    # series pointer is delivered through this
+                    # snoozed notification (the task row already
+                    # points at the next series slot), so delivering
+                    # it also fires that occurrence exactly once.
+                    # Ordinary snoozes already fired their occurrence,
+                    # making this a no-op for them.
+                    self.db.execute(
+                        """
+                        UPDATE task_occurrences
+                        SET status='fired',completed_at=?
+                        WHERE task_id=? AND occurrence_key=?
+                          AND status='pending'
+                        """,
+                        (now, row["task_id"], row["occurrence_key"]),
+                    )
                     self.db.execute(
                         """
                         INSERT INTO notification_history(
@@ -3072,6 +3089,93 @@ class Store(
                 "series_preserved": task["recurrence"] != "none",
             }
 
+    def _validate_occurrence_reschedule(
+        self, task: dict[str, Any], occurrence: dict[str, Any], due_at: float
+    ) -> None:
+        """Reject moves the single-pointer series model cannot preserve.
+
+        Moving the current occurrence of a recurring series is only
+        series-preserving while the new time stays before the next
+        series slot: at or past that slot the intervening occurrence
+        would silently be dropped when the series advances, so the
+        move is rejected clearly instead of reporting a preserved
+        series.  Interval phase anchors are naive local times, so an
+        anchor inside a fall-back fold is ambiguous (it would restore
+        to the first fold and shift the phase); those moves are
+        rejected until an unambiguous anchor exists.  Detached or
+        one-time occurrences do not move the series pointer.
+        """
+        if task["recurrence"] not in {"daily", "weekly", "interval"}:
+            return
+        if float(occurrence["due_at"]) != float(task["due_at"]):
+            return
+        anchor = task["recurrence_anchor"] or make_recurrence_anchor(
+            float(occurrence["due_at"]), task["timezone"]
+        )
+        if task["recurrence"] == "interval" and is_ambiguous_local(
+            parse_recurrence_anchor(anchor), get_zone(task["timezone"])
+        ):
+            raise TaskError(
+                "rescheduling an interval occurrence anchored in an "
+                "ambiguous local time is not supported yet",
+                "invalid_state",
+            )
+        try:
+            next_slot, _ = next_occurrence(
+                float(occurrence["due_at"]),
+                task["recurrence"],
+                task["timezone"],
+                anchor,
+                int(task["repeat_minutes"]),
+            )
+        except ScheduleError as exc:
+            raise TaskError(str(exc), "invalid_state") from exc
+        if float(due_at) >= float(next_slot):
+            raise TaskError(
+                "moving one occurrence to or past the next series "
+                "occurrence is not supported yet; choose a time "
+                "before the next occurrence",
+                "invalid_state",
+            )
+
+    def _check_occurrence_slot_free(
+        self, task_id: str, occurrence_key: str, due_at: float
+    ) -> None:
+        """Reject a target time another occurrence already occupies.
+
+        Shared by pre-approval review and save so both apply the
+        exact same occupied-slot check: choosing the already
+        existing next recurrence time is rejected at review instead
+        of producing an approval card that fails at save.
+        """
+        conflict = self.db.execute(
+            """
+            SELECT occurrence_key FROM task_occurrences
+            WHERE task_id=? AND due_at=? AND occurrence_key<>? LIMIT 1
+            """,
+            (task_id, float(due_at), occurrence_key),
+        ).fetchone()
+        if conflict is not None:
+            raise TaskError("another occurrence already uses this date", "invalid_state")
+
+    def check_occurrence_reschedule(
+        self, user_id: str, task_id: str, occurrence_key: str, due_at: float
+    ) -> bool:
+        """Pre-approval check mirroring save-time reschedule validation."""
+        if isinstance(due_at, bool) or not isinstance(due_at, (int, float)) \
+                or not math.isfinite(due_at):
+            raise TaskError("invalid occurrence date", "invalid_occurrence")
+        with self.lock:
+            task, occurrence = self._task_occurrence(user_id, task_id, occurrence_key)
+            if occurrence["status"] not in {"pending", "fired"}:
+                raise TaskError(
+                    "only a pending or fired occurrence can be rescheduled",
+                    "invalid_state",
+                )
+            self._check_occurrence_slot_free(task_id, occurrence_key, float(due_at))
+            self._validate_occurrence_reschedule(task, occurrence, float(due_at))
+        return True
+
     def reschedule_occurrence(
         self,
         user_id: str,
@@ -3092,15 +3196,10 @@ class Store(
             task, occurrence = self._task_occurrence(user_id, task_id, occurrence_key)
             if occurrence["status"] not in {"pending", "fired"}:
                 raise TaskError("only a pending or fired occurrence can be rescheduled", "invalid_state")
-            conflict = self.db.execute(
-                """
-                SELECT occurrence_key FROM task_occurrences
-                WHERE task_id=? AND due_at=? AND occurrence_key<>? LIMIT 1
-                """,
-                (task_id, due_at, occurrence_key),
-            ).fetchone()
-            if conflict is not None:
-                raise TaskError("another occurrence already uses this date", "invalid_state")
+            self._check_occurrence_slot_free(task_id, occurrence_key, due_at)
+            # Re-validate at save: unsupported recurring moves fail
+            # closed here even if a stale approval card reaches us.
+            self._validate_occurrence_reschedule(task, occurrence, due_at)
             before = self._task_snapshot(user_id, task_id)
             old_due = occurrence["due_at"]
             self.db.execute(
@@ -3111,11 +3210,19 @@ class Store(
                 (due_at, task_id, occurrence_key),
             )
             if float(old_due) == float(task["due_at"]):
-                anchor = (
-                    make_recurrence_anchor(due_at, task["timezone"])
-                    if task["recurrence"] in {"daily", "weekly"}
-                    else None
-                )
+                # Moving one occurrence must not move the series: keep
+                # the original recurrence anchor so the next occurrence
+                # is still generated from the series schedule (a daily
+                # 09:00 occurrence moved to 11:00 leaves tomorrow at
+                # 09:00).  For interval rules the anchor records the
+                # series phase; a legacy row without one anchors at
+                # the occurrence's original due time.
+                if task["recurrence"] in {"daily", "weekly", "interval"}:
+                    anchor = task["recurrence_anchor"] or make_recurrence_anchor(
+                        float(old_due), task["timezone"]
+                    )
+                else:
+                    anchor = None
                 self.db.execute(
                     """
                     UPDATE tasks SET due_at=?,recurrence_anchor=?,status='pending',updated_at=?
@@ -3126,6 +3233,28 @@ class Store(
                 self.db.execute(
                     "UPDATE task_metadata SET completed_at=NULL WHERE task_id=?", (task_id,)
                 )
+            # An occurrence detached from the series pointer (it
+            # already fired and the task row advanced to the next
+            # series slot) is invisible to the task-driven scheduler,
+            # so its notification carries the delivery instead: it
+            # stays snoozed until the chosen time rather than turning
+            # unread immediately with a future due time, and
+            # deliver_due fires the occurrence when it delivers that
+            # notification.  The same deferral applies to an
+            # already-fired one-time occurrence: its notification
+            # already exists, so leaving it unread would show it
+            # early and suppress delivery at the new time (the
+            # scheduler only delivers a notification it creates).
+            # A not-yet-fired current-pointer occurrence keeps the
+            # existing behaviour because the task row itself moves
+            # and the scheduler claims it at the new time.  An
+            # existing notification row for this occurrence means it
+            # already fired (or a previous reschedule deferred its
+            # delivery and that time passed without the scheduler
+            # running, leaving the occurrence pending again): the
+            # deferral must survive a further reschedule instead of
+            # turning unread early and suppressing final delivery.
+            detached = float(old_due) != float(task["due_at"])
             notes = self.db.execute(
                 """
                 SELECT * FROM notifications
@@ -3133,17 +3262,60 @@ class Store(
                 """,
                 (user_id, task_id, occurrence_key),
             ).fetchall()
-            for note in notes:
-                if note["status"] == "cancelled":
-                    continue
+            defer = (
+                detached
+                or occurrence["status"] == "fired"
+                or any(note["status"] != "cancelled" for note in notes)
+            )
+            # Deferred delivery reuses any existing notification row
+            # (the table is unique per occurrence); only a missing
+            # row is created.
+            live_notes = list(notes) if defer else [
+                note for note in notes if note["status"] != "cancelled"
+            ]
+            if defer and not live_notes:
+                notification_id = _new_id()
                 self.db.execute(
                     """
-                    UPDATE notifications
-                    SET due_at=?,status='unread',read_at=NULL,snoozed_until=NULL
-                    WHERE id=? AND user_id=?
+                    INSERT INTO notifications(
+                        id,user_id,task_id,occurrence_key,title,original_due_at,
+                        due_at,status,created_at,read_at,snoozed_until
+                    ) VALUES(?,?,?,?,?,?,?,'snoozed',?,NULL,?)
                     """,
-                    (due_at, note["id"], user_id),
+                    (
+                        notification_id,
+                        user_id,
+                        task_id,
+                        occurrence_key,
+                        task["title"],
+                        float(old_due),
+                        due_at,
+                        now,
+                        due_at,
+                    ),
                 )
+                live_notes = self.db.execute(
+                    "SELECT * FROM notifications WHERE id=?", (notification_id,)
+                ).fetchall()
+            for note in live_notes:
+                if defer:
+                    self.db.execute(
+                        """
+                        UPDATE notifications
+                        SET due_at=?,status='snoozed',read_at=NULL,snoozed_until=?
+                        WHERE id=? AND user_id=?
+                        """,
+                        (due_at, due_at, note["id"], user_id),
+                    )
+                else:
+                    self.db.execute(
+                        """
+                        UPDATE notifications
+                        SET due_at=?,status='unread',read_at=NULL,snoozed_until=NULL
+                        WHERE id=? AND user_id=?
+                        """,
+                        (due_at, note["id"], user_id),
+                    )
                 self.db.execute(
                     """
                     INSERT INTO notification_history(
@@ -7102,6 +7274,14 @@ class Store(
                     parse_recurrence_anchor(anchor)
                 except ScheduleError as exc:
                     raise StoreError(str(exc)) from exc
+        elif recurrence == "interval" and anchor is not None:
+            # An interval anchor records the series phase left by a
+            # single-occurrence move; keep it so restore does not
+            # silently shift the series to the moved occurrence.
+            try:
+                parse_recurrence_anchor(anchor)
+            except ScheduleError as exc:
+                raise StoreError(str(exc)) from exc
         else:
             anchor = None
         list_name = cls._text(item, "list_name", 80) if item.get("list_name") is not None else "personal"

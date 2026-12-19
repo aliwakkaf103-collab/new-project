@@ -79,11 +79,14 @@ def test_occurrence_completion_reschedule_cancel_and_one_time_undo(tmp_path):
     assert store.list_notifications(auth["id"])[0]["status"] == "read"
 
     next_occurrence = store.list_task_occurrences(auth["id"], task["id"])[-1]
+    # Moving one occurrence stays before the next series slot;
+    # at/past it would drop that occurrence and is rejected.
     moved = store.reschedule_occurrence(
-        auth["id"], task["id"], next_occurrence["occurrence_key"], NOW + 2 * DAY, NOW + 2
+        auth["id"], task["id"], next_occurrence["occurrence_key"],
+        NOW + 2 * DAY - 3600, NOW + 2
     )
-    assert moved["occurrence"]["due_at"] == NOW + 2 * DAY
-    assert moved["task"]["due_at"] == NOW + 2 * DAY
+    assert moved["occurrence"]["due_at"] == NOW + 2 * DAY - 3600
+    assert moved["task"]["due_at"] == NOW + 2 * DAY - 3600
     cancelled = store.cancel_occurrence(
         auth["id"], task["id"], next_occurrence["occurrence_key"], NOW + 3
     )
@@ -164,11 +167,17 @@ def test_fired_occurrence_can_be_rescheduled_after_read(tmp_path):
     )
     assert moved["task"]["status"] == "pending"
     assert moved["occurrence"]["status"] == "pending"
+    # The fired one-time notification is deferred to the new time,
+    # not unread immediately with a future due time; the scheduler
+    # then delivers it exactly once at that time.
     restored_note = store.list_notifications(auth["id"])[0]
-    assert restored_note["status"] == "unread"
+    assert restored_note["status"] == "snoozed"
     assert restored_note["due_at"] == NOW + 100
+    assert store.count_unread_notifications(auth["id"]) == 0
     claimed = store.deliver_due(auth["id"], NOW + 100)
     assert len(claimed["claimed"]) == 1
+    assert len(claimed["notifications"]) == 1
+    assert claimed["notifications"][0]["status"] == "unread"
     assert len(store.list_notifications(auth["id"])) == 1
 
 

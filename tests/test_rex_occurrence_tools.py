@@ -96,6 +96,9 @@ class RecordingStore:
         return self._apply(user_id, task_id, key, "cancelled",
                            now=now, manage=_manage_transaction)
 
+    def check_occurrence_reschedule(self, user_id, task_id, key, due_at):
+        return True
+
     def reschedule_occurrence(self, user_id, task_id, key, due_at,
                               now=None, _manage_transaction=True):
         return self._apply(user_id, task_id, key, due_at=due_at,

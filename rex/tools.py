@@ -68,7 +68,8 @@ WRITE_TOOLS = {
     "people.add", "people.merge", "people.delete", "people.update",
     "promise.add", "promise.complete", "promise.cancel",
     "file.retention.set", "followup.acknowledge", "followup.snooze",
-    "followup.unsnooze",
+    "followup.unsnooze", "followup.complete", "followup.reschedule",
+    "followup.drop",
     "notification.type.set",
 }
 TOOL_DEFINITIONS = {
@@ -243,6 +244,18 @@ TOOL_DEFINITIONS = {
     "followup.acknowledge": {
         "title": "تأكيد تنبيه وعد فائت محلي", "kind": "write",
         "description": "تأكيد تنبيه واحد ظاهر لوعد/مهمة فات موعدها (query كما ذكره المستخدم) بموافقة صريحة؛ المراجعة المحلية تثبّت التنبيه الدقيق قبل البطاقة، والمفقود أو الغامض أو المؤكّد/المؤجّل أصلًا يُرفض ظاهرًا، والتأكيد يخفي التنبيه فقط ولا يكمل المهمة ولا يلغيها ولا يرسل شيئًا.",
+    },
+    "followup.complete": {
+        "title": "إكمال وعد فائت محلي", "kind": "write",
+        "description": "إكمال حدث واحد ظاهر فات موعده (query كما ذكره المستخدم) بموافقة صريحة؛ المراجعة المحلية تثبّت الحدث الدقيق قبل البطاقة، والمفقود أو الغامض أو المؤكّد/المؤجّل أصلًا يُرفض ظاهرًا، والإكمال لهذا الحدث فقط والسلسلة المتكررة بتضل، ولا إرسال خارجي.",
+    },
+    "followup.reschedule": {
+        "title": "إعادة جدولة وعد فائت محلي", "kind": "write",
+        "description": "نقل حدث واحد ظاهر فات موعده لوقت مستقبلي ذكره المستخدم صراحة (query وnew_due_at) بموافقة صريحة؛ المراجعة المحلية تثبّت الحدث الدقيق قبل البطاقة، والمفقود أو الغامض أو المؤكّد/المؤجّل أصلًا يُرفض ظاهرًا، والنقل لهذا الحدث فقط والسلسلة المتكررة بتضل، ولا إرسال خارجي.",
+    },
+    "followup.drop": {
+        "title": "ترك وعد فائت محلي", "kind": "write",
+        "description": "إلغاء حدث واحد ظاهر فات موعده (query كما ذكره المستخدم) بموافقة صريحة؛ المراجعة المحلية تثبّت الحدث الدقيق قبل البطاقة، والمفقود أو الغامض أو المؤكّد/المؤجّل أصلًا يُرفض ظاهرًا، والإلغاء لهذا الحدث فقط والسلسلة المتكررة بتضل وما بينحذف شي، ولا إرسال خارجي.",
     },
     "promise.cancel": {
         "title": "إلغاء وعد شخصي محلي", "kind": "write",
@@ -1924,6 +1937,57 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             raise ToolError(
                 "followup.acknowledge fields must not contain "
                 "control characters")
+        return result
+    if tool in {"followup.complete", "followup.reschedule",
+                "followup.drop"}:
+        # Proposal form: query as the user stated it only (plus, for
+        # reschedule, the explicitly stated future new_due_at); the
+        # model must never set promise/task/occurrence ids or
+        # expected_* metadata. Local review pins the exact visible
+        # missed promise into the approval payload; that pinned form
+        # is re-validated here at execution.
+        proposal = {"query"}
+        if tool == "followup.reschedule":
+            proposal = proposal | {"new_due_at"}
+        pinned = proposal | {"promise_id", "expected_title",
+                             "expected_due_at"}
+        if set(arguments) == pinned:
+            due = arguments.get("expected_due_at")
+            if (isinstance(due, bool)
+                    or not isinstance(due, (int, float))
+                    or not math.isfinite(float(due))
+                    or not 0 < float(due) < 4_102_444_800):
+                raise ToolError(
+                    f"{tool} expected_due_at is invalid")
+            result = {
+                "query": _string(arguments.get("query"), "query", 200),
+                "promise_id": _string(arguments.get("promise_id"),
+                                      "promise_id", 200),
+                "expected_title": _string(
+                    arguments.get("expected_title"),
+                    "expected_title", 500),
+                "expected_due_at": float(due),
+            }
+        elif set(arguments) == proposal:
+            result = {"query": _string(arguments.get("query"),
+                                       "query", 200)}
+        else:
+            raise ToolError(
+                f"{tool} needs only query"
+                + ("+new_due_at"
+                   if tool == "followup.reschedule" else ""))
+        if tool == "followup.reschedule":
+            result["new_due_at"] = _epoch(
+                arguments.get("new_due_at"), "new_due_at", now,
+                future=True)
+            if result.get("expected_due_at") == result["new_due_at"]:
+                raise ToolError(
+                    "followup.reschedule new_due_at is unchanged",
+                    "no_change")
+        if any(any(ord(c) < 32 for c in value)
+               for value in result.values() if isinstance(value, str)):
+            raise ToolError(
+                f"{tool} fields must not contain control characters")
         return result
     if tool == "promise.cancel":
         # Proposal form: category/title as the user stated them only;
@@ -4785,6 +4849,57 @@ def execute_local_tool(
             "due_at": saved.get("due_at"),
             "status": saved.get("status"),
             "acknowledged_at": saved.get("acknowledged_at"),
+            "live": False, "external_delivery": False,
+        }
+    elif tool in {"followup.complete", "followup.reschedule",
+                  "followup.drop"}:
+        # Execution only after exact-payload approval and only in the
+        # review-pinned form: the prompt must still be the same
+        # visible (pending) owned missed promise, so a stale or
+        # replayed card fails closed instead of completing, moving,
+        # or dropping a different, rescheduled, snoozed, or
+        # acknowledged occurrence. The pinned promise id re-resolves
+        # to its task/occurrence internally; exactly that one
+        # occurrence changes (drop = cancel semantics) and a
+        # recurring series is preserved. Atomic with the approval
+        # transaction via _manage_transaction.
+        if "promise_id" not in args:
+            raise ToolError(
+                f"{tool} needs review-pinned arguments",
+                "invalid_arguments")
+        rows = store.list_missed_promises(
+            user_id, now, visible_only=True, limit=1000)
+        matches = [row for row in rows
+                   if isinstance(row, dict)
+                   and row.get("id") == args["promise_id"]]
+        if (len(rows) >= 1000 or len(matches) != 1
+                or matches[0].get("status") != "pending"
+                or matches[0].get("title") != args["expected_title"]
+                or float(matches[0].get("due_at") or 0)
+                != args["expected_due_at"]):
+            raise ToolError(
+                f"{tool} target changed since review", "stale")
+        row = matches[0]
+        if tool == "followup.complete":
+            updated = store.complete_occurrence(
+                user_id, row["task_id"], row["occurrence_key"],
+                now=now, _manage_transaction=manage_transaction)
+        elif tool == "followup.drop":
+            updated = store.cancel_occurrence(
+                user_id, row["task_id"], row["occurrence_key"],
+                now=now, _manage_transaction=manage_transaction)
+        else:
+            updated = store.reschedule_occurrence(
+                user_id, row["task_id"], row["occurrence_key"],
+                args["new_due_at"], now=now,
+                _manage_transaction=manage_transaction)
+        occurrence = updated.get("occurrence") or {}
+        result = {
+            "title": args["expected_title"][:200],
+            "due_at": occurrence.get("due_at",
+                                     args["expected_due_at"]),
+            "status": occurrence.get("status"),
+            "series_preserved": bool(updated.get("series_preserved")),
             "live": False, "external_delivery": False,
         }
     elif tool == "promise.cancel":

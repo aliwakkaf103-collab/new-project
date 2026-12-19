@@ -578,6 +578,59 @@ class RexService:
             normalized = {**normalized, "promise_id": row["id"],
                           "expected_title": row["title"],
                           "expected_due_at": float(row["due_at"])}
+        if tool in {"followup.complete", "followup.reschedule",
+                    "followup.drop"}:
+            # Resolve the query to exactly one visible (pending)
+            # owned missed promise now, so the approval payload pins
+            # its exact id/title/due time and a missing/ambiguous/
+            # acknowledged/snoozed prompt is rejected visibly instead
+            # of becoming a dead card (visible_only, consistent with
+            # the prompt tools). A full 1000-item page could hide a
+            # duplicate beyond the cap, so it fails closed too, as
+            # does a store failure. Review itself mutates nothing.
+            try:
+                rows = self.store.list_missed_promises(
+                    user_id, now, visible_only=True, limit=1000)
+            except Exception:
+                item["review"]["findings"] = findings + [
+                    f"{tool} preview failed"]
+                return item, None
+            wanted = normalise_text(normalized["query"])
+            matches = [row for row in rows
+                       if isinstance(row, dict)
+                       and row.get("status") == "pending"
+                       and wanted in normalise_text(
+                           str(row.get("title", "")))]
+            if len(rows) >= 1000 or len(matches) != 1:
+                item["review"]["findings"] = findings + [
+                    f"{tool} needs exactly one visible "
+                    "missed promise matching that query"]
+                return item, None
+            row = matches[0]
+            if tool == "followup.reschedule" and row.get("task_id") \
+                    and row.get("occurrence_key"):
+                # Reject unsupported recurring moves before an
+                # approval card exists; save re-validates the same
+                # guard, so a stale card still fails closed.
+                try:
+                    self.store.check_occurrence_reschedule(
+                        user_id, row["task_id"], row["occurrence_key"],
+                        float(normalized["new_due_at"]))
+                except Exception as exc:
+                    item["review"]["findings"] = findings + [
+                        f"{tool} rejected: {str(exc)[:200]}"]
+                    return item, None
+            finding = (
+                f"{tool} title="
+                + str(row.get("title") or "")[:120]
+                + " due_at=" + str(row.get("due_at")))
+            if tool == "followup.reschedule":
+                finding += (" new_due_at="
+                            + str(normalized["new_due_at"]))
+            findings = findings + [finding]
+            normalized = {**normalized, "promise_id": row["id"],
+                          "expected_title": row["title"],
+                          "expected_due_at": float(row["due_at"])}
         if tool == "promise.cancel":
             # Resolve category+title to exactly one pending owned
             # promise now, so the approval payload pins its exact id
@@ -1560,6 +1613,16 @@ class RexService:
             except Exception as exc:
                 item["review"]["findings"] = findings + [str(exc)[:200]]
                 return item, None
+            if tool == "occurrence.reschedule":
+                try:
+                    self.store.check_occurrence_reschedule(
+                        user_id, resolved["task"]["id"],
+                        resolved["occurrence"]["occurrence_key"],
+                        float(new_due_at))
+                except Exception as exc:
+                    item["review"]["findings"] = findings + [
+                        f"{tool} rejected: {str(exc)[:200]}"]
+                    return item, None
             findings = findings + [
                 f"{tool} occurrence due_at="
                 f"{resolved['occurrence'].get('due_at')} "

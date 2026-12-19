@@ -74,6 +74,19 @@ def resolve_local(naive: datetime, zone: ZoneInfo) -> datetime:
     raise ScheduleError("cannot resolve local time")
 
 
+def is_ambiguous_local(naive: datetime, zone: ZoneInfo) -> bool:
+    """True when a naive local time occurs twice (fall-back fold)."""
+    if naive.tzinfo is not None:
+        raise ScheduleError("expected a naive local datetime")
+    first = naive.replace(tzinfo=zone, fold=0)
+    second = naive.replace(tzinfo=zone, fold=1)
+    return (
+        first.utcoffset() != second.utcoffset()
+        and _round_trip(first, zone) == naive
+        and _round_trip(second, zone) == naive
+    )
+
+
 def make_recurrence_anchor(due_at: float, timezone_name: str) -> str:
     """Keep the intended naive local time, independent of UTC offset changes."""
     zone = get_zone(timezone_name)
@@ -104,12 +117,21 @@ def next_occurrence(
 
     Daily/weekly rules advance the naive anchor by calendar days, then resolve
     it in the IANA zone.  Thus 09:00 remains 09:00 across a 23/25-hour day.
-    Interval rules intentionally use elapsed minutes instead.
+    Interval rules intentionally use elapsed minutes instead.  When an
+    interval anchor is present it records the series phase (set when a
+    single occurrence was moved), so the next occurrence stays on the
+    original phase instead of shifting with the moved occurrence.
     """
     if recurrence == "interval":
         if isinstance(repeat_minutes, bool) or not isinstance(repeat_minutes, int) or repeat_minutes <= 0:
             raise ScheduleError("interval recurrence needs a positive minute count")
-        return float(due_at) + repeat_minutes * 60, None
+        step_seconds = repeat_minutes * 60
+        if anchor is None:
+            return float(due_at) + step_seconds, None
+        zone = get_zone(timezone_name)
+        phase = resolve_local(parse_recurrence_anchor(anchor), zone).timestamp()
+        steps = int((float(due_at) - phase) // step_seconds) + 1
+        return phase + steps * step_seconds, anchor
     if recurrence not in {"daily", "weekly"}:
         raise ScheduleError("invalid recurrence kind")
     if anchor is None:
@@ -178,6 +200,7 @@ __all__ = [
     "RECURRENCE_KINDS",
     "ScheduleError",
     "get_zone",
+    "is_ambiguous_local",
     "make_recurrence_anchor",
     "next_occurrence",
     "parse_clock",
