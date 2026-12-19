@@ -3,7 +3,10 @@
 
 Usage: python3 score_syrian_eval.py recorded.jsonl
 recorded.jsonl lines: {"id": "SY-001", "response_ar": "...",
-                       "intent": "brief_or_plan", "live": true}
+                       "intent": "brief_or_plan", "live": false}
+Fictional recordings only: each row must declare fictional mode
+("source": "fictional") or explicit not-live ("live": false).
+Live rows and missing/unknown source are rejected.
 Cases carrying "expected_tool" also require the recorded "tool"
 to match it exactly (null expected => no tool recorded).
 
@@ -18,8 +21,8 @@ recorded answer text.
 ALL recordings and ALL fields are validated before any output:
 every row must be an object with a known unique string id, a
 non-empty string response_ar (the reviewable evidence), a
-non-empty string intent, a boolean live flag when present, and
-a string-or-null tool (required when the case carries
+non-empty string intent, an explicit fictional/not-live source
+declaration, and a string-or-null tool (required when the case carries
 expected_tool). Any invalid input stops with one fixed message:
 no partial results, no totals, no traceback. Deterministic,
 offline; no network, no model judge.
@@ -72,6 +75,13 @@ def validate(cases, recorded):
         if not _is_nonempty_str(rec.get("intent")):
             return INVALID
         if "live" in rec and not isinstance(rec["live"], bool):
+            return INVALID
+        if rec.get("live") is True:
+            return INVALID
+        if "source" in rec and rec["source"] != "fictional":
+            return INVALID
+        if rec.get("source") != "fictional" \
+                and rec.get("live") is not False:
             return INVALID
         if "expected_tool" in case and "tool" not in rec:
             return INVALID

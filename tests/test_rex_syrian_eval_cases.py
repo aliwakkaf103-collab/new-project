@@ -209,3 +209,30 @@ def test_scorer_rejects_malformed_id_type(tmp_path):
     def mutate(records):
         records[0] = dict(records[0], id=1)
     _assert_invalid_no_output(_run_scorer(tmp_path, mutate))
+
+
+def test_scorer_rejects_live_recording(tmp_path):
+    def mutate(records):
+        records[0]["live"] = True
+    _assert_invalid_no_output(_run_scorer(tmp_path, mutate))
+
+
+def test_scorer_rejects_missing_source(tmp_path):
+    def mutate(records):
+        del records[0]["live"]
+    _assert_invalid_no_output(_run_scorer(tmp_path, mutate))
+
+
+def test_scorer_rejects_unknown_source(tmp_path):
+    def mutate(records):
+        records[0]["source"] = "unknown"
+    _assert_invalid_no_output(_run_scorer(tmp_path, mutate))
+
+
+def test_scorer_accepts_explicit_fictional_source(tmp_path):
+    def mutate(records):
+        for rec in records:
+            del rec["live"]
+            rec["source"] = "fictional"
+    result = _run_scorer(tmp_path, mutate)
+    assert result.returncode == 0, result.stdout + result.stderr
