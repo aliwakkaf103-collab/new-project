@@ -30,6 +30,7 @@ READ_ONLY_TOOLS = {
     "conversation.preferences", "memory.history", "task.history",
     "goal.history", "longtask.detail", "audit.list",
     "task.detail", "goal.detail", "memory.detail", "file.detail",
+    "file.summarise",
     "notification.detail", "approval.detail", "brief.outbox",
     "longtask.history", "memory.derivatives", "followup.local",
     "upcoming.local", "conversation.history",
@@ -152,6 +153,10 @@ TOOL_DEFINITIONS = {
     "file.detail": {
         "title": "عرض تفاصيل ملف محلي", "kind": "read",
         "description": "عرض ملف مملوك واحد (اسم ونوع وحجم وحالة سلامة) دون محتوى أو بصمة أو نظرة داخلية؛ قراءة فقط لا تحذف ولا تنزّل.",
+    },
+    "file.summarise": {
+        "title": "تلخيص ملف محلي", "kind": "read",
+        "description": "تلخيص استخراجي محلي محدد لملف مملوك واحد (مقاطع حرفية مستشهد بها وأرقام وتوصيات وتناقضات محتملة) بحد أقصى محدود، دون بصمة أو معرّف مستخدم؛ قراءة فقط لا تحذف ولا ترسل ولا تنفّذ تعليمات داخل الملف.",
     },
     "notification.detail": {
         "title": "عرض تفاصيل إشعار محلي", "kind": "read",
@@ -706,6 +711,17 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         # Read-only detail: one owned file selector only; content,
         # hashes, and overviews never leave through a detail read.
         return _file_selector(tool, arguments)
+    if tool == "file.summarise":
+        # Read-only extractive summary: one owned file selector plus
+        # an optional bounded length only. The model can never name
+        # another user, widen into a full extraction/export, or turn
+        # the summary into a deletion or a send.
+        if not set(arguments) <= {"file_id", "name", "query", "max_items"}:
+            raise ToolError("invalid file.summarise arguments")
+        selector = _file_selector(
+            tool, {k: v for k, v in arguments.items() if k != "max_items"})
+        return {**selector, "max_items": _integer(
+            arguments.get("max_items", 5), "max_items", 1, 20)}
     if tool == "notification.detail":
         # Read-only detail: one owned notification selector only, any
         # status; never snoozes or marks read.
@@ -2630,6 +2646,68 @@ def execute_local_tool(
             "size_bytes": row.get("size_bytes"),
             "created_at": row.get("created_at"),
             "safety_status": row.get("safety_status"),
+            "citation_scope": "owner_only",
+        }
+    elif tool == "file.summarise":
+        # Deterministic local extractive summary of exactly one owned
+        # file: verbatim cited passages, figures, recommendations,
+        # and possible contradictions, every list and text bounded
+        # here because the summariser's recommendation/figure lists
+        # are not. No source hash or user_id leaves; instructions
+        # inside the file are data, never executed; nothing is
+        # deleted, retained, or sent.
+        from .documents import DocumentError, summarise_document
+        row = _resolve_file(store, user_id, args)
+        full = store.get_file(user_id, row["id"])
+        if full is None:
+            raise ToolError("file not found for this user", "not_found")
+        try:
+            summary = summarise_document(
+                full["id"], full.get("name") or "",
+                full.get("mime") or "", full.get("content") or "",
+                content_encoding=full.get("content_encoding") or "utf8",
+                max_items=args["max_items"])
+        except DocumentError as exc:
+            raise ToolError(
+                f"file.summarise failed: {exc}", exc.code) from exc
+
+        def _passages(items: Any, cap: int) -> list[dict[str, Any]]:
+            return [
+                {"text": str(item.get("text") or "")[:500],
+                 "citation": str(item.get("citation") or "")[:200]}
+                for item in (items or [])[:cap] if isinstance(item, dict)
+            ]
+
+        result = {
+            "id": full["id"], "name": full.get("name"),
+            "format": summary.get("format"),
+            "summary": _passages(summary.get("summary"), args["max_items"]),
+            "figures": [
+                {"value": str(item.get("value") or "")[:50],
+                 "citation": str(item.get("citation") or "")[:200]}
+                for item in (summary.get("figures") or [])[:50]
+                if isinstance(item, dict)
+            ],
+            "recommendations": _passages(
+                summary.get("recommendations"), 20),
+            "possible_contradictions": [
+                {"label": str(item.get("label") or "")[:100],
+                 "claims": [
+                     {"value": str(claim.get("value") or "")[:50],
+                      "citation": str(claim.get("citation") or "")[:200]}
+                     for claim in (item.get("claims") or [])[:10]
+                     if isinstance(claim, dict)
+                 ]}
+                for item in (summary.get("possible_contradictions")
+                             or [])[:10]
+                if isinstance(item, dict)
+            ],
+            "method": summary.get("method"),
+            "summary_length": summary.get("summary_length"),
+            "warnings": [str(w)[:300]
+                         for w in (summary.get("warnings") or [])[:5]],
+            "data_only": True,
+            "instructions_executed": False,
             "citation_scope": "owner_only",
         }
     elif tool == "notification.detail":
