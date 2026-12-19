@@ -730,7 +730,7 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             query = _string(query, "query", 200)
         limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
         return {"status": status, "query": query, "limit": limit}
-    if tool in {"memory.list", "file.list", "people.list"}:
+    if tool in {"memory.list", "file.list", "people.list", "preference.list"}:
         # Read-only listing: optional query + bounded limit only. The
         # model can never name another user, widen the projection, or
         # pull file contents / memory provenance through a list call.
@@ -1196,6 +1196,10 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "repeat_minutes": repeat,
             "recurrence": recurrence,
             "timezone": timezone_name,
+            "list_name": list_name,
+            "priority": priority,
+            "position": position,
+            "idempotency_key": idempotency_key,
         }
     if tool == "calendar.update":
         # Proposal form is one selector plus at least one stated field
@@ -1380,10 +1384,6 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "timezone": timezone_name,
             "location": location.strip(),
             "description": description.strip(),
-            "list_name": list_name,
-            "priority": priority,
-            "position": position,
-            "idempotency_key": idempotency_key,
         }
     if tool == "reminder.create":
         # Proposal form is exactly {"text"}: the user's reminder sentence
@@ -3510,6 +3510,7 @@ def execute_local_tool(
                 "updated_at": row.get("updated_at"),
             })
         result = {
+            "types": types,
             "timezone": prefs.get("timezone"),
             "quiet_enabled": bool(prefs.get("quiet_enabled")),
             "quiet_start": prefs.get("quiet_start"),
