@@ -10,6 +10,7 @@ import math
 import secrets
 import time
 import unicodedata
+from contextlib import nullcontext
 from typing import Any
 
 MAX_PEOPLE_PER_USER = 200
@@ -386,13 +387,14 @@ class ProvenanceMixin:
 
     def delete_personal_preference(
         self, user_id: str, category: str, key: str, now: float | None = None,
-        *, confirm: bool = False,
+        *, confirm: bool = False, _manage_transaction: bool = True,
     ) -> bool:
         if confirm is not True:
             raise ProvenanceError("confirmed preference deletion required", "confirmation_required")
         now = float(time.time() if now is None else now)
         category, key = _category(category), _text(key, "preference key", 120)
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             cursor = self.db.execute(
                 "DELETE FROM personal_preferences WHERE user_id=? AND category=? AND key=?",
                 (user_id, category, key),

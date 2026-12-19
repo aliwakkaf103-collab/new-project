@@ -453,6 +453,35 @@ class RexService:
                 + normalized["decision"] + " kind=" + row["kind"]
                 + " title=" + str(row.get("title") or "")[:120]]
             normalized = {**normalized, "derivative_id": row["id"]}
+        if tool == "preference.delete":
+            # Pin the currently stored value so the card names exactly
+            # what will be deleted; a missing preference is rejected
+            # visibly instead of becoming a dead card, and a store
+            # failure fails closed rather than issuing a blind card.
+            try:
+                rows = self.store.list_personal_preferences(user_id)
+            except Exception:
+                item["review"]["findings"] = findings + [
+                    "preference.delete preview failed"]
+                return item, None
+            existing = [
+                row for row in rows if isinstance(row, dict)
+                and row.get("category") == normalized["category"]
+                and row.get("key") == normalized["key"]
+            ]
+            if not existing:
+                item["review"]["findings"] = findings + [
+                    "preference.delete preference not found for this user"]
+                return item, None
+            normalized = {
+                **normalized,
+                "expected_value": existing[0].get("value"),
+            }
+            findings = findings + [
+                "preference.delete permanently deletes the saved "
+                "preference " + normalized["category"] + "/"
+                + normalized["key"] + " = "
+                + str(existing[0].get("value") or "")[:120]]
         if tool == "brief.outbox.clear":
             # Pin the exact current ledger size now, so the approval
             # payload names how many records will be cleared and an

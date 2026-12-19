@@ -53,6 +53,7 @@ WRITE_TOOLS = {
     "occurrence.reschedule", "notification.preferences.set",
     "conversation.preferences.set", "brief.outbox.clear",
     "conversation.clear", "task.delete", "goal.delete",
+    "preference.delete",
     "longtask.delete", "notification.read_all", "notification.unsnooze",
     "notification.unread",
 }
@@ -196,6 +197,10 @@ TOOL_DEFINITIONS = {
     "memory.review": {
         "title": "عرض قائمة مراجعة الذاكرة المحلية", "kind": "read",
         "description": "عرض الروابط المحلية المملوكة التي تحتاج مراجعة بعد تصحيح ذاكرة (مفتاح/نوع/عنوان مقصوص/وقت) بحد أقصى محدود ودون معرّفات داخلية؛ قراءة فقط لا تحلّ المراجعة ولا تحذف ولا تلغي شيئًا.",
+    },
+    "preference.delete": {
+        "title": "حذف تفضيل شخصي محلي", "kind": "write",
+        "description": "حذف تفضيل شخصي واحد محفوظ محليًا (تصنيف/مفتاح كما ذكرهما المستخدم) بموافقة صريحة؛ المراجعة المحلية تثبّت القيمة المحفوظة الحالية قبل البطاقة فلا تحذف بطاقة قديمة قيمة أحدث، ولا معرّفات مستخدم ولا إرسال خارجي.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -1284,6 +1289,32 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "key": _string(arguments.get("key"), "key", 120),
             "value": _string(arguments.get("value"), "value", 5000),
         }
+    if tool == "preference.delete":
+        # Proposal form is category+key exactly as the user stated
+        # them: no confirm flag or value from the model -- the
+        # approval card is the confirmation. Local review pins the
+        # currently stored value as expected_value, and that pinned
+        # form is re-validated here at execution.
+        if set(arguments) not in ({"category", "key"},
+                                  {"category", "key", "expected_value"}):
+            raise ToolError(
+                "preference.delete needs only category and key")
+        result = {
+            "category": _string(arguments.get("category"), "category", 80),
+            "key": _string(arguments.get("key"), "key", 120),
+        }
+        if any(any(ord(c) < 32 for c in result[field])
+               for field in ("category", "key")):
+            raise ToolError(
+                "preference.delete fields must not contain control characters")
+        if "expected_value" in arguments:
+            expected = arguments["expected_value"]
+            if not isinstance(expected, str) or not expected \
+                    or len(expected) > 10_000:
+                raise ToolError(
+                    "preference.delete expected_value is invalid")
+            result["expected_value"] = expected
+        return result
     if tool == "memory.forget":
         # Only the exact key: no query/fuzzy deletion, no confirm flag
         # from the model -- the approval card is the confirmation.
@@ -3014,6 +3045,40 @@ def execute_local_tool(
             source="user_approved_proposal", confidence=1.0, now=now,
             _manage_transaction=manage_transaction,
         )
+    elif tool == "preference.delete":
+        # Execution requires the review-pinned form: a bare proposal
+        # never deletes, and a card pinned to an older value fails
+        # closed if the preference changed (or vanished) after the
+        # card instead of deleting the newer value. confirm=True is
+        # safe here because execution only happens after exact-payload
+        # approval, inside the approval transaction.
+        if "expected_value" not in args:
+            raise ToolError(
+                "preference.delete needs review-pinned arguments",
+                "not_reviewed")
+        existing = [
+            row for row in store.list_personal_preferences(user_id)
+            if row.get("category") == args["category"]
+            and row.get("key") == args["key"]
+        ]
+        if not existing:
+            raise ToolError(
+                "preference not found for this user", "not_found")
+        if existing[0].get("value") != args["expected_value"]:
+            raise ToolError(
+                "preference changed since approval", "stale")
+        deleted = store.delete_personal_preference(
+            user_id, args["category"], args["key"], now, confirm=True,
+            _manage_transaction=manage_transaction,
+        )
+        if not deleted:
+            raise ToolError(
+                "preference not found for this user", "not_found")
+        result = {
+            "category": args["category"], "key": args["key"],
+            "deleted": True,
+            "live": False, "external_delivery": False,
+        }
     elif tool == "memory.forget":
         # Preview first: missing/foreign key fails closed, and the
         # derivative count is reported. confirm=True is safe here
