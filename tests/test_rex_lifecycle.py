@@ -79,11 +79,14 @@ def test_occurrence_completion_reschedule_cancel_and_one_time_undo(tmp_path):
     assert store.list_notifications(auth["id"])[0]["status"] == "read"
 
     next_occurrence = store.list_task_occurrences(auth["id"], task["id"])[-1]
+    # Moving one occurrence stays before the next series slot;
+    # at/past it would drop that occurrence and is rejected.
     moved = store.reschedule_occurrence(
-        auth["id"], task["id"], next_occurrence["occurrence_key"], NOW + 2 * DAY, NOW + 2
+        auth["id"], task["id"], next_occurrence["occurrence_key"],
+        NOW + 2 * DAY - 3600, NOW + 2
     )
-    assert moved["occurrence"]["due_at"] == NOW + 2 * DAY
-    assert moved["task"]["due_at"] == NOW + 2 * DAY
+    assert moved["occurrence"]["due_at"] == NOW + 2 * DAY - 3600
+    assert moved["task"]["due_at"] == NOW + 2 * DAY - 3600
     cancelled = store.cancel_occurrence(
         auth["id"], task["id"], next_occurrence["occurrence_key"], NOW + 3
     )

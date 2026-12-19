@@ -156,9 +156,13 @@ def test_execute_recurring_preserves_series(tmp_path, tool):
     store, owner, _ = _store_with_users(tmp_path)
     _seed(store, owner, title="دوا الضغط", recurrence="daily")
     row = _visible(store, owner)[0]
+    args = _pinned(tool, row, query="دوا الضغط")
+    if tool == "followup.reschedule":
+        # Stay before the next daily slot: moving at/past it is
+        # rejected rather than silently dropping that occurrence.
+        args["new_due_at"] = DUE + 7200.0
     out = execute_local_tool(
-        store, owner, tool, _pinned(tool, row, query="دوا الضغط"),
-        NOW + 1)["result"]
+        store, owner, tool, args, NOW + 1)["result"]
     assert out["series_preserved"] is True
     task = store.list_tasks(owner, now=NOW + 2)[0]
     # Series itself stays open and recurring; only the overdue
@@ -176,7 +180,7 @@ def test_execute_recurring_preserves_series(tmp_path, tool):
         assert occurrences[-1]["due_at"] == DUE + 86_400.0
         assert occurrences[-1]["status"] == "pending"
     else:
-        assert occurrences[0]["due_at"] == NEW_DUE
+        assert occurrences[0]["due_at"] == DUE + 7200.0
         assert occurrences[0]["status"] == "pending"
 
 
@@ -343,3 +347,92 @@ def test_service_review_full_page_and_store_error_fail_closed(tool):
     assert item["status"] == "rejected_local_review" and card is None
     item, card = review(StubStore(fail=True))
     assert item["status"] == "rejected_local_review" and card is None
+
+
+def test_reschedule_daily_past_next_slot_rejected_series_intact(tmp_path):
+    # Regression (review round 2): moving a missed Saturday 09:00
+    # daily occurrence to Sunday 11:00 reported series_preserved yet
+    # dropped the Sunday 09:00 occurrence (next became Monday).  The
+    # unsupported move is now rejected before approval and at save,
+    # and the series is left exactly as it was.
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from rex.service import RexService
+    from rex.store import StoreError, TaskError
+
+    store, owner, _ = _store_with_users(tmp_path)
+    due = datetime(2027, 1, 16, 9, 0, tzinfo=timezone.utc).timestamp()
+    assert datetime.fromtimestamp(due, timezone.utc).weekday() == 5
+    now = due + 3600.0
+    moved_to = due + 26 * 3600.0  # Sunday 11:00, past Sunday 09:00
+    task = store.create_task(owner, "دوا الضغط", due, now=due - 3600.0,
+                             recurrence="daily", timezone_name="UTC")
+    row = _visible(store, owner, now)[0]
+    # Rejected at review: no approval card is created.
+    service = RexService.__new__(RexService)
+    service.store = store
+    item, card = service._review_model_proposal(
+        owner, SimpleNamespace(
+            tool="followup.reschedule",
+            arguments={"query": "دوا الضغط", "new_due_at": moved_to},
+            reason_ar="نقل"), now)
+    assert item["status"] == "rejected_local_review" and card is None
+    # Rejected again at save/execution, mutating nothing.
+    args = {"query": "دوا الضغط", "new_due_at": moved_to,
+            "promise_id": row["id"], "expected_title": row["title"],
+            "expected_due_at": due}
+    with pytest.raises(StoreError):
+        execute_local_tool(store, owner, "followup.reschedule", args, now)
+    occurrence = store.list_task_occurrences(owner, task["id"])[0]
+    with pytest.raises(TaskError):
+        store.reschedule_occurrence(
+            owner, task["id"], occurrence["occurrence_key"], moved_to,
+            now=now)
+    after = store.get_task(owner, task["id"])
+    assert after["due_at"] == due and after["status"] == "pending"
+    assert len(_visible(store, owner, now)) == 1
+    # A move before the next slot still works and truly preserves
+    # the series: Sunday 09:00 remains the next occurrence.
+    out = execute_local_tool(
+        store, owner, "followup.reschedule",
+        {**args, "new_due_at": due + 7200.0}, now)["result"]
+    assert out["series_preserved"] is True
+    store.deliver_due(owner, due + 7200.0)
+    assert store.get_task(owner, task["id"])["due_at"] == due + 86_400.0
+
+
+def test_reschedule_interval_ambiguous_fallback_anchor_rejected(tmp_path):
+    # Regression (review round 2): America/New_York fall-back, an
+    # every-90-minutes occurrence at the second 01:30 moved to 02:45
+    # reported series_preserved yet the next occurrence became 03:30
+    # instead of 03:00, because the interval phase anchor is a naive
+    # local time restored to the first 01:30.  The unsupported move
+    # is rejected and the series phase is untouched.
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from rex.store import TaskError
+
+    store, owner, _ = _store_with_users(tmp_path)
+    zone = ZoneInfo("America/New_York")
+    due = datetime(2026, 11, 1, 1, 30, tzinfo=zone, fold=1).timestamp()
+    moved_to = datetime(2026, 11, 1, 2, 45, tzinfo=zone).timestamp()
+    next_slot = datetime(2026, 11, 1, 3, 0, tzinfo=zone).timestamp()
+    assert next_slot - due == 90 * 60
+    task = store.create_task(owner, "دوا الضغط", due, 90,
+                             now=due - 3600.0, recurrence="interval",
+                             timezone_name="America/New_York")
+    occurrence = store.list_task_occurrences(owner, task["id"])[0]
+    with pytest.raises(TaskError):
+        store.check_occurrence_reschedule(
+            owner, task["id"], occurrence["occurrence_key"], moved_to)
+    with pytest.raises(TaskError):
+        store.reschedule_occurrence(
+            owner, task["id"], occurrence["occurrence_key"], moved_to,
+            now=due - 1800.0)
+    after = store.get_task(owner, task["id"])
+    assert after["due_at"] == due and after["status"] == "pending"
+    # The untouched series still advances on phase to 03:00.
+    store.deliver_due(owner, due)
+    assert store.get_task(owner, task["id"])["due_at"] == next_slot

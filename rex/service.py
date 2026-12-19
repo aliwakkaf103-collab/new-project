@@ -607,6 +607,19 @@ class RexService:
                     "missed promise matching that query"]
                 return item, None
             row = matches[0]
+            if tool == "followup.reschedule" and row.get("task_id") \
+                    and row.get("occurrence_key"):
+                # Reject unsupported recurring moves before an
+                # approval card exists; save re-validates the same
+                # guard, so a stale card still fails closed.
+                try:
+                    self.store.check_occurrence_reschedule(
+                        user_id, row["task_id"], row["occurrence_key"],
+                        float(normalized["new_due_at"]))
+                except Exception as exc:
+                    item["review"]["findings"] = findings + [
+                        f"{tool} rejected: {str(exc)[:200]}"]
+                    return item, None
             finding = (
                 f"{tool} title="
                 + str(row.get("title") or "")[:120]
@@ -1600,6 +1613,16 @@ class RexService:
             except Exception as exc:
                 item["review"]["findings"] = findings + [str(exc)[:200]]
                 return item, None
+            if tool == "occurrence.reschedule":
+                try:
+                    self.store.check_occurrence_reschedule(
+                        user_id, resolved["task"]["id"],
+                        resolved["occurrence"]["occurrence_key"],
+                        float(new_due_at))
+                except Exception as exc:
+                    item["review"]["findings"] = findings + [
+                        f"{tool} rejected: {str(exc)[:200]}"]
+                    return item, None
             findings = findings + [
                 f"{tool} occurrence due_at="
                 f"{resolved['occurrence'].get('due_at')} "

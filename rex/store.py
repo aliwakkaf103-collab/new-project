@@ -41,6 +41,7 @@ from .scheduling import (
     RECURRENCE_KINDS,
     ScheduleError,
     get_zone,
+    is_ambiguous_local,
     make_recurrence_anchor,
     next_occurrence,
     parse_recurrence_anchor,
@@ -3072,6 +3073,72 @@ class Store(
                 "series_preserved": task["recurrence"] != "none",
             }
 
+    def _validate_occurrence_reschedule(
+        self, task: dict[str, Any], occurrence: dict[str, Any], due_at: float
+    ) -> None:
+        """Reject moves the single-pointer series model cannot preserve.
+
+        Moving the current occurrence of a recurring series is only
+        series-preserving while the new time stays before the next
+        series slot: at or past that slot the intervening occurrence
+        would silently be dropped when the series advances, so the
+        move is rejected clearly instead of reporting a preserved
+        series.  Interval phase anchors are naive local times, so an
+        anchor inside a fall-back fold is ambiguous (it would restore
+        to the first fold and shift the phase); those moves are
+        rejected until an unambiguous anchor exists.  Detached or
+        one-time occurrences do not move the series pointer.
+        """
+        if task["recurrence"] not in {"daily", "weekly", "interval"}:
+            return
+        if float(occurrence["due_at"]) != float(task["due_at"]):
+            return
+        anchor = task["recurrence_anchor"] or make_recurrence_anchor(
+            float(occurrence["due_at"]), task["timezone"]
+        )
+        if task["recurrence"] == "interval" and is_ambiguous_local(
+            parse_recurrence_anchor(anchor), get_zone(task["timezone"])
+        ):
+            raise TaskError(
+                "rescheduling an interval occurrence anchored in an "
+                "ambiguous local time is not supported yet",
+                "invalid_state",
+            )
+        try:
+            next_slot, _ = next_occurrence(
+                float(occurrence["due_at"]),
+                task["recurrence"],
+                task["timezone"],
+                anchor,
+                int(task["repeat_minutes"]),
+            )
+        except ScheduleError as exc:
+            raise TaskError(str(exc), "invalid_state") from exc
+        if float(due_at) >= float(next_slot):
+            raise TaskError(
+                "moving one occurrence to or past the next series "
+                "occurrence is not supported yet; choose a time "
+                "before the next occurrence",
+                "invalid_state",
+            )
+
+    def check_occurrence_reschedule(
+        self, user_id: str, task_id: str, occurrence_key: str, due_at: float
+    ) -> bool:
+        """Pre-approval check mirroring save-time reschedule validation."""
+        if isinstance(due_at, bool) or not isinstance(due_at, (int, float)) \
+                or not math.isfinite(due_at):
+            raise TaskError("invalid occurrence date", "invalid_occurrence")
+        with self.lock:
+            task, occurrence = self._task_occurrence(user_id, task_id, occurrence_key)
+            if occurrence["status"] not in {"pending", "fired"}:
+                raise TaskError(
+                    "only a pending or fired occurrence can be rescheduled",
+                    "invalid_state",
+                )
+            self._validate_occurrence_reschedule(task, occurrence, float(due_at))
+        return True
+
     def reschedule_occurrence(
         self,
         user_id: str,
@@ -3101,6 +3168,9 @@ class Store(
             ).fetchone()
             if conflict is not None:
                 raise TaskError("another occurrence already uses this date", "invalid_state")
+            # Re-validate at save: unsupported recurring moves fail
+            # closed here even if a stale approval card reaches us.
+            self._validate_occurrence_reschedule(task, occurrence, due_at)
             before = self._task_snapshot(user_id, task_id)
             old_due = occurrence["due_at"]
             self.db.execute(

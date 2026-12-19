@@ -74,6 +74,19 @@ def resolve_local(naive: datetime, zone: ZoneInfo) -> datetime:
     raise ScheduleError("cannot resolve local time")
 
 
+def is_ambiguous_local(naive: datetime, zone: ZoneInfo) -> bool:
+    """True when a naive local time occurs twice (fall-back fold)."""
+    if naive.tzinfo is not None:
+        raise ScheduleError("expected a naive local datetime")
+    first = naive.replace(tzinfo=zone, fold=0)
+    second = naive.replace(tzinfo=zone, fold=1)
+    return (
+        first.utcoffset() != second.utcoffset()
+        and _round_trip(first, zone) == naive
+        and _round_trip(second, zone) == naive
+    )
+
+
 def make_recurrence_anchor(due_at: float, timezone_name: str) -> str:
     """Keep the intended naive local time, independent of UTC offset changes."""
     zone = get_zone(timezone_name)
@@ -187,6 +200,7 @@ __all__ = [
     "RECURRENCE_KINDS",
     "ScheduleError",
     "get_zone",
+    "is_ambiguous_local",
     "make_recurrence_anchor",
     "next_occurrence",
     "parse_clock",
