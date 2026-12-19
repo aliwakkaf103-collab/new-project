@@ -34,6 +34,7 @@ READ_ONLY_TOOLS = {
     "longtask.history", "memory.derivatives", "followup.local",
     "upcoming.local", "conversation.history",
     "conversation.search", "data.summary", "memory.review",
+    "people.list",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -192,6 +193,10 @@ TOOL_DEFINITIONS = {
     "data.summary": {
         "title": "ملخص البيانات المحلية", "kind": "read",
         "description": "عرض عدّادات بيانات المستخدم المملوكة فقط (ذاكرة/مهام/أهداف/ملفات وحجمها/إشعارات/مهام طويلة/موافقات معلّقة/رسائل محفوظة) وحالة التشفير وسلامة التدقيق، دون أي محتوى أو معرّفات؛ قراءة فقط لا تصدّر ولا تحذف شيئًا.",
+    },
+    "people.list": {
+        "title": "عرض الأشخاص المحليين", "kind": "read",
+        "description": "عرض الأشخاص المسجلين محليًا عند المستخدم (اسم وأسماء بديلة) بحد أقصى محدود وبحث اختياري بالاسم أو الاسم البديل، دون معرّفات مستخدم؛ قراءة فقط لا تضيف ولا تدمج ولا تتواصل مع أحد.",
     },
     "memory.review": {
         "title": "عرض قائمة مراجعة الذاكرة المحلية", "kind": "read",
@@ -581,7 +586,7 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             query = _string(query, "query", 200)
         limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
         return {"status": status, "query": query, "limit": limit}
-    if tool in {"memory.list", "file.list"}:
+    if tool in {"memory.list", "file.list", "people.list"}:
         # Read-only listing: optional query + bounded limit only. The
         # model can never name another user, widen the projection, or
         # pull file contents / memory provenance through a list call.
@@ -2366,6 +2371,35 @@ def execute_local_tool(
             ],
             "total": len(rows),
             "truncated": len(rows) > args["limit"],
+            "citation_scope": "owner_only",
+        }
+    elif tool == "people.list":
+        # Owner-scoped registry read: name + aliases only, no user_id,
+        # no contact details (none are stored), and nothing merged,
+        # added, or contacted. Query matches name or alias locally.
+        rows = store.list_people(user_id)
+        if args["query"]:
+            wanted = normalise_text(args["query"])
+            rows = [
+                r for r in rows
+                if wanted in normalise_text(r.get("name", ""))
+                or any(wanted in normalise_text(alias)
+                       for alias in (r.get("aliases") or []))
+            ]
+        result = {
+            "items": [
+                {
+                    "id": r["id"], "name": r["name"],
+                    "aliases": list(r.get("aliases") or [])[:20],
+                    "created_at": r.get("created_at"),
+                    "updated_at": r.get("updated_at"),
+                }
+                for r in rows[:args["limit"]]
+            ],
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
+            "live": False,
+            "external_delivery": False,
             "citation_scope": "owner_only",
         }
     elif tool == "approval.list":
