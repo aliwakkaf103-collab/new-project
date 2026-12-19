@@ -5269,6 +5269,10 @@ class Store(
 
         The outbox is a delivery ledger, not a content archive. Missed schedule
         intervals coalesce into one current brief; quiet hours defer the slot.
+        The brief type controls also apply here, mirroring task reminders: a
+        digest delay holds a due slot in the outbox until ``due_at`` plus the
+        delay, and a frequency cap holds further slots until the oldest claim
+        inside the window ages out. Deferred slots stay pending, never drop.
         """
         from .personal import build_local_brief
 
@@ -5371,8 +5375,40 @@ class Store(
                     """,
                     (user_id,),
                 ).fetchall()
+                control = self.get_notification_type_preference(user_id, "brief")
+                digest_after = int(control["digest_after_minutes"])
+                frequency_cap = int(control["frequency_cap"])
+                window_minutes = int(control["window_minutes"])
+                claimed_times: list[float] = []
+                if frequency_cap > 0:
+                    claimed_times = [
+                        float(entry["claimed_at"])
+                        for entry in self.db.execute(
+                            """
+                            SELECT claimed_at FROM brief_outbox
+                            WHERE user_id=? AND status='claimed' AND claimed_at>?
+                            ORDER BY claimed_at
+                            """,
+                            (user_id, now - window_minutes * 60),
+                        ).fetchall()
+                    ]
                 items: list[dict[str, Any]] = []
+                deferred: list[dict[str, Any]] = []
                 for row in rows:
+                    digest_at = float(row["due_at"]) + digest_after * 60
+                    if digest_after > 0 and now < digest_at:
+                        deferred.append({
+                            "kind": "brief", "id": row["id"], "due_at": row["due_at"],
+                            "deliver_at": digest_at, "reason": "digest",
+                        })
+                        continue
+                    if frequency_cap > 0 and len(claimed_times) >= frequency_cap:
+                        deferred.append({
+                            "kind": "brief", "id": row["id"], "due_at": row["due_at"],
+                            "deliver_at": min(claimed_times) + window_minutes * 60,
+                            "reason": "frequency_cap",
+                        })
+                        continue
                     brief = build_local_brief(self, user_id, now)
                     if len(canonical_json(brief).encode("utf-8")) > MAX_TOOL_RESULT_BYTES:
                         raise StoreError("local brief exceeds the safety bound")
@@ -5389,6 +5425,7 @@ class Store(
                         user_id, "brief.claimed",
                         {"outbox_id": row["id"], "due_at": row["due_at"]}, now,
                     )
+                    claimed_times.append(now)
                     items.append({
                         "id": row["id"], "due_at": row["due_at"],
                         "claimed_at": now, "brief": brief,
@@ -5398,7 +5435,7 @@ class Store(
                 ).fetchone()["next_at"]
                 self.db.commit()
                 return {
-                    "items": items, "deferred": [], "next_at": next_at,
+                    "items": items, "deferred": deferred, "next_at": next_at,
                     "quiet_hours": False, "delivery": "local_outbox",
                     "external_delivery": False, "live": False,
                 }

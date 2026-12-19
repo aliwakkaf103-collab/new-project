@@ -122,3 +122,58 @@ def test_notification_control_api_requires_csrf_and_preserves_flat_items(tmp_pat
         assert inbox.status_code == 200
         assert isinstance(inbox.json()["items"], list)
         assert {group["kind"] for group in inbox.json()["groups"]} == {"task", "brief"}
+
+
+def test_brief_digest_delay_holds_slot_until_due_plus_delay(tmp_path):
+    store = Store(tmp_path / "brief-digest.db")
+    auth = make_user(store, "brief-digest")
+    store.set_brief_schedule(
+        auth["id"], True, interval_minutes=60, next_at=NOW - 1, now=NOW
+    )
+    store.update_notification_type_preference(
+        auth["id"], "brief", True, digest_after_minutes=10, now=NOW + 1
+    )
+    deferred = store.claim_due_briefs(auth["id"], NOW + 2)
+    assert deferred["items"] == []
+    assert deferred["deferred"][0]["reason"] == "digest"
+    assert deferred["deferred"][0]["deliver_at"] == NOW - 1 + 600
+    outbox = store.list_brief_outbox(auth["id"])
+    assert len(outbox) == 1 and outbox[0]["status"] == "pending"
+    # Still held one second before the digest instant; claimed exactly once at it.
+    assert store.claim_due_briefs(auth["id"], NOW + 598)["items"] == []
+    claimed = store.claim_due_briefs(auth["id"], NOW + 599)
+    assert len(claimed["items"]) == 1
+    assert claimed["deferred"] == []
+    assert store.claim_due_briefs(auth["id"], NOW + 600)["items"] == []
+
+
+def test_brief_frequency_cap_holds_until_window_ages_out(tmp_path):
+    store = Store(tmp_path / "brief-frequency.db")
+    auth = make_user(store, "brief-frequency")
+    other = make_user(store, "brief-frequency-other")
+    store.update_notification_type_preference(
+        auth["id"], "brief", True, frequency_cap=1, window_minutes=60, now=NOW
+    )
+    store.set_brief_schedule(
+        auth["id"], True, interval_minutes=60, next_at=NOW - 1, now=NOW
+    )
+    assert len(store.claim_due_briefs(auth["id"], NOW + 2)["items"]) == 1
+    store.set_brief_schedule(
+        auth["id"], True, interval_minutes=60, next_at=NOW + 60, now=NOW + 3
+    )
+    deferred = store.claim_due_briefs(auth["id"], NOW + 61)
+    assert deferred["items"] == []
+    assert deferred["deferred"][0]["reason"] == "frequency_cap"
+    assert deferred["deferred"][0]["deliver_at"] == NOW + 2 + 3600
+    assert [row["status"] for row in store.list_brief_outbox(auth["id"])] == [
+        "pending", "claimed",
+    ]
+    # Another tenant has its own controls and is not capped by this claim.
+    store.set_brief_schedule(
+        other["id"], True, interval_minutes=60, next_at=NOW - 1, now=NOW
+    )
+    assert len(store.claim_due_briefs(other["id"], NOW + 61)["items"]) == 1
+    # Once the oldest claim ages out of the window the held slot claims once.
+    claimed = store.claim_due_briefs(auth["id"], NOW + 2 + 3600)
+    assert len(claimed["items"]) == 1
+    assert store.claim_due_briefs(auth["id"], NOW + 3 + 3600)["items"] == []
