@@ -32,7 +32,7 @@ READ_ONLY_TOOLS = {
     "task.detail", "goal.detail", "memory.detail", "file.detail",
     "notification.detail", "approval.detail", "brief.outbox",
     "longtask.history", "memory.derivatives", "followup.local",
-    "upcoming.local", "conversation.history",
+    "upcoming.local", "calendar.detail", "conversation.history",
     "conversation.search", "data.summary", "memory.review",
 }
 WRITE_TOOLS = {
@@ -180,6 +180,10 @@ TOOL_DEFINITIONS = {
     "upcoming.local": {
         "title": "عرض القادم المحلي", "kind": "read",
         "description": "عرض المهام والتذكيرات المحلية المملوكة القادمة وأهداف نشطة موعدها ضمن نافذة أيام محدودة (عنوان وحالة وموعد) دون معرّفات داخلية؛ قراءة فقط لا تنفّذ ولا ترسل شيئًا.",
+    },
+    "calendar.detail": {
+        "title": "عرض تفاصيل حدث تقويم محلي", "kind": "read",
+        "description": "عرض حدث تقويم محلي مملوك واحد بأي حالة (عنوان ووصف ومكان مقصوصان وبداية/نهاية ومنطقة زمنية) دون معرّف مستخدم؛ قراءة فقط لا تنشئ ولا تعدّل ولا تلغي حدثًا ولا مزامنة خارجية.",
     },
     "conversation.history": {
         "title": "عرض تاريخ المحادثة المحفوظ", "kind": "read",
@@ -531,6 +535,23 @@ def _approval_selector(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
     raise ToolError(f"{tool} needs exactly one of approval_id, query")
 
 
+def _calendar_selector(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one selector: known event_id, or title/query as said.
+
+    Same discipline as the other selectors: never an invented id; the
+    title as the user said it resolves locally to one owned event.
+    """
+    keys = set(arguments)
+    if keys == {"event_id"}:
+        return {"event_id": _string(
+            arguments.get("event_id"), "event_id", 180)}
+    if keys == {"title"}:
+        return {"title": _string(arguments.get("title"), "title", 500)}
+    if keys == {"query"}:
+        return {"query": _string(arguments.get("query"), "query", 500)}
+    raise ToolError(f"{tool} needs exactly one of event_id, title, query")
+
+
 def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
     if not isinstance(arguments, dict):
         raise ToolError("tool arguments must be an object")
@@ -669,6 +690,11 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
     if tool == "goal.detail":
         # Read-only detail: one owned goal selector only, any status.
         return _goal_selector(tool, arguments)
+    if tool == "calendar.detail":
+        # Read-only detail: one owned calendar-event selector only,
+        # any status. The model can never name another user, a
+        # provider, or turn a detail read into an edit/cancellation.
+        return _calendar_selector(tool, arguments)
     if tool == "memory.detail":
         # Read-only detail: exact owned key only. The model can never
         # name another user or turn a detail read into a correction.
@@ -2048,6 +2074,38 @@ def resolve_memory_review_item(store, user_id, args):
     return matches[0]
 
 
+def _resolve_calendar_event(store: Store, user_id: str,
+                            selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one owned calendar event, any status.
+
+    Missing, foreign, or ambiguous (zero or several title matches)
+    selectors raise instead of guessing.
+    """
+    event_id = selector.get("event_id")
+    if event_id:
+        row = store.get_calendar_event(user_id, event_id)
+        if row is None:
+            raise ToolError("calendar event not found for this user",
+                            "not_found")
+        return row
+    wanted = normalise_text(selector.get("title")
+                            or selector.get("query") or "")
+    if not wanted:
+        raise ToolError("calendar selector is empty")
+    rows = store.owned_calendar_events(user_id)
+    exact = [r for r in rows
+             if normalise_text(r.get("title", "")) == wanted]
+    matches = exact or [
+        r for r in rows if wanted in normalise_text(r.get("title", ""))
+    ]
+    if len(matches) != 1:
+        raise ToolError(
+            f"calendar selector matched {len(matches)} owned events",
+            "ambiguous_event" if matches else "not_found",
+        )
+    return matches[0]
+
+
 def execute_local_tool(
     store: Store,
     user_id: str,
@@ -2765,6 +2823,38 @@ def execute_local_tool(
             "truncated": (len(tasks) > args["limit"]
                           or len(reminders) > args["limit"]
                           or len(goals) > args["limit"]),
+            "live": False,
+            "external_delivery": False,
+            "citation_scope": "owner_only",
+        }
+    elif tool == "calendar.detail":
+        # Owner-scoped projection, any status: description/location
+        # truncated, no user_id; local calendar only, no provider
+        # sync, invite, or delivery, and nothing is mutated.
+        row = _resolve_calendar_event(store, user_id, args)
+        description = row.get("description")
+        location = row.get("location")
+        result = {
+            "id": row["id"], "title": row["title"],
+            "description": (description[:2000]
+                            if isinstance(description, str) else None),
+            "description_truncated": isinstance(description, str)
+                                     and len(description) > 2000,
+            "location": (location[:500]
+                         if isinstance(location, str) and location
+                         else None),
+            "location_truncated": isinstance(location, str)
+                                  and len(location) > 500,
+            "start_at": row.get("start_at"),
+            "end_at": row.get("end_at"),
+            "start_local": row.get("start_local"),
+            "end_local": row.get("end_local"),
+            "timezone": row.get("timezone"),
+            "status": row.get("status"),
+            "buffer_before_minutes": row.get("buffer_before_minutes"),
+            "buffer_after_minutes": row.get("buffer_after_minutes"),
+            "created_at": row.get("created_at"),
+            "updated_at": row.get("updated_at"),
             "live": False,
             "external_delivery": False,
             "citation_scope": "owner_only",

@@ -359,6 +359,22 @@ class CalendarMixin:
             "start_at": range_start, "end_at": range_end,
         }
 
+    def owned_calendar_events(self, user_id: str) -> list[dict[str, Any]]:
+        """All owned events, any status, bounded by the per-owner cap.
+
+        One extra row beyond the cap is never materialized into a
+        response; legacy over-cap data is truncated to the cap.
+        """
+        with self.lock:
+            rows = self.db.execute(
+                """
+                SELECT * FROM calendar_events
+                WHERE user_id=? ORDER BY start_at,id LIMIT ?
+                """,
+                (user_id, MAX_CALENDAR_EVENTS_PER_USER),
+            ).fetchall()
+            return [self._event_dict(row) for row in rows]
+
     def calendar_conflict_report(
         self, user_id: str, limit: int = MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
     ) -> dict[str, Any]:
