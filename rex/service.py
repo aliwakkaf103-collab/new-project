@@ -435,6 +435,43 @@ class RexService:
                     item["review"]["findings"] = findings + [
                         "memory.forget preview failed"]
                     return item, None
+        if tool == "followup.unsnooze":
+            # Resolve the query to exactly one snoozed owned
+            # missed-promise prompt now, so the approval payload
+            # pins its exact id/title/due/snoozed_until and a
+            # missing/ambiguous/pending/acknowledged prompt is
+            # rejected visibly instead of becoming a dead card. A
+            # full 1000-item page could hide a duplicate beyond the
+            # cap, so it fails closed too, as does a store failure.
+            try:
+                rows = self.store.list_missed_promises(
+                    user_id, now, limit=1000)
+            except Exception:
+                item["review"]["findings"] = findings + [
+                    "followup.unsnooze preview failed"]
+                return item, None
+            wanted = normalise_text(normalized["query"])
+            matches = [row for row in rows
+                       if isinstance(row, dict)
+                       and row.get("status") == "snoozed"
+                       and wanted in normalise_text(
+                           str(row.get("title", "")))]
+            if len(rows) >= 1000 or len(matches) != 1:
+                item["review"]["findings"] = findings + [
+                    "followup.unsnooze needs exactly one snoozed "
+                    "missed promise matching that query"]
+                return item, None
+            row = matches[0]
+            findings = findings + [
+                "followup.unsnooze title="
+                + str(row.get("title") or "")[:120]
+                + " due_at=" + str(row.get("due_at"))
+                + " snoozed_until=" + str(row.get("snoozed_until"))]
+            normalized = {**normalized, "promise_id": row["id"],
+                          "expected_title": row["title"],
+                          "expected_due_at": float(row["due_at"]),
+                          "expected_snoozed_until":
+                              float(row["snoozed_until"])}
         if tool == "memory.review.resolve":
             # Resolve key+kind+title to exactly one needs_review link
             # now, so the approval payload pins its derivative_id and

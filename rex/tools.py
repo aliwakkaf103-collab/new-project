@@ -54,7 +54,7 @@ WRITE_TOOLS = {
     "conversation.preferences.set", "brief.outbox.clear",
     "conversation.clear", "task.delete", "goal.delete",
     "longtask.delete", "notification.read_all", "notification.unsnooze",
-    "notification.unread",
+    "notification.unread", "followup.unsnooze",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -196,6 +196,10 @@ TOOL_DEFINITIONS = {
     "memory.review": {
         "title": "عرض قائمة مراجعة الذاكرة المحلية", "kind": "read",
         "description": "عرض الروابط المحلية المملوكة التي تحتاج مراجعة بعد تصحيح ذاكرة (مفتاح/نوع/عنوان مقصوص/وقت) بحد أقصى محدود ودون معرّفات داخلية؛ قراءة فقط لا تحلّ المراجعة ولا تحذف ولا تلغي شيئًا.",
+    },
+    "followup.unsnooze": {
+        "title": "إلغاء تأجيل تنبيه وعد فائت محلي", "kind": "write",
+        "description": "إرجاع تنبيه واحد مؤجّل لوعد/مهمة فات موعدها للظهور فورًا (query كما ذكره المستخدم) بموافقة صريحة؛ المراجعة المحلية تثبّت التنبيه الدقيق ووقت انتهاء تأجيله قبل البطاقة، والمفقود أو الغامض أو الظاهر/المؤكّد أصلًا يُرفض ظاهرًا، وإلغاء التأجيل يُظهر التنبيه المحلي فقط ولا يكمل المهمة ولا يلغيها ولا يعيد جدولتها ولا يرسل شيئًا.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -1284,6 +1288,42 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "key": _string(arguments.get("key"), "key", 120),
             "value": _string(arguments.get("value"), "value", 5000),
         }
+    if tool == "followup.unsnooze":
+        # Proposal form: query as the user stated it only; the model
+        # must never set promise/occurrence ids or expected_*
+        # metadata. Local review pins the exact snoozed
+        # missed-promise prompt (incl. its snoozed_until) into the
+        # approval payload; that pinned form is re-validated here.
+        if set(arguments) == {"query", "promise_id", "expected_title",
+                              "expected_due_at",
+                              "expected_snoozed_until"}:
+            result = {"query": _string(arguments.get("query"),
+                                       "query", 200)}
+            for field, limit in (("promise_id", 200),
+                                 ("expected_title", 500)):
+                result[field] = _string(arguments.get(field), field,
+                                        limit)
+            for field in ("expected_due_at",
+                          "expected_snoozed_until"):
+                value = arguments.get(field)
+                if (isinstance(value, bool)
+                        or not isinstance(value, (int, float))
+                        or not math.isfinite(float(value))
+                        or not 0 < float(value) < 4_102_444_800):
+                    raise ToolError(
+                        f"followup.unsnooze {field} is invalid")
+                result[field] = float(value)
+        elif set(arguments) == {"query"}:
+            result = {"query": _string(arguments.get("query"),
+                                       "query", 200)}
+        else:
+            raise ToolError("followup.unsnooze needs only query")
+        if any(any(ord(c) < 32 for c in value)
+               for value in result.values() if isinstance(value, str)):
+            raise ToolError(
+                "followup.unsnooze fields must not contain "
+                "control characters")
+        return result
     if tool == "memory.forget":
         # Only the exact key: no query/fuzzy deletion, no confirm flag
         # from the model -- the approval card is the confirmation.
@@ -3014,6 +3054,44 @@ def execute_local_tool(
             source="user_approved_proposal", confidence=1.0, now=now,
             _manage_transaction=manage_transaction,
         )
+    elif tool == "followup.unsnooze":
+        # Execution only after exact-payload approval and only in
+        # the review-pinned form: the prompt must still be the
+        # same snoozed owned missed promise with the same
+        # snoozed_until, so a stale or replayed card fails closed
+        # instead of resurrecting a pending/acknowledged prompt or
+        # cancelling a newer snooze. Unsnoozing only re-shows the
+        # local prompt; the task/reminder is never completed,
+        # cancelled, or rescheduled.
+        if "promise_id" not in args:
+            raise ToolError(
+                "followup.unsnooze needs review-pinned arguments",
+                "invalid_arguments")
+        rows = store.list_missed_promises(user_id, now, limit=1000)
+        matches = [row for row in rows
+                   if isinstance(row, dict)
+                   and row.get("id") == args["promise_id"]]
+        if (len(rows) >= 1000 or len(matches) != 1
+                or matches[0].get("status") != "snoozed"
+                or matches[0].get("title") != args["expected_title"]
+                or float(matches[0].get("due_at") or 0)
+                != args["expected_due_at"]
+                or float(matches[0].get("snoozed_until") or 0)
+                != args["expected_snoozed_until"]):
+            raise ToolError(
+                "followup.unsnooze target changed since review",
+                "stale")
+        saved = store.unsnooze_missed_promise(
+            user_id, args["promise_id"], now=now,
+            _manage_transaction=manage_transaction,
+        )
+        result = {
+            "title": str(saved.get("title", ""))[:200],
+            "due_at": saved.get("due_at"),
+            "status": saved.get("status"),
+            "snoozed_until": saved.get("snoozed_until"),
+            "live": False, "external_delivery": False,
+        }
     elif tool == "memory.forget":
         # Preview first: missing/foreign key fails closed, and the
         # derivative count is reported. confirm=True is safe here

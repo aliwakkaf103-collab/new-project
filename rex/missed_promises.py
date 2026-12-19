@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import time
+from contextlib import nullcontext
 from typing import Any
 
 MISSED_PROMISE_SNOOZE_OPTIONS = (5, 15, 30, 60)
@@ -430,6 +431,44 @@ class MissedPromiseMixin:
                 {
                     "promise_id": item["id"], "task_id": item["task_id"],
                     "occurrence_key": item["occurrence_key"], "minutes": minutes,
+                },
+                current,
+            )
+            return self._missed_promise_for_action(user_id, item["id"], current)
+
+    def unsnooze_missed_promise(
+        self, user_id: str, promise_id: str, now: float | None = None,
+        *, _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        """Return a snoozed local prompt to visible, nothing else.
+
+        Only a currently snoozed prompt may be unsnoozed: a pending
+        or acknowledged prompt fails closed instead of being
+        silently resurrected, and the underlying task/reminder is
+        never completed, cancelled, or rescheduled.
+        """
+        current = self._missed_promise_time(time.time() if now is None else now)
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            item = self._missed_promise_for_action(user_id, promise_id, current)
+            if item["status"] != "snoozed":
+                raise MissedPromiseError(
+                    "missed promise is not snoozed", "invalid_state"
+                )
+            self.db.execute(
+                """
+                DELETE FROM missed_promise_states
+                WHERE user_id=? AND occurrence_key=?
+                  AND acknowledged_at IS NULL AND snoozed_until>?
+                """,
+                (user_id, item["occurrence_key"], current),
+            )
+            self._audit_locked(
+                user_id,
+                "missed_promise.unsnoozed",
+                {
+                    "promise_id": item["id"], "task_id": item["task_id"],
+                    "occurrence_key": item["occurrence_key"],
                 },
                 current,
             )
