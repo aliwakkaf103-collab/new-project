@@ -4635,6 +4635,40 @@ class Store(
             ).fetchone()
         return self._approval_dict(updated)
 
+    def reject_approval(
+        self, user_id: str, approval_id: str, now: float | None = None,
+        *, _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        """Reject one owned pending approval so it can never execute.
+
+        The owner declining a card is a first-class outcome, not just
+        expiry: status becomes 'rejected', an audit event records it,
+        and approve/execute afterwards fail closed on the status.
+        _manage_transaction=False lets an approval executor reject a
+        different card inside its own approval transaction.
+        """
+        now = time.time() if now is None else now
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            row = self.db.execute(
+                "SELECT * FROM approvals WHERE id=? AND user_id=?", (approval_id, user_id)
+            ).fetchone()
+            if row is None:
+                raise ApprovalError("approval not found", "not_found")
+            if row["status"] != "pending":
+                raise ApprovalError("approval is not pending", "invalid_state")
+            if row["expires_at"] <= now:
+                raise ApprovalError("approval expired", "expired")
+            self.db.execute(
+                "UPDATE approvals SET status='rejected' WHERE id=? AND user_id=?",
+                (approval_id, user_id),
+            )
+            self._audit_locked(user_id, "approval.rejected", {"approval_id": approval_id}, now)
+            updated = self.db.execute(
+                "SELECT * FROM approvals WHERE id=? AND user_id=?", (approval_id, user_id)
+            ).fetchone()
+        return self._approval_dict(updated)
+
     def execute_approval(
         self, user_id: str, approval_id: str, payload: dict[str, Any], now: float | None = None,
         executor: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
@@ -7329,7 +7363,7 @@ class Store(
         if not isinstance(item, dict) or not isinstance(item.get("payload"), dict):
             raise StoreError("invalid approval backup")
         status = item.get("status")
-        if status not in {"pending", "approved", "used", "expired", "invalidated"}:
+        if status not in {"pending", "approved", "used", "expired", "invalidated", "rejected"}:
             raise StoreError("invalid approval status")
         payload_hash = sha256(canonical_json(item["payload"]))
         if item.get("payload_hash") not in (None, payload_hash):

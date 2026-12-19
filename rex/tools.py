@@ -54,7 +54,7 @@ WRITE_TOOLS = {
     "conversation.preferences.set", "brief.outbox.clear",
     "conversation.clear", "task.delete", "goal.delete",
     "longtask.delete", "notification.read_all", "notification.unsnooze",
-    "notification.unread",
+    "notification.unread", "approval.cancel",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -160,6 +160,10 @@ TOOL_DEFINITIONS = {
     "approval.detail": {
         "title": "عرض تفاصيل طلب موافقة محلي", "kind": "read",
         "description": "عرض طلب موافقة مملوك واحد (إجراء وحالة فعّالة وانتهاء وملخص حجج محدود ومقصوص) دون بصمة أو مفاتيح داخلية؛ قراءة فقط لا توافق ولا ترفض ولا تنفّذ.",
+    },
+    "approval.cancel": {
+        "title": "إلغاء طلب موافقة معلّق", "kind": "write",
+        "description": "رفض طلب موافقة محلي معلّق واحد مملوك قبل تنفيذه، بموافقة صريحة على الإلغاء نفسه؛ لا ينفّذ الطلب الأصلي ولا يوافق عليه ولا يمسّ أي طلب آخر.",
     },
     "brief.outbox": {
         "title": "عرض سجل موجزات محلية", "kind": "read",
@@ -597,7 +601,7 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         # limit only. The model can never name another user, approve or
         # reject anything, or pull approval payloads / step text.
         allowed_statuses = (
-            {"pending", "approved", "used", "expired", "invalidated", "all"}
+            {"pending", "approved", "used", "expired", "invalidated", "rejected", "all"}
             if tool == "approval.list"
             else {"pending", "running", "paused", "interrupted",
                   "completed", "cancelled", "all"}
@@ -713,6 +717,30 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
     if tool == "approval.detail":
         # Read-only detail: one owned approval selector only; the
         # model can never approve, reject, or execute through a read.
+        return _approval_selector(tool, arguments)
+    if tool == "approval.cancel":
+        # Proposal form: one selector only (known approval_id, or the
+        # action query as the user said it); the model never names an
+        # expected_* field. Local review resolves exactly one pending
+        # unexpired owned approval and pins approval_id +
+        # expected_action + expected_created_at into the approval
+        # payload; that pinned form is re-validated here.
+        if set(arguments) == {"approval_id", "expected_action",
+                              "expected_created_at"}:
+            created = arguments.get("expected_created_at")
+            if isinstance(created, bool) \
+                    or not isinstance(created, (int, float)) \
+                    or not math.isfinite(created) or created < 0:
+                raise ToolError(
+                    "invalid tool field: expected_created_at")
+            return {
+                "approval_id": _string(
+                    arguments.get("approval_id"), "approval_id", 180),
+                "expected_action": _string(
+                    arguments.get("expected_action"),
+                    "expected_action", 200),
+                "expected_created_at": float(created),
+            }
         return _approval_selector(tool, arguments)
     if tool == "brief.outbox":
         # Read-only delivery ledger: status word + bounded limit only.
@@ -1990,6 +2018,43 @@ def _resolve_approval(store: Store, user_id: str,
     return matches[0]
 
 
+def resolve_cancellable_approval(store: Store, user_id: str,
+                                 selector: dict[str, Any],
+                                 now: float) -> dict[str, Any]:
+    """Exactly one pending unexpired owned approval, fail closed.
+
+    A query resolves only among cancellable cards, so an old used or
+    rejected card with the same action never makes the pending one
+    ambiguous; an id must itself be pending and unexpired.
+    """
+    def cancellable(row: dict[str, Any]) -> bool:
+        return row.get("status") == "pending" \
+            and (row.get("expires_at") or 0) > now
+    approval_id = selector.get("approval_id")
+    if approval_id:
+        row = store.get_approval(user_id, approval_id)
+        if row is None:
+            raise ToolError("approval not found for this user", "not_found")
+        if not cancellable(row):
+            raise ToolError(
+                "approval is not pending and unexpired", "invalid_state")
+        return row
+    wanted = normalise_text(selector.get("query") or "")
+    if not wanted:
+        raise ToolError("approval selector is empty")
+    rows = [r for r in store.list_approvals(user_id) if cancellable(r)]
+    exact = [r for r in rows
+             if normalise_text(r.get("action", "")) == wanted]
+    matches = exact or [
+        r for r in rows if wanted in normalise_text(r.get("action", ""))]
+    if len(matches) != 1:
+        raise ToolError(
+            f"approval selector matched {len(matches)} pending approvals",
+            "ambiguous_approval" if matches else "not_found",
+        )
+    return matches[0]
+
+
 # Payload keys that never leave through an approval detail read: pinned
 # internal ids/keys and anything secret-shaped. Everything else is a
 # bounded scalar summary so the owner can tell what a card would do.
@@ -2674,6 +2739,33 @@ def execute_local_tool(
             "expires_at": row.get("expires_at"),
             "used_at": row.get("used_at"),
             "arguments": _approval_argument_summary(row.get("payload")),
+            "citation_scope": "owner_only",
+        }
+    elif tool == "approval.cancel":
+        # Execution requires the review-pinned form: a bare selector
+        # never rejects anything. The target is re-resolved and must
+        # still be the same pending unexpired card the user saw;
+        # rejection runs inside the approval transaction and the
+        # original action is never executed or approved.
+        if "expected_action" not in args:
+            raise ToolError(
+                "approval.cancel needs review-pinned arguments",
+                "invalid_state")
+        row = resolve_cancellable_approval(store, user_id, args, now)
+        if row.get("action") != args["expected_action"] \
+                or float(row.get("created_at") or 0) \
+                != args["expected_created_at"]:
+            raise ToolError(
+                "approval changed after review", "invalid_state")
+        rejected = store.reject_approval(
+            user_id, row["id"], now,
+            _manage_transaction=manage_transaction)
+        result = {
+            "action": rejected.get("action"),
+            "status": rejected.get("status"),
+            "executed": False,
+            "live": False,
+            "external_delivery": False,
             "citation_scope": "owner_only",
         }
     elif tool == "brief.outbox":

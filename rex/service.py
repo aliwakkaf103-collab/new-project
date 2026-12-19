@@ -453,6 +453,28 @@ class RexService:
                 + normalized["decision"] + " kind=" + row["kind"]
                 + " title=" + str(row.get("title") or "")[:120]]
             normalized = {**normalized, "derivative_id": row["id"]}
+        if tool == "approval.cancel":
+            # Resolve to exactly one pending unexpired owned approval
+            # before any card, pin its id + action + created_at, and
+            # reject missing/ambiguous/already-resolved selectors
+            # visibly instead of a dead card. The card itself is the
+            # user's explicit confirmation of the cancellation.
+            try:
+                from .tools import resolve_cancellable_approval
+
+                row = resolve_cancellable_approval(
+                    self.store, user_id, normalized, now)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                f"approval.cancel action={row.get('action')} "
+                f"expires_at={row.get('expires_at')}"]
+            normalized = {
+                "approval_id": row["id"],
+                "expected_action": row["action"],
+                "expected_created_at": float(row["created_at"]),
+            }
         if tool == "brief.outbox.clear":
             # Pin the exact current ledger size now, so the approval
             # payload names how many records will be cleared and an

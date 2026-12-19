@@ -2448,6 +2448,13 @@ def create_app(
     ) -> dict[str, Any]:
         return {"item": store.approve(context.user_id, approval_id, clock())}
 
+    @router.post("/api/approvals/{approval_id}/reject")
+    def reject_approval(
+        approval_id: str, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {"item": store.reject_approval(
+            context.user_id, approval_id, clock())}
+
     @router.post("/api/approvals/{approval_id}/execute")
     def execute_approval(
         approval_id: str,
