@@ -76,6 +76,8 @@ def test_list_tools_in_catalog_not_write():
     ("approval.list", {}, {"status": "pending", "query": None, "limit": 20}),
     ("approval.list", {"status": "all", "limit": 5},
      {"status": "all", "query": None, "limit": 5}),
+    ("approval.list", {"status": "rejected"},
+     {"status": "rejected", "query": None, "limit": 20}),
     ("longtask.list", {}, {"status": "all", "query": None, "limit": 20}),
     ("longtask.list", {"status": "running", "query": "بحث"},
      {"status": "running", "query": "بحث", "limit": 20}),
@@ -86,7 +88,6 @@ def test_normalize_defaults(tool, arguments, expected):
 
 @pytest.mark.parametrize("tool,arguments", [
     ("approval.list", {"user_id": "u2"}),
-    ("approval.list", {"status": "rejected"}),
     ("approval.list", {"status": "running"}),
     ("approval.list", {"approve": True}),
     ("approval.list", {"limit": 0}),

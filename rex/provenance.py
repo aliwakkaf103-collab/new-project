@@ -10,6 +10,7 @@ import math
 import secrets
 import time
 import unicodedata
+from contextlib import nullcontext
 from typing import Any
 
 MAX_PEOPLE_PER_USER = 200
@@ -129,14 +130,18 @@ class ProvenanceMixin:
 
     def create_person(
         self, user_id: str, name: str, aliases: list[str] | None = None,
-        now: float | None = None,
+        now: float | None = None, *, _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
         canonical = _text(name, "person name", 120)
         alias_list = _aliases(aliases)
         canonical_key = identity(canonical)
         alias_list = [alias for alias in alias_list if identity(alias) != canonical_key]
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor create the
+        # person inside its approval transaction, so a later failure
+        # rolls the person back with the approval consumption.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             count = self.db.execute(
                 "SELECT COUNT(*) FROM person_registry WHERE user_id=?", (user_id,)
             ).fetchone()[0]
@@ -184,6 +189,7 @@ class ProvenanceMixin:
     def merge_people(
         self, user_id: str, target_id: str, source_ids: list[str],
         now: float | None = None, *, confirm: bool = False,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         """Merge only after explicit confirmation; never contact another service."""
         if confirm is not True:
@@ -196,7 +202,11 @@ class ProvenanceMixin:
         if len(set(source_ids)) != len(source_ids) or target_id in source_ids:
             raise ProvenanceError("invalid source people")
         now = float(time.time() if now is None else now)
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor merge
+        # inside its approval transaction, so a later failure rolls
+        # the merge back with the approval consumption.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             target = self._person_row_locked(user_id, target_id)
             if target is None:
                 raise ProvenanceError("target person not found", "not_found")
@@ -232,6 +242,17 @@ class ProvenanceMixin:
                 if row["person_id"] not in allowed_ids and identity(row["alias"]) in source_identities:
                     raise ProvenanceError("person alias belongs to another record", "identity_conflict")
 
+            # The merged alias set must stay within the per-person cap
+            # the backup validator enforces, or a later export could
+            # never restore; refuse the merge instead of overflowing.
+            resulting_aliases = (target_identities | source_identities) - {
+                identity(target["name"])
+            }
+            if len(resulting_aliases) > MAX_ALIASES_PER_PERSON:
+                raise ProvenanceError(
+                    "merged person would exceed the alias limit",
+                    "alias_limit",
+                )
             memory_rows = self.db.execute(
                 """
                 SELECT memories.memory_key,memory_metadata.person
@@ -324,17 +345,130 @@ class ProvenanceMixin:
                 "updated_memory_count": len(matching_keys),
             }
 
+    def update_person(
+        self, user_id: str, person_id: str, name: str | None = None,
+        aliases: list[str] | None = None, now: float | None = None,
+        *, _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        """Rename / replace aliases of one owned registry record.
+
+        At least one of ``name``/``aliases`` must be supplied; an
+        unstated field keeps its current value.  A resulting identity
+        (name or alias) already owned by a *different* record is
+        refused, never stolen, and a no-op edit is refused so an
+        approval card can never approve a change that changes
+        nothing.  Memories mentioning the person are untouched.
+        """
+        if name is None and aliases is None:
+            raise ProvenanceError("person update needs a change")
+        now = float(time.time() if now is None else now)
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            row = self._person_row_locked(user_id, person_id)
+            if row is None:
+                raise ProvenanceError("person not found", "not_found")
+            current = self._person_dict_locked(row)
+            new_name = current["name"] if name is None else _text(
+                name, "person name", 120)
+            new_aliases = current["aliases"] if aliases is None else _aliases(aliases)
+            new_aliases = [
+                alias for alias in new_aliases
+                if identity(alias) != identity(new_name)
+            ]
+            if (identity(new_name) == identity(current["name"])
+                    and {identity(a) for a in new_aliases}
+                    == {identity(a) for a in current["aliases"]}
+                    and new_name == current["name"]):
+                raise ProvenanceError("person unchanged", "unchanged")
+            wanted = {identity(new_name), *(identity(a) for a in new_aliases)}
+            for other in self.db.execute(
+                "SELECT id,name FROM person_registry WHERE user_id=? AND id<>?",
+                (user_id, person_id),
+            ).fetchall():
+                if identity(other["name"]) in wanted:
+                    raise ProvenanceError(
+                        "person identity belongs to another record",
+                        "identity_conflict")
+            for other in self.db.execute(
+                "SELECT alias FROM person_aliases "
+                "WHERE user_id=? AND person_id<>?",
+                (user_id, person_id),
+            ).fetchall():
+                if identity(other["alias"]) in wanted:
+                    raise ProvenanceError(
+                        "person alias belongs to another record",
+                        "identity_conflict")
+            self.db.execute(
+                "UPDATE person_registry SET name=?,name_key=?,updated_at=? "
+                "WHERE user_id=? AND id=?",
+                (new_name, identity(new_name), now, user_id, person_id),
+            )
+            self.db.execute(
+                "DELETE FROM person_aliases WHERE user_id=? AND person_id=?",
+                (user_id, person_id))
+            for alias in new_aliases:
+                self.db.execute(
+                    """
+                    INSERT INTO person_aliases(
+                        id,user_id,person_id,alias,alias_key,created_at
+                    ) VALUES(?,?,?,?,?,?)
+                    """,
+                    (secrets.token_urlsafe(12), user_id, person_id,
+                     alias, identity(alias), now),
+                )
+            self._audit_locked(
+                user_id, "person.updated",
+                {"person_id": person_id, "alias_count": len(new_aliases),
+                 "name_changed": new_name != current["name"]}, now)
+            return self._person_dict_locked(
+                self._person_row_locked(user_id, person_id))
+
+    def delete_person(
+        self, user_id: str, person_id: str, now: float | None = None,
+        *, confirm: bool = False, _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        """Delete one registry record + aliases after confirmation.
+
+        Memories that mention the person are the owner's own records
+        and are deliberately untouched; only the registry identity
+        (name + aliases) is removed, freeing those identities.
+        """
+        if confirm is not True:
+            raise ProvenanceError(
+                "confirmed delete required", "confirmation_required")
+        now = float(time.time() if now is None else now)
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            row = self._person_row_locked(user_id, person_id)
+            if row is None:
+                raise ProvenanceError("person not found", "not_found")
+            alias_count = self.db.execute(
+                "SELECT COUNT(*) FROM person_aliases "
+                "WHERE user_id=? AND person_id=?", (user_id, person_id),
+            ).fetchone()[0]
+            self.db.execute(
+                "DELETE FROM person_aliases WHERE user_id=? AND person_id=?",
+                (user_id, person_id))
+            self.db.execute(
+                "DELETE FROM person_registry WHERE user_id=? AND id=?",
+                (user_id, person_id))
+            self._audit_locked(
+                user_id, "person.deleted",
+                {"person_id": person_id, "alias_count": alias_count}, now)
+            return {"deleted": True, "alias_count": alias_count}
+
     def set_personal_preference(
         self, user_id: str, category: str, key: str, value: str,
         consent: bool = False, confirmed_at: float | None = None,
-        now: float | None = None,
+        now: float | None = None, *, _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
         category = _category(category)
         key = _text(key, "preference key", 120)
         value = _text(value, "preference value", 10_000, preserve=True)
         confirmed = _consent(consent, confirmed_at, now)
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             count = self.db.execute(
                 "SELECT COUNT(*) FROM personal_preferences WHERE user_id=?", (user_id,)
             ).fetchone()[0]
@@ -386,13 +520,14 @@ class ProvenanceMixin:
 
     def delete_personal_preference(
         self, user_id: str, category: str, key: str, now: float | None = None,
-        *, confirm: bool = False,
+        *, confirm: bool = False, _manage_transaction: bool = True,
     ) -> bool:
         if confirm is not True:
             raise ProvenanceError("confirmed preference deletion required", "confirmation_required")
         now = float(time.time() if now is None else now)
         category, key = _category(category), _text(key, "preference key", 120)
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             cursor = self.db.execute(
                 "DELETE FROM personal_preferences WHERE user_id=? AND category=? AND key=?",
                 (user_id, category, key),
@@ -406,13 +541,14 @@ class ProvenanceMixin:
     def create_promise(
         self, user_id: str, category: str, title: str,
         consent: bool = False, confirmed_at: float | None = None,
-        now: float | None = None,
+        now: float | None = None, *, _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
         category = _category(category)
         title = _text(title, "promise title", 500)
         confirmed = _consent(consent, confirmed_at, now)
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             count = self.db.execute(
                 "SELECT COUNT(*) FROM personal_promises WHERE user_id=?", (user_id,)
             ).fetchone()[0]
@@ -468,7 +604,8 @@ class ProvenanceMixin:
         if confirm is not True:
             raise ProvenanceError("confirmed promise update required", "confirmation_required")
         now = float(time.time() if now is None else now)
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM personal_promises WHERE id=? AND user_id=?",
                 (promise_id, user_id),

@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import secrets
 import time
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -224,6 +225,7 @@ class CalendarMixin:
         timezone_name: str = DEFAULT_TIMEZONE, location: str = "", description: str = "",
         buffer_before_minutes: int = 0, buffer_after_minutes: int = 0,
         now: float | None = None, *, confirm_conflicts: bool = False,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
         candidate = self._calendar_candidate(user_id, {
@@ -232,7 +234,10 @@ class CalendarMixin:
             "buffer_before_minutes": buffer_before_minutes,
             "buffer_after_minutes": buffer_after_minutes,
         })
-        with self.lock, self.db:
+        # _manage_transaction=False lets an approval executor write
+        # inside the approval transaction so both commit/roll back.
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             count = self.db.execute(
                 "SELECT COUNT(*) FROM calendar_events WHERE user_id=?", (user_id,)
             ).fetchone()[0]
@@ -273,7 +278,8 @@ class CalendarMixin:
         now: float | None = None, *, confirm_conflicts: bool = False,
     ) -> dict[str, Any]:
         now = float(time.time() if now is None else now)
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             candidate = self._calendar_candidate(user_id, changes, event_id)
             conflicts = [] if candidate["status"] == "cancelled" else self._calendar_conflicts_locked(
                 user_id, candidate["start_at"], candidate["end_at"],
@@ -308,7 +314,8 @@ class CalendarMixin:
         if confirm is not True:
             raise CalendarError("confirmed event deletion required", "confirmation_required")
         now = float(time.time() if now is None else now)
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             row = self._calendar_row(user_id, event_id)
             if row is None:
                 return False
@@ -358,6 +365,29 @@ class CalendarMixin:
             "items": items, "view": view, "timezone": timezone_name,
             "start_at": range_start, "end_at": range_end,
         }
+
+    def owned_calendar_events(self, user_id: str) -> list[dict[str, Any]]:
+        """All owned events, any status, bounded by the per-owner cap.
+
+        Legacy over-cap data fails closed instead of truncating: a
+        truncated scan could make a duplicated title look unique (or
+        hide the only match), so title resolution must never guess
+        from a partial list. Exact-id reads do not use this scan.
+        """
+        with self.lock:
+            rows = self.db.execute(
+                """
+                SELECT * FROM calendar_events
+                WHERE user_id=? ORDER BY start_at,id LIMIT ?
+                """,
+                (user_id, MAX_CALENDAR_EVENTS_PER_USER + 1),
+            ).fetchall()
+            if len(rows) > MAX_CALENDAR_EVENTS_PER_USER:
+                raise CalendarError(
+                    "owned calendar event scan exceeds the per-owner cap",
+                    "calendar_scan_truncated",
+                )
+            return [self._event_dict(row) for row in rows]
 
     def calendar_conflict_report(
         self, user_id: str, limit: int = MAX_CALENDAR_CONFLICT_REPORT_ITEMS,

@@ -403,6 +403,42 @@ class RexService:
                 item["review"]["findings"] = [str(exc)[:200]]
                 return item, None
             findings = ["local tool argument validation passed"]
+        if tool == "calendar.create":
+            # Conflict confirmation is never carried by this tool, so
+            # an event already overlapping a confirmed event (or a
+            # calendar already at its per-owner cap) can never
+            # execute: reject visibly now instead of issuing a dead
+            # approval card. A conflict appearing after the card
+            # still fails closed at execution.
+            try:
+                preview = self.store.preview_calendar_event(user_id, {
+                    "title": normalized["title"],
+                    "start_at": normalized["start_at"],
+                    "end_at": normalized["end_at"],
+                    "timezone": normalized["timezone"],
+                    "location": normalized["location"],
+                    "description": normalized["description"],
+                })
+                existing = self.store.list_calendar_events(
+                    user_id, start_at=0, end_at=4102444800,
+                    now=now).get("items") or []
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            if preview.get("has_conflicts"):
+                clash = (preview.get("conflicts") or [{}])[0]
+                item["review"]["findings"] = findings + [
+                    "calendar.create overlaps confirmed event "
+                    f"title={str(clash.get('title'))[:120]}; "
+                    "choose another time"]
+                return item, None
+            if len(existing) >= 500:
+                item["review"]["findings"] = findings + [
+                    "calendar.create calendar event limit reached"]
+                return item, None
+            findings = findings + [
+                f"calendar.create title={normalized['title'][:120]} "
+                f"timezone={normalized['timezone']} conflicts=0"]
         if tool in {"memory.remember", "memory.forget"}:
             # Remember must target a new key and forget an existing
             # one; reject visibly instead of a dead or overwriting
@@ -435,6 +471,286 @@ class RexService:
                     item["review"]["findings"] = findings + [
                         "memory.forget preview failed"]
                     return item, None
+        if tool == "followup.unsnooze":
+            # Resolve the query to exactly one snoozed owned
+            # missed-promise prompt now, so the approval payload
+            # pins its exact id/title/due/snoozed_until and a
+            # missing/ambiguous/pending/acknowledged prompt is
+            # rejected visibly instead of becoming a dead card. A
+            # full 1000-item page could hide a duplicate beyond the
+            # cap, so it fails closed too, as does a store failure.
+            try:
+                rows = self.store.list_missed_promises(
+                    user_id, now, limit=1000)
+            except Exception:
+                item["review"]["findings"] = findings + [
+                    "followup.unsnooze preview failed"]
+                return item, None
+            wanted = normalise_text(normalized["query"])
+            matches = [row for row in rows
+                       if isinstance(row, dict)
+                       and row.get("status") == "snoozed"
+                       and wanted in normalise_text(
+                           str(row.get("title", "")))]
+            if len(rows) >= 1000 or len(matches) != 1:
+                item["review"]["findings"] = findings + [
+                    "followup.unsnooze needs exactly one snoozed "
+                    "missed promise matching that query"]
+                return item, None
+            row = matches[0]
+            findings = findings + [
+                "followup.unsnooze title="
+                + str(row.get("title") or "")[:120]
+                + " due_at=" + str(row.get("due_at"))
+                + " snoozed_until=" + str(row.get("snoozed_until"))]
+            normalized = {**normalized, "promise_id": row["id"],
+                          "expected_title": row["title"],
+                          "expected_due_at": float(row["due_at"]),
+                          "expected_snoozed_until":
+                              float(row["snoozed_until"])}
+        if tool == "followup.snooze":
+            # Resolve the query to exactly one visible (pending)
+            # owned missed-promise prompt now, so the approval
+            # payload pins its exact id/title/due time and a
+            # missing/ambiguous/acknowledged/snoozed prompt is
+            # rejected visibly instead of becoming a dead card. A
+            # full 1000-item page could hide a duplicate beyond the
+            # cap, so it fails closed too, as does a store failure.
+            try:
+                rows = self.store.list_missed_promises(
+                    user_id, now, visible_only=True, limit=1000)
+            except Exception:
+                item["review"]["findings"] = findings + [
+                    "followup.snooze preview failed"]
+                return item, None
+            wanted = normalise_text(normalized["query"])
+            matches = [row for row in rows
+                       if isinstance(row, dict)
+                       and row.get("status") == "pending"
+                       and wanted in normalise_text(
+                           str(row.get("title", "")))]
+            if len(rows) >= 1000 or len(matches) != 1:
+                item["review"]["findings"] = findings + [
+                    "followup.snooze needs exactly one visible "
+                    "missed promise matching that query"]
+                return item, None
+            row = matches[0]
+            findings = findings + [
+                "followup.snooze title="
+                + str(row.get("title") or "")[:120]
+                + " due_at=" + str(row.get("due_at"))
+                + " minutes=" + str(normalized["minutes"])]
+            normalized = {**normalized, "promise_id": row["id"],
+                          "expected_title": row["title"],
+                          "expected_due_at": float(row["due_at"])}
+        if tool == "followup.acknowledge":
+            # Resolve the query to exactly one visible (pending)
+            # owned missed-promise prompt now, so the approval
+            # payload pins its exact id/title/due time and a
+            # missing/ambiguous/acknowledged/snoozed prompt is
+            # rejected visibly instead of becoming a dead card. A
+            # full 1000-item page could hide a duplicate beyond the
+            # cap, so it fails closed too, as does a store failure.
+            try:
+                rows = self.store.list_missed_promises(
+                    user_id, now, visible_only=True, limit=1000)
+            except Exception:
+                item["review"]["findings"] = findings + [
+                    "followup.acknowledge preview failed"]
+                return item, None
+            wanted = normalise_text(normalized["query"])
+            matches = [row for row in rows
+                       if isinstance(row, dict)
+                       and row.get("status") == "pending"
+                       and wanted in normalise_text(
+                           str(row.get("title", "")))]
+            if len(rows) >= 1000 or len(matches) != 1:
+                item["review"]["findings"] = findings + [
+                    "followup.acknowledge needs exactly one visible "
+                    "missed promise matching that query"]
+                return item, None
+            row = matches[0]
+            findings = findings + [
+                "followup.acknowledge title="
+                + str(row.get("title") or "")[:120]
+                + " due_at=" + str(row.get("due_at"))]
+            normalized = {**normalized, "promise_id": row["id"],
+                          "expected_title": row["title"],
+                          "expected_due_at": float(row["due_at"])}
+        if tool == "promise.cancel":
+            # Resolve category+title to exactly one pending owned
+            # promise now, so the approval payload pins its exact id
+            # and a missing/completed/cancelled/ambiguous promise is
+            # rejected visibly instead of becoming a dead card. A
+            # store-read failure fails closed.
+            try:
+                rows = self.store.list_promises(user_id)
+            except Exception:
+                item["review"]["findings"] = findings + [
+                    "promise.cancel preview failed"]
+                return item, None
+            wanted = (normalise_text(normalized["category"]),
+                      normalise_text(normalized["title"]))
+            matches = [row for row in rows
+                       if isinstance(row, dict)
+                       and row.get("status") == "pending"
+                       and (normalise_text(str(row.get("category", ""))),
+                            normalise_text(str(row.get("title", ""))))
+                       == wanted]
+            if len(matches) != 1:
+                item["review"]["findings"] = findings + [
+                    "promise.cancel needs exactly one pending "
+                    "promise with that category and title"]
+                return item, None
+            row = matches[0]
+            findings = findings + [
+                "promise.cancel category="
+                + str(row.get("category") or "")[:80]
+                + " title=" + str(row.get("title") or "")[:120]]
+            normalized = {**normalized, "promise_id": row["id"],
+                          "expected_category": row["category"],
+                          "expected_title": row["title"]}
+        if tool == "promise.complete":
+            # Resolve category+title to exactly one pending owned
+            # promise now, so the approval payload pins its exact id
+            # and a missing/completed/cancelled/ambiguous promise is
+            # rejected visibly instead of becoming a dead card. A
+            # store-read failure fails closed.
+            try:
+                rows = self.store.list_promises(user_id)
+            except Exception:
+                item["review"]["findings"] = findings + [
+                    "promise.complete preview failed"]
+                return item, None
+            wanted = (normalise_text(normalized["category"]),
+                      normalise_text(normalized["title"]))
+            matches = [row for row in rows
+                       if isinstance(row, dict)
+                       and row.get("status") == "pending"
+                       and (normalise_text(str(row.get("category", ""))),
+                            normalise_text(str(row.get("title", ""))))
+                       == wanted]
+            if len(matches) != 1:
+                item["review"]["findings"] = findings + [
+                    "promise.complete needs exactly one pending "
+                    "promise with that category and title"]
+                return item, None
+            row = matches[0]
+            findings = findings + [
+                "promise.complete category="
+                + str(row.get("category") or "")[:80]
+                + " title=" + str(row.get("title") or "")[:120]]
+            normalized = {**normalized, "promise_id": row["id"],
+                          "expected_category": row["category"],
+                          "expected_title": row["title"]}
+        if tool == "promise.add":
+            # Reject a duplicate pending promise or a full store
+            # visibly instead of a dead approval card; a store-read
+            # failure fails closed. The approval itself is the
+            # explicit consent to record the promise.
+            try:
+                rows = self.store.list_promises(user_id)
+            except Exception:
+                item["review"]["findings"] = findings + [
+                    "promise.add preview failed"]
+                return item, None
+            wanted = (normalise_text(normalized["category"]),
+                      normalise_text(normalized["title"]))
+            if any(isinstance(row, dict)
+                   and row.get("status") == "pending"
+                   and (normalise_text(str(row.get("category", ""))),
+                        normalise_text(str(row.get("title", ""))))
+                   == wanted for row in rows):
+                item["review"]["findings"] = findings + [
+                    "promise.add duplicates a pending promise"]
+                return item, None
+            if len(rows) >= 500:
+                item["review"]["findings"] = findings + [
+                    "promise.add storage limit reached"]
+                return item, None
+        if tool == "preference.set":
+            # Reject a no-op visibly instead of a dead approval card,
+            # and surface replacement so the card is informed. The
+            # approval itself is the explicit consent to save.
+            try:
+                rows = self.store.list_personal_preferences(user_id)
+            except Exception:
+                item["review"]["findings"] = findings + [
+                    "preference.set preview failed"]
+                return item, None
+            existing = [
+                row for row in rows if isinstance(row, dict)
+                and row.get("category") == normalized["category"]
+                and row.get("key") == normalized["key"]
+            ]
+            # Pin the currently stored value (None when creating) so
+            # execution fails closed if it changes after the card.
+            normalized = {
+                **normalized,
+                "expected_existing_value": (
+                    existing[0].get("value") if existing else None),
+            }
+            if existing and existing[0].get("value") == normalized["value"]:
+                item["review"]["findings"] = findings + [
+                    "preference.set changes nothing; value already saved"]
+                return item, None
+            if existing:
+                findings = findings + [
+                    "preference.set replaces the existing saved value"]
+            elif len(rows) >= 500:
+                item["review"]["findings"] = findings + [
+                    "preference.set storage limit reached"]
+                return item, None
+        if tool == "people.merge":
+            # Resolve target/sources to exact owned identities now
+            # and pin names/aliases into the approval payload; a
+            # missing/ambiguous selector or an over-cap merged alias
+            # set is rejected visibly instead of a dead/wrong card.
+            try:
+                from .tools import resolve_people_merge
+
+                pinned = resolve_people_merge(self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                "people.merge target="
+                + pinned["target"]["expected_name"][:120]
+                + " sources=" + ",".join(
+                    item["expected_name"][:120]
+                    for item in pinned["sources"])]
+            normalized = pinned
+        if tool == "people.add":
+            # A duplicate identity or a full registry can never execute,
+            # so reject visibly instead of issuing a dead approval card.
+            try:
+                from .provenance import MAX_PEOPLE_PER_USER, identity
+
+                rows = self.store.list_people(user_id)
+                occupied = {
+                    identity(row.get("name", ""))
+                    for row in rows if isinstance(row, dict)
+                }
+                occupied.update(
+                    identity(alias)
+                    for row in rows if isinstance(row, dict)
+                    for alias in (row.get("aliases") or [])
+                )
+                wanted = [normalized["name"], *normalized["aliases"]]
+                if len(rows) >= MAX_PEOPLE_PER_USER:
+                    item["review"]["findings"] = findings + [
+                        "people.add registry is full"]
+                    return item, None
+                if any(identity(value) in occupied for value in wanted):
+                    item["review"]["findings"] = findings + [
+                        "people.add identity already registered"]
+                    return item, None
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                "people.add name=" + normalized["name"][:120]
+                + " aliases=" + str(len(normalized["aliases"]))]
         if tool == "memory.review.resolve":
             # Resolve key+kind+title to exactly one needs_review link
             # now, so the approval payload pins its derivative_id and
@@ -453,6 +769,66 @@ class RexService:
                 + normalized["decision"] + " kind=" + row["kind"]
                 + " title=" + str(row.get("title") or "")[:120]]
             normalized = {**normalized, "derivative_id": row["id"]}
+        if tool == "preference.delete":
+            # Pin the currently stored value so the card names exactly
+            # what will be deleted; a missing preference is rejected
+            # visibly instead of becoming a dead card, and a store
+            # failure fails closed rather than issuing a blind card.
+            try:
+                rows = self.store.list_personal_preferences(user_id)
+            except Exception:
+                item["review"]["findings"] = findings + [
+                    "preference.delete preview failed"]
+                return item, None
+            existing = [
+                row for row in rows if isinstance(row, dict)
+                and row.get("category") == normalized["category"]
+                and row.get("key") == normalized["key"]
+            ]
+            if not existing:
+                item["review"]["findings"] = findings + [
+                    "preference.delete preference not found for this user"]
+                return item, None
+            normalized = {
+                **normalized,
+                "expected_value": existing[0].get("value"),
+            }
+            findings = findings + [
+                "preference.delete permanently deletes the saved "
+                "preference " + normalized["category"] + "/"
+                + normalized["key"] + " = "
+                + str(existing[0].get("value") or "")[:120]]
+        if tool == "approval.cancel":
+            # Resolve to exactly one cancellable (pending or approved
+            # but unexecuted) unexpired owned approval before any
+            # card, pin its id + action + created_at + status, and
+            # reject missing/ambiguous/already-resolved selectors
+            # visibly instead of a dead card. The card itself is the
+            # user's explicit confirmation of the cancellation, and
+            # the findings name the target's status and bounded
+            # argument summary so the user can tell which card it is.
+            try:
+                from .tools import (
+                    _approval_argument_summary,
+                    resolve_cancellable_approval,
+                )
+
+                row = resolve_cancellable_approval(
+                    self.store, user_id, normalized, now)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                f"approval.cancel action={row.get('action')} "
+                f"status={row.get('status')} "
+                f"expires_at={row.get('expires_at')} "
+                f"arguments={_approval_argument_summary(row.get('payload'))}"]
+            normalized = {
+                "approval_id": row["id"],
+                "expected_action": row["action"],
+                "expected_created_at": float(row["created_at"]),
+                "expected_status": row["status"],
+            }
         if tool == "brief.outbox.clear":
             # Pin the exact current ledger size now, so the approval
             # payload names how many records will be cleared and an
@@ -489,6 +865,39 @@ class RexService:
             findings = findings + [
                 f"notification.read_all unread={count}"]
             normalized = {"expected_count": count}
+        if tool == "file.retention.set":
+            # Resolve exactly one owned file and pin its current
+            # retention state into the approval payload, so the
+            # card names the file and the change, a no-op disable
+            # is rejected visibly, and a state change after the
+            # card fails closed at execution. Store read failures
+            # reject instead of issuing a blind card.
+            try:
+                from .tools import resolve_file_retention_target
+
+                target = resolve_file_retention_target(
+                    self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            if not normalized["retain"] \
+                    and not target["expected_retain"]:
+                item["review"]["findings"] = findings + [
+                    "file.retention.set retention is already off"]
+                return item, None
+            findings = findings + [
+                "file.retention.set file="
+                + str(target.get("name") or "")[:120]
+                + " retain=" + str(normalized["retain"]).lower()
+                + " currently_retained="
+                + str(target["expected_retain"]).lower()]
+            normalized = {
+                "file_id": target["file_id"],
+                "retain": normalized["retain"],
+                "retention_seconds": normalized["retention_seconds"],
+                "expected_retain": target["expected_retain"],
+                "expected_expires_at": target["expected_expires_at"],
+            }
         if tool == "conversation.clear":
             # Pin the exact stored-turn count now, so the approval
             # payload names how many turns will be wiped and an
@@ -538,6 +947,197 @@ class RexService:
                 id_key: row["id"],
                 "expected_title": row["title"],
                 "expected_status": row["status"],
+            }
+        if tool == "people.update":
+            try:
+                from .tools import resolve_updatable_person
+
+                row = resolve_updatable_person(
+                    self.store, user_id, normalized["person"])
+                # Preview the exact edit now: a no-op or an identity
+                # conflict is rejected visibly, never a dead card.
+                from .provenance import identity as _identity
+
+                new_name = normalized.get("new_name", row["name"])
+                new_aliases = normalized.get(
+                    "aliases", row.get("aliases") or [])
+                new_aliases = [
+                    a for a in new_aliases
+                    if _identity(a) != _identity(new_name)]
+                if (_identity(new_name) == _identity(row["name"])
+                        and {_identity(a) for a in new_aliases}
+                        == {_identity(a)
+                            for a in row.get("aliases") or []}
+                        and new_name == row["name"]):
+                    raise ValueError("people.update is unchanged")
+                wanted = {_identity(new_name),
+                          *(_identity(a) for a in new_aliases)}
+                for other in self.store.list_people(user_id):
+                    if other.get("id") == row["id"]:
+                        continue
+                    owned = {_identity(str(other.get("name", ""))),
+                             *(_identity(str(a)) for a in
+                               other.get("aliases") or [])}
+                    if wanted & owned:
+                        raise ValueError(
+                            "people.update identity belongs to "
+                            "another record")
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                "people.update name=" + str(row.get("name"))[:120]
+                + " new_name=" + str(new_name)[:120]
+                + f" aliases={len(new_aliases)}"
+                + " memories_touched=false"]
+            pinned = {
+                "person_id": row["id"],
+                "expected_name": row["name"],
+                "expected_aliases": sorted(row.get("aliases") or []),
+            }
+            for key in ("new_name", "aliases"):
+                if key in normalized:
+                    pinned[key] = normalized[key]
+            normalized = pinned
+        if tool == "people.delete":
+            try:
+                from .tools import resolve_deletable_person
+
+                row = resolve_deletable_person(
+                    self.store, user_id, normalized["person"])
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                "people.delete name=" + str(row.get("name"))[:120]
+                + f" aliases={len(row.get('aliases') or [])}"
+                + " permanent=true memories_touched=false"]
+            normalized = {
+                "person_id": row["id"],
+                "expected_name": row["name"],
+                "expected_aliases": sorted(row.get("aliases") or []),
+            }
+        if tool == "calendar.update":
+            # Resolve the selector to exactly one owned confirmed
+            # event that has not ended and pin its title/location/
+            # times into the approval payload, so the card names
+            # exactly what will change and a later rename/relocation/
+            # move fails closed at execution. Unstated fields pin the
+            # current value, so an edit can never clear a field by
+            # omission. Missing/ambiguous/foreign selectors and no-op
+            # edits are rejected visibly, never a dead card.
+            try:
+                from .tools import resolve_updatable_calendar_event
+
+                row = resolve_updatable_calendar_event(
+                    self.store, user_id, normalized, now)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            new_title = normalized.get("new_title", row["title"])
+            new_location = normalized.get("new_location", row["location"])
+            if new_title == row["title"] and new_location == row["location"]:
+                item["review"]["findings"] = findings + [
+                    "calendar.update would not change the event"]
+                return item, None
+            # The store update contract needs explicit conflict
+            # confirmation for an event overlapping another confirmed
+            # event, and this tool never carries it, so such an edit
+            # can never execute: reject visibly now instead of issuing
+            # a dead approval card. A conflict appearing after the
+            # card still fails closed at execution.
+            try:
+                preview = self.store.preview_calendar_event(
+                    user_id,
+                    {"title": new_title, "location": new_location},
+                    row["id"])
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            if preview.get("has_conflicts"):
+                item["review"]["findings"] = findings + [
+                    "calendar.update event overlaps another confirmed "
+                    "event; resolve the overlap first"]
+                return item, None
+            findings = findings + [
+                f"calendar.update title={str(row.get('title'))[:200]} "
+                f"new_title={str(new_title)[:200]} "
+                f"location={str(row.get('location'))[:200]} "
+                f"new_location={str(new_location)[:200]} "
+                f"start_local={row.get('start_local')} "
+                f"timezone={row.get('timezone')} "
+                f"status={row.get('status')} deleted=false"]
+            normalized = {
+                "event_id": row["id"],
+                "expected_title": row["title"],
+                "expected_location": row["location"],
+                "expected_start_at": row["start_at"],
+                "expected_end_at": row["end_at"],
+                "expected_timezone": row["timezone"],
+                "new_title": new_title,
+                "new_location": new_location,
+            }
+        if tool == "calendar.reschedule":
+            # Resolve the selector to exactly one owned confirmed
+            # event that has not ended and pin its title/current
+            # times into the approval payload, so the card names
+            # exactly what will move and a later rename/move fails
+            # closed at execution. Missing/ambiguous/foreign
+            # selectors and no-op moves are rejected visibly, never
+            # a dead card.
+            try:
+                from .tools import resolve_reschedulable_calendar_event
+
+                row = resolve_reschedulable_calendar_event(
+                    self.store, user_id, normalized, now)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            effective_timezone = normalized.get("timezone") or row["timezone"]
+            if (row.get("start_at") == normalized["new_start_at"]
+                    and row.get("end_at") == normalized["new_end_at"]
+                    and row.get("timezone") == effective_timezone):
+                item["review"]["findings"] = findings + [
+                    "calendar.reschedule would not change the event"]
+                return item, None
+            findings = findings + [
+                f"calendar.reschedule title={str(row.get('title'))[:200]} "
+                f"start_local={row.get('start_local')} "
+                f"end_local={row.get('end_local')} "
+                f"status={row.get('status')} deleted=false"]
+            normalized = {
+                "event_id": row["id"],
+                "expected_title": row["title"],
+                "expected_start_at": row["start_at"],
+                "expected_end_at": row["end_at"],
+                "expected_timezone": row["timezone"],
+                "new_start_at": normalized["new_start_at"],
+                "new_end_at": normalized["new_end_at"],
+                "timezone": effective_timezone,
+            }
+        if tool == "calendar.cancel":
+            # Resolve the selector to exactly one owned confirmed
+            # event that has not ended and pin its title/start into
+            # the approval payload, so the card names exactly what
+            # will be cancelled and a later rename/move fails closed
+            # at execution. Missing/ambiguous/foreign selectors are
+            # rejected visibly, never a dead card.
+            try:
+                from .tools import resolve_cancellable_calendar_event
+
+                row = resolve_cancellable_calendar_event(
+                    self.store, user_id, normalized, now)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                f"calendar.cancel title={str(row.get('title'))[:200]} "
+                f"start_local={row.get('start_local')} "
+                f"status={row.get('status')} deleted=false"]
+            normalized = {
+                "event_id": row["id"],
+                "expected_title": row["title"],
+                "expected_start_at": row["start_at"],
             }
         if tool == "memory.correct":
             # A correction for a key the user does not have can never
@@ -731,6 +1331,30 @@ class RexService:
                 f"status={row.get('status')} steps={total}->"
                 f"{total + 1} step={normalized.get('step')}"]
             normalized = {"longtask_id": row["id"],
+                          "step": normalized["step"],
+                          "expected_total_steps": total}
+        if tool == "longtask.step_remove":
+            # Resolve to exactly one removable step before any card,
+            # pin id + index + text + total so a plan change after
+            # the card fails closed; completed/missing/ambiguous
+            # steps are rejected visibly, never a dead card.
+            try:
+                from .tools import resolve_step_removable_longtask
+
+                row, index = resolve_step_removable_longtask(
+                    self.store, user_id, normalized,
+                    normalized["step"])
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            total = len(row.get("steps") or [])
+            findings = findings + [
+                f"longtask.step_remove title={row.get('title')} "
+                f"status={row.get('status')} steps={total}->"
+                f"{total - 1} step_index={index} "
+                f"step={normalized.get('step')}"]
+            normalized = {"longtask_id": row["id"],
+                          "step_index": index,
                           "step": normalized["step"],
                           "expected_total_steps": total}
         if tool in {"longtask.pause", "longtask.resume", "longtask.cancel"}:
