@@ -106,3 +106,32 @@ def test_arbitrary_error_and_labels_never_stored_or_unbounded():
     for s in snap["models"].values():
         assert s["latency_total_seconds"] == s["latency_total_seconds"]  # no NaN
         assert s["latency_max_seconds"] != float("inf")
+
+
+def test_unacceptable_content_never_counts_as_success():
+    # Regression: HTTP 200 with content Rex cannot accept (non-string or
+    # empty) must be malformed, never a success.
+    for bad in (["x"], {"x": 1}, "", "   ", None, 42):
+        brain = _brain(lambda *a, b=bad: _ok(b))
+        resp = brain.chat("مرحبا", PrivacyClass.PUBLIC)
+        assert not resp.live
+        snap = brain.router_snapshot()
+        for slot in snap["models"].values():
+            assert slot["successes"] == 0
+            assert slot["errors"].get("malformed_response", 0) >= 1
+
+
+def test_429_cooldown_pinned_before_counter_visible():
+    # Regression: when the 429 is counted, cooldown must already be set.
+    seen = {}
+    brain = _brain(lambda *a: (429, {"Retry-After": "60"}, {}))
+    orig = brain.counters.record_attempt
+    def spy(provider, model, latency, reason):
+        seen["cooldown_at_record"] = brain._rate_limited_until.get(provider, 0)
+        return orig(provider, model, latency, reason)
+    brain.counters.record_attempt = spy
+    brain.chat("مرحبا", PrivacyClass.PUBLIC)
+    assert seen["cooldown_at_record"] > 0
+    slot = brain.router_snapshot()["models"]["groq/openai/gpt-oss-120b"]
+    assert slot["rate_limited_429"] == 1
+    assert slot["cooldown_remaining_seconds"] > 0

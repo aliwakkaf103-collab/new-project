@@ -494,8 +494,14 @@ class RexModelBrain:
         self.counters = RouterCounters()
 
     def router_snapshot(self) -> dict:
-        """Counts-only router observability; no content or secrets."""
-        return self.counters.snapshot(self._rate_limited_until)
+        """Point-in-time counts-only copy; no content or secrets.
+
+        The snapshot is detached: mutating it never affects the live
+        counters, and cooldown_remaining_seconds is computed once, at
+        snapshot time, from a pinned copy of the cooldown deadlines.
+        Successes count only responses Rex read, validated and accepted.
+        """
+        return self.counters.snapshot(dict(self._rate_limited_until))
 
     def chat(self, user_text: str, privacy: PrivacyClass = PrivacyClass.PRIVATE,
              caller_opt_in_private: bool = False,
@@ -550,10 +556,12 @@ class RexModelBrain:
                 continue
             latency = time.monotonic() - started
             if status == 429:
+                retry = _retry_after_seconds(resp_headers)
+                # Pin cooldown first: a concurrent snapshot must never see
+                # the 429 counted without its cooldown already in force.
+                self._rate_limited_until[provider] = time.time() + retry
                 self.counters.record_attempt(
                     provider, model, latency, "rate_limited_429")
-                retry = _retry_after_seconds(resp_headers)
-                self._rate_limited_until[provider] = time.time() + retry
                 # Hard stop: no retry, no alternate key, no quota bypass.
                 return _degrade("rate_limited_429", retry)
             if status != 200:
@@ -562,14 +570,18 @@ class RexModelBrain:
                 last_reason = f"http_{status}"
                 continue
             try:
-                content = body["choices"][0]["message"]["content"] or ""
-            except (KeyError, IndexError, TypeError):
+                content = body["choices"][0]["message"]["content"]
+                if not isinstance(content, str) or not content.strip():
+                    raise ValueError("unacceptable content")
+                clean, proposals = parse_tool_proposals(content)
+            except (KeyError, IndexError, TypeError, ValueError):
                 self.counters.record_attempt(
                     provider, model, latency, "malformed_response")
                 last_reason = "malformed_response"
                 continue
+            # Success is recorded only after the response was read,
+            # validated and accepted (parsed) by Rex.
             self.counters.record_attempt(provider, model, latency, None)
-            clean, proposals = parse_tool_proposals(content)
             return BrainResponse(text=clean, mode="live_free", live=True,
                                  provider=provider, model=model,
                                  proposals=proposals)
