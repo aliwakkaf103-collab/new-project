@@ -4002,6 +4002,103 @@ class Store(
             )
         return self._long_task_dict(updated)
 
+    def remove_long_task_step(
+        self, user_id: str, task_id: str, step_index: int, step: str,
+        now: float | None = None, *, expected_total_steps: int | None = None,
+        _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        """Remove one not-yet-run step from a long task.
+
+        _manage_transaction=False lets an approval executor remove
+        inside the approval-consumption transaction. The pinned
+        index, exact step text and expected total are re-checked
+        under the lock, so any plan change after the card fails
+        closed. Completed steps (index < current_step), the last
+        remaining step, and a step carrying an attached tool are
+        refused; attached tools on later steps shift down one index
+        with their steps. Status and current_step stay untouched.
+        """
+        now = time.time() if now is None else now
+        if isinstance(step_index, bool) or not isinstance(step_index, int) \
+                or not isinstance(step, str) or not step.strip() \
+                or len(step.strip()) > 200:
+            raise LongTaskError("invalid long-task step")
+        text = step.strip()
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            row = self.db.execute(
+                "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
+                (task_id, user_id),
+            ).fetchone()
+            if row is None:
+                raise LongTaskError("long task not found", "not_found")
+            if row["status"] in {"completed", "cancelled"}:
+                raise LongTaskError(
+                    "cannot remove a step from a completed or "
+                    "cancelled long task", "invalid_state")
+            try:
+                steps = json.loads(row["steps"])
+            except (ValueError, TypeError):
+                steps = None
+            if not isinstance(steps, list) or not all(
+                    isinstance(s, str) for s in steps):
+                raise LongTaskError(
+                    "long task steps are unreadable", "invalid_state")
+            if expected_total_steps is not None \
+                    and len(steps) != expected_total_steps:
+                raise LongTaskError(
+                    "long task changed; step count differs", "conflict")
+            if len(steps) <= 1:
+                raise LongTaskError(
+                    "a long task keeps at least one step",
+                    "invalid_state")
+            if not int(row["current_step"]) <= step_index < len(steps) \
+                    or steps[step_index] != text:
+                raise LongTaskError(
+                    "long-task step changed after approval",
+                    "invalid_state")
+            attached = self.db.execute(
+                "SELECT 1 FROM long_task_tools "
+                "WHERE task_id=? AND step_index=?",
+                (task_id, step_index),
+            ).fetchone()
+            if attached is not None:
+                raise LongTaskError(
+                    "step carries an attached tool", "invalid_state")
+            # Shift later attached tools down with their steps; the
+            # descending order avoids primary-key collisions.
+            later = self.db.execute(
+                "SELECT step_index FROM long_task_tools "
+                "WHERE task_id=? AND step_index>? ORDER BY step_index DESC",
+                (task_id, step_index),
+            ).fetchall()
+            for tool_row in later:
+                self.db.execute(
+                    "UPDATE long_task_tools SET step_index=step_index-1 "
+                    "WHERE task_id=? AND step_index=?",
+                    (task_id, tool_row["step_index"]),
+                )
+            self.db.execute(
+                "UPDATE long_tasks SET steps=?,updated_at=? "
+                "WHERE id=? AND user_id=?",
+                (canonical_json(
+                    steps[:step_index] + steps[step_index + 1:]),
+                 now, task_id, user_id),
+            )
+            self._audit_locked(
+                user_id, "long_task.step_removed",
+                {"long_task_id": task_id, "step_index": step_index}, now)
+            updated = self.db.execute(
+                "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
+                (task_id, user_id),
+            ).fetchone()
+            self._record_long_task_history(
+                user_id, task_id, "step_removed",
+                self._long_task_snapshot(row),
+                self._long_task_snapshot(updated), now,
+            )
+        return self._long_task_dict(updated)
+
     def start_long_task(
         self, user_id: str, task_id: str, now: float | None = None,
         _manage_transaction: bool = True,
@@ -4635,6 +4732,45 @@ class Store(
             ).fetchone()
         return self._approval_dict(updated)
 
+    def reject_approval(
+        self, user_id: str, approval_id: str, now: float | None = None,
+        *, _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        """Reject one owned pending/approved approval; it never executes.
+
+        The owner declining a card is a first-class outcome, not just
+        expiry: status becomes 'rejected', an audit event records it,
+        and approve/execute afterwards fail closed on the status. An
+        approved-but-not-yet-executed card is rejectable too, so an
+        approval given by mistake (or left live by a failed execution,
+        which rolls back to 'approved') can still be cancelled before
+        anyone executes it.
+        _manage_transaction=False lets an approval executor reject a
+        different card inside its own approval transaction.
+        """
+        now = time.time() if now is None else now
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            row = self.db.execute(
+                "SELECT * FROM approvals WHERE id=? AND user_id=?", (approval_id, user_id)
+            ).fetchone()
+            if row is None:
+                raise ApprovalError("approval not found", "not_found")
+            if row["status"] not in {"pending", "approved"}:
+                raise ApprovalError(
+                    "approval is not pending or approved", "invalid_state")
+            if row["expires_at"] <= now:
+                raise ApprovalError("approval expired", "expired")
+            self.db.execute(
+                "UPDATE approvals SET status='rejected' WHERE id=? AND user_id=?",
+                (approval_id, user_id),
+            )
+            self._audit_locked(user_id, "approval.rejected", {"approval_id": approval_id}, now)
+            updated = self.db.execute(
+                "SELECT * FROM approvals WHERE id=? AND user_id=?", (approval_id, user_id)
+            ).fetchone()
+        return self._approval_dict(updated)
+
     def execute_approval(
         self, user_id: str, approval_id: str, payload: dict[str, Any], now: float | None = None,
         executor: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
@@ -4713,10 +4849,14 @@ class Store(
                     # Only the factory's synthetic fixture callback is eligible
                     # for non-tool cards. Ordinary simulation cards remain inert.
                     result = executor(row["action"], payload)
-                self.db.execute(
-                    "UPDATE approvals SET status='used',used_at=? WHERE id=? AND user_id=?",
+                consumed = self.db.execute(
+                    "UPDATE approvals SET status='used',used_at=? "
+                    "WHERE id=? AND user_id=? AND status='approved'",
                     (now, approval_id, user_id),
                 )
+                if consumed.rowcount != 1:
+                    raise ApprovalError(
+                        "approval changed during execution", "invalid_state")
                 self._audit_locked(
                     user_id,
                     "approval.executed_local" if is_tool else "approval.executed_simulation",
@@ -5337,7 +5477,12 @@ class Store(
         self, user_id: str, file_id: str, retain_extracted_text: bool,
         retention_seconds: int | None = DEFAULT_FILE_RETENTION_SECONDS,
         now: float | None = None, *, confirm: bool = False,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any] | None:
+        # ``_manage_transaction=False`` lets an approval executor
+        # change retention inside the approval-consumption
+        # transaction, so the card and the change commit or roll
+        # back together; the caller then owns commit/rollback."""
         if confirm is not True:
             raise StoreError("confirmed file retention change required")
         if not isinstance(retain_extracted_text, bool):
@@ -5359,7 +5504,7 @@ class Store(
         else:
             retained_json = None
             expires_at = None
-        with self.lock, self.db:
+        def _write() -> None:
             self.db.execute(
                 """
                 UPDATE file_metadata
@@ -5373,7 +5518,17 @@ class Store(
                 {"file_id": file_id, "retain_extracted_text": retain_extracted_text,
                  "retention_expires_at": expires_at}, now,
             )
-        return self.get_file(user_id, file_id, now=now)
+
+        if _manage_transaction:
+            with self.lock, self.db:
+                _write()
+        else:
+            with self.lock:
+                _write()
+        # No ``now`` here: get_file(now=...) purges expired
+        # retention in its own transaction, which would commit an
+        # approval transaction the caller still owns.
+        return self.get_file(user_id, file_id)
 
     def add_file(
         self, user_id: str, name: str, mime: str, content: str, now: float | None = None,
@@ -7003,7 +7158,7 @@ class Store(
         if action not in {
             "created", "running", "paused", "cancelled",
             "interrupted", "step_completed", "completed",
-            "renamed", "deleted", "undone", "step_added",
+            "renamed", "deleted", "undone", "step_added", "step_removed",
         }:
             raise StoreError("invalid long-task history action")
         return {
@@ -7329,7 +7484,7 @@ class Store(
         if not isinstance(item, dict) or not isinstance(item.get("payload"), dict):
             raise StoreError("invalid approval backup")
         status = item.get("status")
-        if status not in {"pending", "approved", "used", "expired", "invalidated"}:
+        if status not in {"pending", "approved", "used", "expired", "invalidated", "rejected"}:
             raise StoreError("invalid approval status")
         payload_hash = sha256(canonical_json(item["payload"]))
         if item.get("payload_hash") not in (None, payload_hash):

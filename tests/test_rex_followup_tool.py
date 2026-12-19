@@ -64,7 +64,7 @@ def test_defaults_and_projection_no_ids():
     res = out["result"]
     assert store.calls == [("u1", 7, NOW)]
     assert res["counts"] == {"tasks": 1, "reminders": 1, "promises": 0}
-    assert res["promises"] == [] and res["promises_tracked"] is False
+    assert res["promises"] == [] and res["promises_tracked"] is True
     assert res["live"] is False and res["external_delivery"] is False
     blob = repr(res)
     for leak in ("t1", "n1", "u1", "secret-key", "occ1"):

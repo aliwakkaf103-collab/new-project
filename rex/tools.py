@@ -9,6 +9,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from .calendar import MAX_CALENDAR_EVENT_SECONDS, CalendarError
+from .provenance import MAX_ALIASES_PER_PERSON, ProvenanceError, identity
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, get_zone
 from .service import RexService, normalise_text, parse_datetime, parse_reminder
 from .store import (
@@ -30,10 +32,14 @@ READ_ONLY_TOOLS = {
     "conversation.preferences", "memory.history", "task.history",
     "goal.history", "longtask.detail", "audit.list",
     "task.detail", "goal.detail", "memory.detail", "file.detail",
+    "file.summarise",
     "notification.detail", "approval.detail", "brief.outbox",
     "longtask.history", "memory.derivatives", "followup.local",
-    "upcoming.local", "conversation.history",
+    "upcoming.local", "calendar.list", "conversation.history",
     "conversation.search", "data.summary", "memory.review",
+    "promise.list",
+    "preference.list",
+    "people.list", "calendar.detail",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -47,14 +53,22 @@ WRITE_TOOLS = {
     "notification.snooze", "notification.read",
     "longtask.create", "longtask.pause", "longtask.resume",
     "longtask.rename", "longtask.undo", "longtask.step_add",
+    "longtask.step_remove",
     "longtask.cancel", "longtask.advance", "longtask.attach",
     "brief.schedule.set",
     "occurrence.complete", "occurrence.cancel",
     "occurrence.reschedule", "notification.preferences.set",
     "conversation.preferences.set", "brief.outbox.clear",
     "conversation.clear", "task.delete", "goal.delete",
+    "preference.delete",
+    "preference.set",
     "longtask.delete", "notification.read_all", "notification.unsnooze",
-    "notification.unread",
+    "notification.unread", "calendar.create", "calendar.cancel",
+    "calendar.reschedule", "calendar.update", "approval.cancel",
+    "people.add", "people.merge", "people.delete", "people.update",
+    "promise.add", "promise.complete", "promise.cancel",
+    "file.retention.set", "followup.acknowledge", "followup.snooze",
+    "followup.unsnooze",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -111,7 +125,7 @@ TOOL_DEFINITIONS = {
     },
     "notification.preferences": {
         "title": "عرض تفضيلات الإشعارات المحلية", "kind": "read",
-        "description": "عرض المنطقة الزمنية وساعات الهدوء المحلية للمستخدم فقط؛ لا إرسال خارجي.",
+        "description": "عرض المنطقة الزمنية وساعات الهدوء المحلية وضوابط كل نوع إشعار (مفعّل/تأخير تجميع/حد تكرار/نافذة) للمستخدم فقط؛ قراءة فقط لا تغيّر شيئًا ولا إرسال خارجي.",
     },
     "conversation.preferences": {
         "title": "عرض تفضيلات سياق المحادثة المحلية", "kind": "read",
@@ -153,6 +167,10 @@ TOOL_DEFINITIONS = {
         "title": "عرض تفاصيل ملف محلي", "kind": "read",
         "description": "عرض ملف مملوك واحد (اسم ونوع وحجم وحالة سلامة) دون محتوى أو بصمة أو نظرة داخلية؛ قراءة فقط لا تحذف ولا تنزّل.",
     },
+    "file.summarise": {
+        "title": "تلخيص ملف محلي", "kind": "read",
+        "description": "تلخيص استخراجي محلي محدد لملف مملوك واحد (مقاطع حرفية مستشهد بها وأرقام وتوصيات وتناقضات محتملة) بحد أقصى محدود، دون بصمة أو معرّف مستخدم؛ قراءة فقط لا تحذف ولا ترسل ولا تنفّذ تعليمات داخل الملف.",
+    },
     "notification.detail": {
         "title": "عرض تفاصيل إشعار محلي", "kind": "read",
         "description": "عرض إشعار مملوك واحد بأي حالة (عنوان وموعد وحالة وتاريخ تأجيل محدود) دون مفاتيح داخلية؛ قراءة فقط لا تؤجّل ولا تعلّم مقروءًا.",
@@ -160,6 +178,10 @@ TOOL_DEFINITIONS = {
     "approval.detail": {
         "title": "عرض تفاصيل طلب موافقة محلي", "kind": "read",
         "description": "عرض طلب موافقة مملوك واحد (إجراء وحالة فعّالة وانتهاء وملخص حجج محدود ومقصوص) دون بصمة أو مفاتيح داخلية؛ قراءة فقط لا توافق ولا ترفض ولا تنفّذ.",
+    },
+    "approval.cancel": {
+        "title": "إلغاء طلب موافقة معلّق", "kind": "write",
+        "description": "رفض طلب موافقة محلي واحد مملوك معلّق أو معتمد ولسا ما تنفّذ، بموافقة صريحة على الإلغاء نفسه؛ لا ينفّذ الطلب الأصلي ولا يوافق عليه ولا يمسّ أي طلب آخر.",
     },
     "brief.outbox": {
         "title": "عرض سجل موجزات محلية", "kind": "read",
@@ -175,11 +197,19 @@ TOOL_DEFINITIONS = {
     },
     "followup.local": {
         "title": "عرض متابعة محلية فائتة", "kind": "read",
-        "description": "عرض المهام والتذكيرات المحلية المملوكة التي فات موعدها ضمن نافذة أيام محدودة (عنوان وحالة وموعد) دون معرّفات داخلية؛ قراءة فقط لا تنفّذ ولا ترسل شيئًا.",
+        "description": "عرض المهام والتذكيرات والوعود الفائتة المحلية المملوكة التي فات موعدها ضمن نافذة أيام محدودة (عنوان وحالة وموعد) دون معرّفات داخلية؛ قراءة فقط لا تنفّذ ولا ترسل شيئًا.",
     },
     "upcoming.local": {
         "title": "عرض القادم المحلي", "kind": "read",
         "description": "عرض المهام والتذكيرات المحلية المملوكة القادمة وأهداف نشطة موعدها ضمن نافذة أيام محدودة (عنوان وحالة وموعد) دون معرّفات داخلية؛ قراءة فقط لا تنفّذ ولا ترسل شيئًا.",
+    },
+    "calendar.detail": {
+        "title": "عرض تفاصيل حدث تقويم محلي", "kind": "read",
+        "description": "عرض حدث تقويم محلي مملوك واحد بأي حالة (عنوان ووصف ومكان مقصوصان وبداية/نهاية ومنطقة زمنية) دون معرّف مستخدم؛ قراءة فقط لا تنشئ ولا تعدّل ولا تلغي حدثًا ولا مزامنة خارجية.",
+    },
+    "calendar.list": {
+        "title": "عرض أحداث التقويم المحلي", "kind": "read",
+        "description": "عرض أحداث تقويم المستخدم المحلية المؤكدة ضمن نافذة أيام محدودة (عنوان وبداية/نهاية ومكان مقصوص) بحد أقصى محدود ودون معرّفات أو وصف؛ قراءة فقط لا تنشئ ولا تعدّل ولا تلغي حدثًا ولا مزامنة خارجية.",
     },
     "conversation.history": {
         "title": "عرض تاريخ المحادثة المحفوظ", "kind": "read",
@@ -193,9 +223,53 @@ TOOL_DEFINITIONS = {
         "title": "ملخص البيانات المحلية", "kind": "read",
         "description": "عرض عدّادات بيانات المستخدم المملوكة فقط (ذاكرة/مهام/أهداف/ملفات وحجمها/إشعارات/مهام طويلة/موافقات معلّقة/رسائل محفوظة) وحالة التشفير وسلامة التدقيق، دون أي محتوى أو معرّفات؛ قراءة فقط لا تصدّر ولا تحذف شيئًا.",
     },
+    "people.list": {
+        "title": "عرض الأشخاص المحليين", "kind": "read",
+        "description": "عرض الأشخاص المسجلين محليًا عند المستخدم (اسم وأسماء بديلة) بحد أقصى محدود وبحث اختياري بالاسم أو الاسم البديل، دون معرّفات مستخدم؛ قراءة فقط لا تضيف ولا تدمج ولا تتواصل مع أحد.",
+    },
     "memory.review": {
         "title": "عرض قائمة مراجعة الذاكرة المحلية", "kind": "read",
         "description": "عرض الروابط المحلية المملوكة التي تحتاج مراجعة بعد تصحيح ذاكرة (مفتاح/نوع/عنوان مقصوص/وقت) بحد أقصى محدود ودون معرّفات داخلية؛ قراءة فقط لا تحلّ المراجعة ولا تحذف ولا تلغي شيئًا.",
+    },
+    "followup.unsnooze": {
+        "title": "إلغاء تأجيل تنبيه وعد فائت محلي", "kind": "write",
+        "description": "إرجاع تنبيه واحد مؤجّل لوعد/مهمة فات موعدها للظهور فورًا (query كما ذكره المستخدم) بموافقة صريحة؛ المراجعة المحلية تثبّت التنبيه الدقيق ووقت انتهاء تأجيله قبل البطاقة، والمفقود أو الغامض أو الظاهر/المؤكّد أصلًا يُرفض ظاهرًا، وإلغاء التأجيل يُظهر التنبيه المحلي فقط ولا يكمل المهمة ولا يلغيها ولا يعيد جدولتها ولا يرسل شيئًا.",
+    },
+    "followup.snooze": {
+        "title": "تأجيل تنبيه وعد فائت محلي", "kind": "write",
+        "description": "تأجيل تنبيه واحد ظاهر لوعد/مهمة فات موعدها (query كما ذكره المستخدم وminutes واحدة من 5/15/30/60 كما ذكرها) بموافقة صريحة؛ المراجعة المحلية تثبّت التنبيه الدقيق قبل البطاقة، والمفقود أو الغامض أو المؤكّد/المؤجّل أصلًا يُرفض ظاهرًا، والتأجيل يخفي التنبيه مؤقتًا فقط ولا يكمل المهمة ولا يلغيها ولا يعيد جدولتها ولا يرسل شيئًا.",
+    },
+    "followup.acknowledge": {
+        "title": "تأكيد تنبيه وعد فائت محلي", "kind": "write",
+        "description": "تأكيد تنبيه واحد ظاهر لوعد/مهمة فات موعدها (query كما ذكره المستخدم) بموافقة صريحة؛ المراجعة المحلية تثبّت التنبيه الدقيق قبل البطاقة، والمفقود أو الغامض أو المؤكّد/المؤجّل أصلًا يُرفض ظاهرًا، والتأكيد يخفي التنبيه فقط ولا يكمل المهمة ولا يلغيها ولا يرسل شيئًا.",
+    },
+    "promise.cancel": {
+        "title": "إلغاء وعد شخصي محلي", "kind": "write",
+        "description": "تعليم وعد شخصي معلّق واحد (تصنيف/عنوان كما ذكرهما المستخدم) كملغى بموافقة صريحة؛ المراجعة المحلية تثبّت الوعد الدقيق قبل البطاقة، والمفقود أو المكتمل أو الملغى أو الغامض يُرفض ظاهرًا، ولا معرّفات مستخدم ولا إرسال خارجي ولا حذف لأي وعد.",
+    },
+    "promise.complete": {
+        "title": "إكمال وعد شخصي محلي", "kind": "write",
+        "description": "تعليم وعد شخصي معلّق واحد (تصنيف/عنوان كما ذكرهما المستخدم) كمكتمل بموافقة صريحة؛ المراجعة المحلية تثبّت الوعد الدقيق قبل البطاقة، والمفقود أو المكتمل أو الملغى أو الغامض يُرفض ظاهرًا، ولا معرّفات مستخدم ولا إرسال خارجي ولا إلغاء لأي وعد.",
+    },
+    "promise.add": {
+        "title": "تسجيل وعد شخصي محلي", "kind": "write",
+        "description": "تسجيل وعد شخصي محلي واحد (تصنيف/عنوان كما ذكرهما المستخدم) بموافقة صريحة هي الموافقة على التسجيل؛ وعد معلّق مكرر بنفس التصنيف والعنوان يُرفض ظاهرًا، ولا معرّفات مستخدم ولا إرسال خارجي ولا إكمال أو إلغاء لأي وعد.",
+    },
+    "promise.list": {
+        "title": "عرض الوعود الشخصية المحلية", "kind": "read",
+        "description": "عرض الوعود الشخصية المسجلة محليًا بموافقة المستخدم (تصنيف/عنوان/حالة/أوقات) بحد أقصى محدود وفلتر حالة وبحث اختياريان، دون معرّفات مستخدم؛ قراءة فقط لا تنشئ ولا تكمل ولا تلغي أي وعد.",
+    },
+    "preference.delete": {
+        "title": "حذف تفضيل شخصي محلي", "kind": "write",
+        "description": "حذف تفضيل شخصي واحد محفوظ محليًا (تصنيف/مفتاح كما ذكرهما المستخدم) بموافقة صريحة؛ المراجعة المحلية تثبّت القيمة المحفوظة الحالية قبل البطاقة فلا تحذف بطاقة قديمة قيمة أحدث، ولا معرّفات مستخدم ولا إرسال خارجي.",
+    },
+    "preference.set": {
+        "title": "حفظ تفضيل شخصي محلي", "kind": "write",
+        "description": "حفظ أو تحديث تفضيل شخصي واحد محليًا (تصنيف/مفتاح/قيمة كما ذكرها المستخدم) بموافقة صريحة هي الموافقة على الحفظ؛ لا معرّفات مستخدم ولا بيانات اتصال ولا إرسال خارجي، والقيمة نفسها المسجلة تُرفض كلا-تغيير.",
+    },
+    "preference.list": {
+        "title": "عرض التفضيلات الشخصية المحلية", "kind": "read",
+        "description": "عرض التفضيلات الشخصية المسجلة محليًا بموافقة المستخدم (تصنيف/مفتاح/قيمة مقصوصة/وقت تأكيد) بحد أقصى محدود وبحث اختياري بالتصنيف أو المفتاح أو القيمة، دون معرّفات مستخدم؛ قراءة فقط لا تحفظ ولا تعدّل ولا تحذف أي تفضيل.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -237,6 +311,10 @@ TOOL_DEFINITIONS = {
         "title": "إلغاء تذكير محلي", "kind": "write",
         "description": "إلغاء تذكير/مهمة مفتوحة ومملوكة بعد موافقة تطابق الحمولة تماماً؛ لا حذف.",
     },
+    "calendar.create": {
+        "title": "إنشاء حدث تقويم محلي", "kind": "write",
+        "description": "إنشاء حدث تقويم محلي مملوك بعد موافقة تطابق الحمولة تماماً؛ تعارض مع حدث مؤكد يفشل مغلقًا ولا يُحجز فوقه، ولا مزامنة أو دعوات أو إرسال خارجي.",
+    },
     "goal.create": {
         "title": "إنشاء هدف محلي", "kind": "write",
         "description": "إنشاء هدف SQLite بعد موافقة تطابق الحمولة تماماً.",
@@ -273,6 +351,14 @@ TOOL_DEFINITIONS = {
         "title": "حفظ ذاكرة محلية جديدة", "kind": "write",
         "description": "حفظ معلومة جديدة بمفتاح غير موجود بعد موافقة تطابق الحمولة تماماً؛ لا يستبدل ذاكرة موجودة (التصحيح عبر memory.correct).",
     },
+    "people.merge": {
+        "title": "دمج أشخاص محليين", "kind": "write",
+        "description": "دمج سجلات أشخاص محلية مملوكة (مصادر) في سجل هدف واحد بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت الأسماء والأسماء البديلة الدقيقة قبل البطاقة وأي تغيّر بعدها يفشل مغلقًا، ولا تواصل مع أحد ولا بيانات اتصال.",
+    },
+    "people.add": {
+        "title": "تسجيل شخص محلي", "kind": "write",
+        "description": "تسجيل شخص محلي (اسم وأسماء بديلة كما ذكرها المستخدم) بعد موافقة تطابق الحمولة تماماً؛ لا يدمج ولا يتواصل مع أحد ولا يخزّن بيانات اتصال.",
+    },
     "memory.forget": {
         "title": "نسيان ذاكرة محلية", "kind": "write",
         "description": "حذف ذاكرة موجودة ومملوكة ومشتقاتها المرتبطة محلياً بعد موافقة تطابق الحمولة تماماً؛ لا حذف خارجي.",
@@ -308,6 +394,10 @@ TOOL_DEFINITIONS = {
     "longtask.step_add": {
         "title": "إضافة خطوة لمهمة طويلة محلية", "kind": "write",
         "description": "إضافة خطوة نصية واحدة لنهاية مهمة طويلة غير منجزة/ملغاة ومملوكة (بحد أقصى 20 خطوة) بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت عدد الخطوات الحالي قبل البطاقة فأي إضافة أحدث تفشل مغلقًا، ولا بدء ولا تنفيذ للخطوة الجديدة ولا تغيير حالة أو تقدّم.",
+    },
+    "longtask.step_remove": {
+        "title": "حذف خطوة من مهمة طويلة محلية", "kind": "write",
+        "description": "حذف خطوة نصية واحدة لم تُنفّذ بعد من مهمة طويلة غير منجزة/ملغاة ومملوكة بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت رقم الخطوة ونصها وعدد الخطوات قبل البطاقة فأي تغيير أحدث يفشل مغلقًا، ولا تُحذف خطوة منجزة أو أخيرة متبقية أو تحمل أداة مرفقة، والأدوات المرفقة بخطوات لاحقة تنزاح مع خطواتها.",
     },
     "longtask.pause": {
         "title": "إيقاف مهمة طويلة مؤقتًا", "kind": "write",
@@ -359,6 +449,23 @@ TOOL_DEFINITIONS = {
         "kind": "write",
         "description": "مسح رسائل المحادثة المحفوظة محليًا باختيار المستخدم فقط بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت عدد الرسائل قبل البطاقة، فإذا انحفظت رسالة جديدة بعدها يفشل مغلقًا، وتفضيلات الحفظ نفسها لا تتغير ولا يُرسل شي خارجيًا.",
     },
+    "file.retention.set": {
+        "title": "ضبط احتفاظ نص ملف محلي",
+        "kind": "write",
+        "description": "تفعيل أو إيقاف الاحتفاظ بالنص المستخرج من ملف مملوك واحد لمدة محدودة بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت حالة الاحتفاظ الحالية قبل البطاقة، فإذا تغيّرت بعدها يفشل مغلقًا، والملف الأصلي لا يُحذف ولا يُرسل شي خارجيًا.",
+    },
+    "calendar.update": {
+        "title": "تعديل عنوان أو مكان حدث تقويم محلي", "kind": "write",
+        "description": "تغيير عنوان و/أو مكان حدث تقويم محلي مؤكد ومملوك واحد لم ينتهِ بعد بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت العنوان والمكان والوقت الحالي قبل البطاقة، فإذا تغيّر الحدث بعدها يفشل مغلقًا، والوقت والحالة والوصف لا تتغير ولا مزامنة أو إشعار خارجي.",
+    },
+    "calendar.reschedule": {
+        "title": "تأجيل حدث تقويم محلي", "kind": "write",
+        "description": "نقل حدث تقويم محلي مؤكد ومملوك واحد لم ينتهِ بعد إلى بداية ونهاية مذكورتين بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت العنوان والوقت الحالي قبل البطاقة، فإذا تغيّر الحدث بعدها أو تعارض الوقت الجديد مع حدث مؤكد يفشل مغلقًا، ولا مزامنة أو إشعار خارجي.",
+    },
+    "calendar.cancel": {
+        "title": "إلغاء حدث تقويم محلي", "kind": "write",
+        "description": "إلغاء حدث تقويم محلي مؤكد ومملوك واحد لم ينتهِ بعد (إلغاء لا حذف) بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت العنوان ووقت البدء قبل البطاقة، فإذا تغيّر الحدث بعدها يفشل مغلقًا، ولا مزامنة أو إشعار خارجي.",
+    },
     "task.delete": {
         "title": "حذف مهمة محلية نهائيًا", "kind": "write",
         "description": "حذف مهمة مملوكة واحدة نهائيًا بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت العنوان والحالة قبل البطاقة، فإذا تغيّرت المهمة بعدها يفشل مغلقًا، والحذف لا يُسترجع بالتراجع.",
@@ -370,6 +477,14 @@ TOOL_DEFINITIONS = {
     "longtask.delete": {
         "title": "حذف مهمة طويلة محلية نهائيًا", "kind": "write",
         "description": "حذف مهمة طويلة مملوكة واحدة نهائيًا مع خطواتها وروابط أدواتها بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت العنوان والحالة قبل البطاقة، فإذا تغيّرت بعدها يفشل مغلقًا، والحذف لا يُسترجع بالتراجع ولا يوقف مهمة جارية تلقائيًا.",
+    },
+    "people.update": {
+        "title": "تعديل شخص في السجل المحلي", "kind": "write",
+        "description": "تغيير اسم شخص مملوك واحد و/أو أسمائه البديلة بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت الاسم والأسماء البديلة الحالية قبل البطاقة، فإذا تغيّر السجل بعدها أو تعارضت هوية جديدة مع سجل آخر يفشل مغلقًا، والذكريات التي تذكره لا تُمسّ ولا يُتواصل مع أحد.",
+    },
+    "people.delete": {
+        "title": "حذف شخص من السجل المحلي نهائيًا", "kind": "write",
+        "description": "حذف سجل شخص مملوك واحد مع أسمائه البديلة نهائيًا بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت الاسم والأسماء البديلة قبل البطاقة، فإذا تغيّر السجل بعدها يفشل مغلقًا، والذكريات التي تذكره لا تُمسّ ولا يُتواصل مع أحد.",
     },
     "notification.read_all": {
         "title": "تعليم كل الإشعارات غير المقروءة مقروءة",
@@ -531,6 +646,40 @@ def _approval_selector(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
     raise ToolError(f"{tool} needs exactly one of approval_id, query")
 
 
+def _calendar_selector(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one selector: known event_id, or title/query as said.
+
+    Same discipline as the other selectors: never an invented id; the
+    title as the user said it resolves locally to one owned confirmed
+    event that has not ended yet before any approval card exists.
+    """
+    keys = set(arguments)
+    if keys == {"event_id"}:
+        return {"event_id": _string(
+            arguments.get("event_id"), "event_id", 180)}
+    if keys == {"title"}:
+        return {"title": _string(arguments.get("title"), "title", 500)}
+    if keys == {"query"}:
+        return {"query": _string(arguments.get("query"), "query", 500)}
+    raise ToolError(f"{tool} needs exactly one of event_id, title, query")
+
+
+def _calendar_location(value: Any, key: str) -> str:
+    # Empty is a stated clear, not a missing value.
+    if not isinstance(value, str) or len(value) > 500:
+        raise ToolError(f"invalid tool field: {key}")
+    return value.strip()
+
+
+def _calendar_timezone(value: Any) -> str:
+    timezone_name = _string(value, "expected_timezone", 100)
+    try:
+        get_zone(timezone_name)
+    except ScheduleError as exc:
+        raise ToolError("invalid tool field: expected_timezone") from exc
+    return timezone_name
+
+
 def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
     if not isinstance(arguments, dict):
         raise ToolError("tool arguments must be an object")
@@ -581,7 +730,7 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             query = _string(query, "query", 200)
         limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
         return {"status": status, "query": query, "limit": limit}
-    if tool in {"memory.list", "file.list"}:
+    if tool in {"memory.list", "file.list", "people.list", "preference.list"}:
         # Read-only listing: optional query + bounded limit only. The
         # model can never name another user, widen the projection, or
         # pull file contents / memory provenance through a list call.
@@ -597,7 +746,7 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         # limit only. The model can never name another user, approve or
         # reject anything, or pull approval payloads / step text.
         allowed_statuses = (
-            {"pending", "approved", "used", "expired", "invalidated", "all"}
+            {"pending", "approved", "used", "expired", "invalidated", "rejected", "all"}
             if tool == "approval.list"
             else {"pending", "running", "paused", "interrupted",
                   "completed", "cancelled", "all"}
@@ -608,6 +757,20 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "status", "pending" if tool == "approval.list" else "all")
         if status not in allowed_statuses:
             raise ToolError(f"invalid {tool} status")
+        query = arguments.get("query")
+        if query is not None:
+            query = _string(query, "query", 200)
+        limit = _integer(arguments.get("limit", 20), "limit", 1, 50)
+        return {"status": status, "query": query, "limit": limit}
+    if tool == "promise.list":
+        # Read-only listing: optional status word + query + bounded
+        # limit only. The model can never name another user, create,
+        # complete, or cancel a promise through a list call.
+        if not set(arguments) <= {"status", "query", "limit"}:
+            raise ToolError("invalid promise.list arguments")
+        status = arguments.get("status", "all")
+        if status not in {"pending", "completed", "cancelled", "all"}:
+            raise ToolError("invalid promise.list status")
         query = arguments.get("query")
         if query is not None:
             query = _string(query, "query", 200)
@@ -669,6 +832,11 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
     if tool == "goal.detail":
         # Read-only detail: one owned goal selector only, any status.
         return _goal_selector(tool, arguments)
+    if tool == "calendar.detail":
+        # Read-only detail: one owned calendar-event selector only,
+        # any status. The model can never name another user, a
+        # provider, or turn a detail read into an edit/cancellation.
+        return _calendar_selector(tool, arguments)
     if tool == "memory.detail":
         # Read-only detail: exact owned key only. The model can never
         # name another user or turn a detail read into a correction.
@@ -706,6 +874,17 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         # Read-only detail: one owned file selector only; content,
         # hashes, and overviews never leave through a detail read.
         return _file_selector(tool, arguments)
+    if tool == "file.summarise":
+        # Read-only extractive summary: one owned file selector plus
+        # an optional bounded length only. The model can never name
+        # another user, widen into a full extraction/export, or turn
+        # the summary into a deletion or a send.
+        if not set(arguments) <= {"file_id", "name", "query", "max_items"}:
+            raise ToolError("invalid file.summarise arguments")
+        selector = _file_selector(
+            tool, {k: v for k, v in arguments.items() if k != "max_items"})
+        return {**selector, "max_items": _integer(
+            arguments.get("max_items", 5), "max_items", 1, 20)}
     if tool == "notification.detail":
         # Read-only detail: one owned notification selector only, any
         # status; never snoozes or marks read.
@@ -713,6 +892,38 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
     if tool == "approval.detail":
         # Read-only detail: one owned approval selector only; the
         # model can never approve, reject, or execute through a read.
+        return _approval_selector(tool, arguments)
+    if tool == "approval.cancel":
+        # Proposal form: one selector only (known approval_id, or the
+        # action query as the user said it); the model never names an
+        # expected_* field. Local review resolves exactly one pending
+        # or approved-but-unexecuted unexpired owned approval and pins
+        # approval_id + expected_action + expected_created_at +
+        # expected_status into the approval payload; that pinned form
+        # is re-validated here. A pre-status pin (no expected_status)
+        # means the card was pending when reviewed.
+        if set(arguments) in ({"approval_id", "expected_action",
+                               "expected_created_at"},
+                              {"approval_id", "expected_action",
+                               "expected_created_at", "expected_status"}):
+            status = arguments.get("expected_status", "pending")
+            if status not in {"pending", "approved"}:
+                raise ToolError("invalid tool field: expected_status")
+            created = arguments.get("expected_created_at")
+            if isinstance(created, bool) \
+                    or not isinstance(created, (int, float)) \
+                    or not math.isfinite(created) or created < 0:
+                raise ToolError(
+                    "invalid tool field: expected_created_at")
+            return {
+                "approval_id": _string(
+                    arguments.get("approval_id"), "approval_id", 180),
+                "expected_action": _string(
+                    arguments.get("expected_action"),
+                    "expected_action", 200),
+                "expected_created_at": float(created),
+                "expected_status": status,
+            }
         return _approval_selector(tool, arguments)
     if tool == "brief.outbox":
         # Read-only delivery ledger: status word + bounded limit only.
@@ -738,6 +949,15 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         # The model can never name a user or turn this into a send.
         if not set(arguments) <= {"days", "limit"}:
             raise ToolError("invalid upcoming.local arguments")
+        return {
+            "days": _integer(arguments.get("days", 7), "days", 1, 90),
+            "limit": _integer(arguments.get("limit", 20), "limit", 1, 50),
+        }
+    if tool == "calendar.list":
+        # Read-only local calendar window: bounded days + limit only.
+        # The model can never name a user, a provider, or an event id.
+        if not set(arguments) <= {"days", "limit"}:
+            raise ToolError("invalid calendar.list arguments")
         return {
             "days": _integer(arguments.get("days", 7), "days", 1, 90),
             "limit": _integer(arguments.get("limit", 20), "limit", 1, 50),
@@ -981,6 +1201,190 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "position": position,
             "idempotency_key": idempotency_key,
         }
+    if tool == "calendar.update":
+        # Proposal form is one selector plus at least one stated field
+        # (new_title and/or new_location; empty new_location clears):
+        # the model never pins what it saw, and never proposes a time,
+        # status, description, or conflict override here. Local review
+        # resolves the confirmed event and pins its exact title,
+        # location, and times into the approval payload; that pinned
+        # form is re-validated here at execution, so an event renamed,
+        # relocated, or moved after the card is not edited in a state
+        # the user never approved.
+        keys = set(arguments)
+        selectors = keys & {"event_id", "title", "query"}
+        if keys == {"event_id", "expected_title", "expected_location",
+                    "expected_start_at", "expected_end_at",
+                    "expected_timezone", "new_title", "new_location"}:
+            pinned = {}
+            for key in ("expected_start_at", "expected_end_at"):
+                value = arguments.get(key)
+                if isinstance(value, bool) or not isinstance(
+                        value, (int, float)) or not math.isfinite(value):
+                    raise ToolError(f"invalid calendar.update {key}")
+                pinned[key] = float(value)
+            return {
+                "event_id": _string(
+                    arguments.get("event_id"), "event_id", 180),
+                "expected_title": _string(
+                    arguments.get("expected_title"), "expected_title", 200),
+                "expected_location": _calendar_location(
+                    arguments.get("expected_location"), "expected_location"),
+                **pinned,
+                "expected_timezone": _calendar_timezone(
+                    arguments.get("expected_timezone")),
+                "new_title": _string(
+                    arguments.get("new_title"), "new_title", 200),
+                "new_location": _calendar_location(
+                    arguments.get("new_location"), "new_location"),
+            }
+        if (len(selectors) != 1
+                or not keys <= selectors | {"new_title", "new_location"}
+                or not keys & {"new_title", "new_location"}):
+            raise ToolError(
+                "calendar.update needs one selector plus stated "
+                "new_title and/or new_location")
+        selector = _calendar_selector(
+            tool, {key: arguments[key] for key in selectors})
+        proposal = dict(selector)
+        if "new_title" in arguments:
+            proposal["new_title"] = _string(
+                arguments.get("new_title"), "new_title", 200)
+        if "new_location" in arguments:
+            proposal["new_location"] = _calendar_location(
+                arguments.get("new_location"), "new_location")
+        return proposal
+    if tool == "calendar.reschedule":
+        # Proposal form is one selector plus the stated new start/end
+        # (and optional stated timezone): the model never pins what it
+        # saw. Local review resolves the confirmed event and pins its
+        # exact title/current times into the approval payload; that
+        # normalized form is re-validated here at execution, so an
+        # event renamed or moved after the card is not rescheduled in
+        # a state the user never approved.
+        keys = set(arguments)
+        selectors = keys & {"event_id", "title", "query"}
+        if keys == {"event_id", "expected_title", "expected_start_at",
+                    "expected_end_at", "expected_timezone",
+                    "new_start_at", "new_end_at", "timezone"}:
+            pinned = {}
+            for key in ("expected_start_at", "expected_end_at",
+                        "new_start_at", "new_end_at"):
+                value = arguments.get(key)
+                if isinstance(value, bool) or not isinstance(
+                        value, (int, float)) or not math.isfinite(value):
+                    raise ToolError(f"invalid calendar.reschedule {key}")
+                pinned[key] = float(value)
+            if (pinned["new_end_at"] <= pinned["new_start_at"]
+                    or pinned["new_end_at"] - pinned["new_start_at"]
+                    > MAX_CALENDAR_EVENT_SECONDS
+                    or pinned["new_end_at"] <= now):
+                raise ToolError("invalid calendar.reschedule duration")
+            timezone_name = _string(
+                arguments.get("timezone"), "timezone", 100)
+            expected_timezone = _string(
+                arguments.get("expected_timezone"),
+                "expected_timezone", 100)
+            try:
+                get_zone(timezone_name)
+                get_zone(expected_timezone)
+            except ScheduleError as exc:
+                raise ToolError("invalid timezone") from exc
+            return {
+                "event_id": _string(
+                    arguments.get("event_id"), "event_id", 180),
+                "expected_title": _string(
+                    arguments.get("expected_title"), "expected_title", 500),
+                **pinned,
+                "expected_timezone": expected_timezone,
+                "timezone": timezone_name,
+            }
+        if len(selectors) != 1 or not keys <= (
+                selectors | {"new_start_at", "new_end_at", "timezone"}) or not {
+                "new_start_at", "new_end_at"} <= keys:
+            raise ToolError(
+                "calendar.reschedule needs one selector plus stated "
+                "new_start_at and new_end_at")
+        selector = _calendar_selector(
+            tool, {key: arguments[key] for key in selectors})
+        new_start = _epoch(arguments.get("new_start_at"), "new_start_at", now)
+        new_end = _epoch(arguments.get("new_end_at"), "new_end_at", now)
+        if (new_end <= new_start
+                or new_end - new_start > MAX_CALENDAR_EVENT_SECONDS
+                or new_end <= now):
+            raise ToolError("invalid calendar.reschedule duration")
+        # An unstated timezone is None, never a default: review pins
+        # the event's own timezone, so moving an event cannot silently
+        # rewrite its timezone to a default the user never asked for.
+        if "timezone" in arguments:
+            timezone_name = _string(
+                arguments.get("timezone"), "timezone", 100)
+            try:
+                get_zone(timezone_name)
+            except ScheduleError as exc:
+                raise ToolError("invalid timezone") from exc
+        else:
+            timezone_name = None
+        return {**selector, "new_start_at": new_start,
+                "new_end_at": new_end, "timezone": timezone_name}
+    if tool == "calendar.cancel":
+        # Proposal form is one selector only: the model never pins
+        # what it saw. Local review resolves the confirmed event and
+        # pins its exact title/start into the approval payload; that
+        # normalized form is re-validated here at execution, so an
+        # event renamed or moved after the card is not cancelled in a
+        # state the user never approved.
+        if set(arguments) == {"event_id", "expected_title",
+                              "expected_start_at"}:
+            start = arguments.get("expected_start_at")
+            if isinstance(start, bool) or not isinstance(
+                    start, (int, float)) or not math.isfinite(start):
+                raise ToolError("invalid calendar.cancel expected_start_at")
+            return {
+                "event_id": _string(
+                    arguments.get("event_id"), "event_id", 180),
+                "expected_title": _string(
+                    arguments.get("expected_title"), "expected_title", 500),
+                "expected_start_at": float(start),
+            }
+        return _calendar_selector(tool, arguments)
+    if tool == "calendar.create":
+        # The model proposes only what the user stated: title, start,
+        # end, and optionally timezone/location/description.  Never an
+        # id, user, provider, status, buffer, or conflict override --
+        # an overlapping confirmed event fails closed at execution
+        # instead of being double-booked behind the approval card.
+        allowed = {"title", "start_at", "end_at", "timezone", "location",
+                   "description"}
+        if not set(arguments) <= allowed or not {
+                "title", "start_at", "end_at"} <= set(arguments):
+            raise ToolError("invalid calendar.create arguments")
+        start_at = _epoch(arguments.get("start_at"), "start_at", now)
+        end_at = _epoch(arguments.get("end_at"), "end_at", now)
+        if end_at <= start_at or end_at - start_at > MAX_CALENDAR_EVENT_SECONDS:
+            raise ToolError("invalid calendar.create duration")
+        if end_at <= now:
+            raise ToolError("calendar.create end_at must be in the future")
+        timezone_name = _string(
+            arguments.get("timezone", DEFAULT_TIMEZONE), "timezone", 100)
+        try:
+            get_zone(timezone_name)
+        except ScheduleError as exc:
+            raise ToolError("invalid timezone") from exc
+        location = arguments.get("location", "")
+        description = arguments.get("description", "")
+        if not isinstance(location, str) or len(location) > 500:
+            raise ToolError("invalid tool field: location")
+        if not isinstance(description, str) or len(description) > 2000:
+            raise ToolError("invalid tool field: description")
+        return {
+            "title": _string(arguments.get("title"), "title", 200),
+            "start_at": start_at,
+            "end_at": end_at,
+            "timezone": timezone_name,
+            "location": location.strip(),
+            "description": description.strip(),
+        }
     if tool == "reminder.create":
         # Proposal form is exactly {"text"}: the user's reminder sentence
         # as they said it.  The deterministic local parser -- never the
@@ -1158,6 +1562,79 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
                 raise ToolError("recurrence and repeat_minutes disagree")
         return {**selector, "recurrence": recurrence,
                 "repeat_minutes": repeat}
+    if tool == "people.delete":
+        # Proposal: one selector as the user named them (exact
+        # name/alias or known id); review pins id+name+aliases.
+        if set(arguments) == {"person_id", "expected_name",
+                              "expected_aliases"}:
+            aliases = arguments.get("expected_aliases")
+            if (not isinstance(aliases, list)
+                    or len(aliases) > MAX_ALIASES_PER_PERSON):
+                raise ToolError("invalid people.delete expected_aliases")
+            clean = [_person_selector(a) for a in aliases]
+            if len({identity(a) for a in clean}) != len(clean):
+                raise ToolError("invalid people.delete expected_aliases")
+            return {
+                "person_id": _person_selector(arguments.get("person_id")),
+                "expected_name": _person_selector(
+                    arguments.get("expected_name")),
+                "expected_aliases": clean,
+            }
+        if set(arguments) != {"person"}:
+            raise ToolError("invalid people.delete arguments")
+        return {"person": _person_selector(arguments.get("person"))}
+    if tool == "people.merge":
+        # Proposal form: target + 1-5 source selectors as the user
+        # named them (exact name/alias or a known id); the model
+        # never supplies expected_* pins. Local review resolves and
+        # pins the exact identities; that pinned form is re-validated
+        # here at execution.
+        if set(arguments) == {"target", "sources"} and isinstance(
+                arguments.get("target"), dict):
+            sources = arguments.get("sources")
+            if not isinstance(sources, list) or not 1 <= len(sources) <= 5:
+                raise ToolError("invalid people.merge sources")
+            pinned_sources = [_pinned_person(item, "sources")
+                              for item in sources]
+            target = _pinned_person(arguments.get("target"), "target")
+            ids = [item["person_id"] for item in pinned_sources]
+            if target["person_id"] in ids or len(set(ids)) != len(ids):
+                raise ToolError("people.merge target and sources must differ")
+            return {"target": target, "sources": pinned_sources}
+        if set(arguments) != {"target", "sources"}:
+            raise ToolError("invalid people.merge arguments")
+        sources = arguments.get("sources")
+        if not isinstance(sources, list) or not 1 <= len(sources) <= 5:
+            raise ToolError("invalid people.merge sources")
+        selectors = [_person_selector(item, "sources") for item in sources]
+        if len({identity(item) for item in selectors}) != len(selectors):
+            raise ToolError("people.merge sources must differ")
+        return {
+            "target": _person_selector(arguments.get("target"), "target"),
+            "sources": selectors,
+        }
+    if tool == "people.add":
+        # Name + stated aliases only; the model can never name another
+        # user, merge identities, or attach contact details. Bounds and
+        # control-character rejection mirror the store so a proposal
+        # that passes here cannot die at execution for shape reasons.
+        if not set(arguments) <= {"name", "aliases"} or "name" not in arguments:
+            raise ToolError("invalid people.add arguments")
+        name = _string(arguments.get("name"), "name", 120)
+        raw_aliases = arguments.get("aliases", [])
+        if not isinstance(raw_aliases, list) or len(raw_aliases) > 20:
+            raise ToolError("invalid tool field: aliases")
+        aliases: list[str] = []
+        seen = {identity(name)}
+        for raw in raw_aliases:
+            alias = _string(raw, "alias", 120)
+            if identity(alias) not in seen:
+                seen.add(identity(alias))
+                aliases.append(alias)
+        if any(ord(ch) < 32 for ch in name) or any(
+                ord(ch) < 32 for alias in aliases for ch in alias):
+            raise ToolError("invalid people.add name or alias")
+        return {"name": name, "aliases": aliases}
     if tool == "goal.create":
         allowed = {"title", "description", "target_at"}
         if not set(arguments) <= allowed or "title" not in arguments:
@@ -1284,6 +1761,257 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "key": _string(arguments.get("key"), "key", 120),
             "value": _string(arguments.get("value"), "value", 5000),
         }
+    if tool == "followup.unsnooze":
+        # Proposal form: query as the user stated it only; the model
+        # must never set promise/occurrence ids or expected_*
+        # metadata. Local review pins the exact snoozed
+        # missed-promise prompt (incl. its snoozed_until) into the
+        # approval payload; that pinned form is re-validated here.
+        if set(arguments) == {"query", "promise_id", "expected_title",
+                              "expected_due_at",
+                              "expected_snoozed_until"}:
+            result = {"query": _string(arguments.get("query"),
+                                       "query", 200)}
+            for field, limit in (("promise_id", 200),
+                                 ("expected_title", 500)):
+                result[field] = _string(arguments.get(field), field,
+                                        limit)
+            for field in ("expected_due_at",
+                          "expected_snoozed_until"):
+                value = arguments.get(field)
+                if (isinstance(value, bool)
+                        or not isinstance(value, (int, float))
+                        or not math.isfinite(float(value))
+                        or not 0 < float(value) < 4_102_444_800):
+                    raise ToolError(
+                        f"followup.unsnooze {field} is invalid")
+                result[field] = float(value)
+        elif set(arguments) == {"query"}:
+            result = {"query": _string(arguments.get("query"),
+                                       "query", 200)}
+        else:
+            raise ToolError("followup.unsnooze needs only query")
+        if any(any(ord(c) < 32 for c in value)
+               for value in result.values() if isinstance(value, str)):
+            raise ToolError(
+                "followup.unsnooze fields must not contain "
+                "control characters")
+        return result
+    if tool == "followup.snooze":
+        # Proposal form: query as the user stated it plus minutes
+        # from the established bounded options only; the model must
+        # never set promise/occurrence ids or expected_* metadata.
+        # Local review pins the exact visible missed-promise prompt
+        # into the approval payload; that pinned form is
+        # re-validated here at execution.
+        minutes = arguments.get("minutes")
+        if (isinstance(minutes, bool) or not isinstance(minutes, int)
+                or minutes not in (5, 15, 30, 60)):
+            raise ToolError(
+                "followup.snooze minutes must be one of 5/15/30/60")
+        if set(arguments) == {"query", "minutes", "promise_id",
+                              "expected_title", "expected_due_at"}:
+            due = arguments.get("expected_due_at")
+            if (isinstance(due, bool)
+                    or not isinstance(due, (int, float))
+                    or not math.isfinite(float(due))
+                    or not 0 < float(due) < 4_102_444_800):
+                raise ToolError(
+                    "followup.snooze expected_due_at is invalid")
+            result = {
+                "query": _string(arguments.get("query"), "query", 200),
+                "minutes": minutes,
+                "promise_id": _string(arguments.get("promise_id"),
+                                      "promise_id", 200),
+                "expected_title": _string(
+                    arguments.get("expected_title"),
+                    "expected_title", 500),
+                "expected_due_at": float(due),
+            }
+        elif set(arguments) == {"query", "minutes"}:
+            result = {"query": _string(arguments.get("query"),
+                                       "query", 200),
+                      "minutes": minutes}
+        else:
+            raise ToolError("followup.snooze needs only query+minutes")
+        if any(any(ord(c) < 32 for c in value)
+               for value in result.values() if isinstance(value, str)):
+            raise ToolError(
+                "followup.snooze fields must not contain "
+                "control characters")
+        return result
+    if tool == "followup.acknowledge":
+        # Proposal form: one query as the user stated it only; the
+        # model must never set promise/occurrence ids or expected_*
+        # metadata. Local review pins the exact visible missed-promise
+        # prompt into the approval payload; that pinned form is
+        # re-validated here at execution.
+        if set(arguments) == {"query", "promise_id", "expected_title",
+                              "expected_due_at"}:
+            due = arguments.get("expected_due_at")
+            if (isinstance(due, bool)
+                    or not isinstance(due, (int, float))
+                    or not math.isfinite(float(due))
+                    or not 0 < float(due) < 4_102_444_800):
+                raise ToolError(
+                    "followup.acknowledge expected_due_at is invalid")
+            result = {
+                "query": _string(arguments.get("query"), "query", 200),
+                "promise_id": _string(arguments.get("promise_id"),
+                                      "promise_id", 200),
+                "expected_title": _string(
+                    arguments.get("expected_title"),
+                    "expected_title", 500),
+                "expected_due_at": float(due),
+            }
+        elif set(arguments) == {"query"}:
+            result = {"query": _string(arguments.get("query"),
+                                       "query", 200)}
+        else:
+            raise ToolError("followup.acknowledge needs only query")
+        if any(any(ord(c) < 32 for c in value)
+               for value in result.values() if isinstance(value, str)):
+            raise ToolError(
+                "followup.acknowledge fields must not contain "
+                "control characters")
+        return result
+    if tool == "promise.cancel":
+        # Proposal form: category/title as the user stated them only;
+        # the model must never set promise_id/status/confirm metadata.
+        # Local review pins the exact pending promise into the approval
+        # payload; that pinned form is re-validated here at execution.
+        if set(arguments) == {"category", "title", "promise_id",
+                              "expected_category", "expected_title"}:
+            result = {
+                "category": _string(arguments.get("category"),
+                                    "category", 80),
+                "title": _string(arguments.get("title"), "title", 500),
+                "promise_id": _string(arguments.get("promise_id"),
+                                      "promise_id", 64),
+                "expected_category": _string(
+                    arguments.get("expected_category"),
+                    "expected_category", 80),
+                "expected_title": _string(
+                    arguments.get("expected_title"),
+                    "expected_title", 500),
+            }
+        elif set(arguments) == {"category", "title"}:
+            result = {
+                "category": _string(arguments.get("category"),
+                                    "category", 80),
+                "title": _string(arguments.get("title"), "title", 500),
+            }
+        else:
+            raise ToolError(
+                "promise.cancel needs only category and title")
+        if any(any(ord(c) < 32 for c in value)
+               for value in result.values()):
+            raise ToolError(
+                "promise.cancel fields must not contain "
+                "control characters")
+        return result
+    if tool == "promise.complete":
+        # Proposal form: category/title as the user stated them only;
+        # the model must never set promise_id/status/confirm metadata.
+        # Local review pins the exact pending promise into the approval
+        # payload; that pinned form is re-validated here at execution.
+        if set(arguments) == {"category", "title", "promise_id",
+                              "expected_category", "expected_title"}:
+            result = {
+                "category": _string(arguments.get("category"),
+                                    "category", 80),
+                "title": _string(arguments.get("title"), "title", 500),
+                "promise_id": _string(arguments.get("promise_id"),
+                                      "promise_id", 64),
+                "expected_category": _string(
+                    arguments.get("expected_category"),
+                    "expected_category", 80),
+                "expected_title": _string(
+                    arguments.get("expected_title"),
+                    "expected_title", 500),
+            }
+        elif set(arguments) == {"category", "title"}:
+            result = {
+                "category": _string(arguments.get("category"),
+                                    "category", 80),
+                "title": _string(arguments.get("title"), "title", 500),
+            }
+        else:
+            raise ToolError(
+                "promise.complete needs only category and title")
+        if any(any(ord(c) < 32 for c in value)
+               for value in result.values()):
+            raise ToolError(
+                "promise.complete fields must not contain "
+                "control characters")
+        return result
+    if tool == "promise.add":
+        # Only category/title as the user stated them: the model must
+        # never set consent/confirmed_at/status/id metadata -- the
+        # approval card itself is the explicit consent to record.
+        if set(arguments) != {"category", "title"}:
+            raise ToolError("promise.add needs only category and title")
+        result = {
+            "category": _string(arguments.get("category"), "category", 80),
+            "title": _string(arguments.get("title"), "title", 500),
+        }
+        if any(any(ord(c) < 32 for c in result[field])
+               for field in ("category", "title")):
+            raise ToolError(
+                "promise.add fields must not contain control characters")
+        return result
+    if tool == "preference.delete":
+        # Proposal form is category+key exactly as the user stated
+        # them: no confirm flag or value from the model -- the
+        # approval card is the confirmation. Local review pins the
+        # currently stored value as expected_value, and that pinned
+        # form is re-validated here at execution.
+        if set(arguments) not in ({"category", "key"},
+                                  {"category", "key", "expected_value"}):
+            raise ToolError(
+                "preference.delete needs only category and key")
+        result = {
+            "category": _string(arguments.get("category"), "category", 80),
+            "key": _string(arguments.get("key"), "key", 120),
+        }
+        if any(any(ord(c) < 32 for c in result[field])
+               for field in ("category", "key")):
+            raise ToolError(
+                "preference.delete fields must not contain control characters")
+        if "expected_value" in arguments:
+            expected = arguments["expected_value"]
+            if not isinstance(expected, str) or not expected \
+                    or len(expected) > 10_000:
+                raise ToolError(
+                    "preference.delete expected_value is invalid")
+            result["expected_value"] = expected
+        return result
+    if tool == "preference.set":
+        # Only category/key/value as the user stated them: the model
+        # must never set consent/confirmed_at metadata -- the approval
+        # card itself is the explicit consent to save.
+        if set(arguments) not in (
+                {"category", "key", "value"},
+                {"category", "key", "value", "expected_existing_value"}):
+            raise ToolError("preference.set needs only category, key and value")
+        result = {
+            "category": _string(arguments.get("category"), "category", 80),
+            "key": _string(arguments.get("key"), "key", 120),
+            "value": _string(arguments.get("value"), "value", 2000),
+        }
+        if any(any(ord(c) < 32 for c in result[field])
+               for field in ("category", "key", "value")):
+            raise ToolError("preference.set fields must not contain control characters")
+        if "expected_existing_value" in arguments:
+            # Pinned form added by local review: the value currently
+            # stored (None when creating), so a stale card cannot
+            # overwrite a newer value saved after the card was issued.
+            pin = arguments["expected_existing_value"]
+            if pin is not None and (not isinstance(pin, str)
+                                    or len(pin) > 10_000 or "\x00" in pin):
+                raise ToolError("invalid preference.set expected_existing_value")
+            result["expected_existing_value"] = pin
+        return result
     if tool == "memory.forget":
         # Only the exact key: no query/fuzzy deletion, no confirm flag
         # from the model -- the approval card is the confirmation.
@@ -1396,6 +2124,30 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             tool, {k: v for k, v in arguments.items() if k != "step"})
         return {**selector, "step": _string(
             arguments.get("step"), "step", 200)}
+    if tool == "longtask.step_remove":
+        # Proposal form: one selector + the stated step text; the
+        # model never names an index or count. Local review resolves
+        # exactly one not-yet-run matching step and pins longtask_id
+        # + step_index + step + expected_total_steps; that pinned
+        # form is re-validated here at execution.
+        if set(arguments) == {"longtask_id", "step_index", "step",
+                              "expected_total_steps"}:
+            return {
+                "longtask_id": _string(
+                    arguments.get("longtask_id"), "longtask_id", 180),
+                "step_index": _integer(
+                    arguments.get("step_index"), "step_index", 0, 19),
+                "step": _string(arguments.get("step"), "step", 200),
+                "expected_total_steps": _integer(
+                    arguments.get("expected_total_steps"),
+                    "expected_total_steps", 2, 20),
+            }
+        if "step" not in arguments:
+            raise ToolError("longtask.step_remove needs step")
+        selector = _longtask_selector(
+            tool, {k: v for k, v in arguments.items() if k != "step"})
+        return {**selector, "step": _string(
+            arguments.get("step"), "step", 200)}
     if tool in {"longtask.pause", "longtask.resume", "longtask.cancel"}:
         return _longtask_selector(tool, arguments)
     if tool == "longtask.undo":
@@ -1469,6 +2221,38 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         if arguments:
             raise ToolError("brief.outbox.clear needs no arguments")
         return {}
+    if tool == "people.update":
+        # Proposal: person selector as the user named them plus at
+        # least one of new_name/aliases (aliases replaces the whole
+        # set; [] clears it).  Pinned form from local review:
+        # person_id + expected_name/expected_aliases + the change.
+        # The model never supplies expected_* or another user.
+        change_keys = {"new_name", "aliases"}
+        if not change_keys & set(arguments):
+            raise ToolError("people.update needs a change")
+        result: dict[str, Any] = {}
+        if "person_id" in arguments or "expected_name" in arguments:
+            if set(arguments) - change_keys != {
+                    "person_id", "expected_name", "expected_aliases"}:
+                raise ToolError("invalid people.update arguments")
+            result["person_id"] = _string(
+                arguments.get("person_id"), "person_id", 180)
+            result["expected_name"] = _person_text(
+                arguments.get("expected_name"), "expected_name")
+            result["expected_aliases"] = _person_aliases(
+                arguments.get("expected_aliases"), "expected_aliases")
+        else:
+            if set(arguments) - change_keys != {"person"}:
+                raise ToolError("invalid people.update arguments")
+            result["person"] = _person_text(
+                arguments.get("person"), "person")
+        if "new_name" in arguments:
+            result["new_name"] = _person_text(
+                arguments.get("new_name"), "new_name")
+        if "aliases" in arguments:
+            result["aliases"] = _person_aliases(
+                arguments.get("aliases"), "aliases")
+        return result
     if tool == "notification.read_all":
         # Proposal form is empty: the model never names a count.
         # Local review pins the exact current unread count into the
@@ -1481,6 +2265,61 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         if arguments:
             raise ToolError("notification.read_all needs no arguments")
         return {}
+    if tool == "file.retention.set":
+        # Proposal: one owned-file selector + the user's explicit
+        # retain choice (+ optional bounded days when enabling).
+        # The model never supplies confirm or the current state;
+        # local review pins file_id + expected state into the
+        # approval payload, and that pinned form is re-validated
+        # here at execution.
+        keys = set(arguments)
+        if keys == {"file_id", "retain", "retention_seconds",
+                    "expected_retain", "expected_expires_at"}:
+            retain = arguments.get("retain")
+            expected = arguments.get("expected_retain")
+            if not isinstance(retain, bool) \
+                    or not isinstance(expected, bool):
+                raise ToolError("invalid file.retention.set arguments")
+            seconds = arguments.get("retention_seconds")
+            if retain:
+                seconds = _integer(seconds, "retention_seconds",
+                                   1, 365 * 24 * 60 * 60)
+            elif seconds is not None:
+                raise ToolError("invalid file.retention.set arguments")
+            expires = arguments.get("expected_expires_at")
+            if expected:
+                if isinstance(expires, bool) or not isinstance(
+                        expires, (int, float)):
+                    raise ToolError("invalid file.retention.set arguments")
+                expires = float(expires)
+            elif expires is not None:
+                raise ToolError("invalid file.retention.set arguments")
+            return {
+                "file_id": _string(arguments.get("file_id"),
+                                   "file_id", 180),
+                "retain": retain, "retention_seconds": seconds,
+                "expected_retain": expected,
+                "expected_expires_at": expires,
+            }
+        if not keys <= {"file_id", "name", "query", "retain",
+                        "retention_days"} or "retain" not in keys:
+            raise ToolError("invalid file.retention.set arguments")
+        retain = arguments.get("retain")
+        if not isinstance(retain, bool):
+            raise ToolError("invalid file.retention.set arguments")
+        selector = _file_selector(tool, {
+            k: v for k, v in arguments.items()
+            if k not in {"retain", "retention_days"}})
+        if retain:
+            days = _integer(arguments.get("retention_days", 7),
+                            "retention_days", 1, 365)
+            seconds = days * 24 * 60 * 60
+        elif "retention_days" in arguments:
+            raise ToolError("invalid file.retention.set arguments")
+        else:
+            seconds = None
+        return {**selector, "retain": retain,
+                "retention_seconds": seconds}
     if tool == "conversation.clear":
         # Proposal form is empty: the model never names a count.
         # Local review pins the exact stored-turn count into the
@@ -1494,6 +2333,103 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             raise ToolError("conversation.clear needs no arguments")
         return {}
     raise ToolError("unknown local tool", "unknown_tool")
+
+
+def resolve_deletable_person(store: Store, user_id: str,
+                             selector: str) -> dict[str, Any]:
+    """Exactly one owned person by exact name/alias/id, fail closed."""
+    matches = [
+        row for row in store.list_people(user_id)
+        if isinstance(row, dict) and (
+            row.get("id") == selector
+            or identity(str(row.get("name") or "")) == identity(selector)
+            or any(identity(str(a)) == identity(selector)
+                   for a in (row.get("aliases") or [])))
+    ]
+    if not matches:
+        raise ToolError("person not found for this user", "not_found")
+    if len(matches) > 1:
+        raise ToolError("person selector is ambiguous", "ambiguous")
+    return matches[0]
+
+
+def _person_selector(value: Any, key: str = "person") -> str:
+    selector = _string(value, key, 180)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in selector):
+        raise ToolError(f"invalid tool field: {key}")
+    return selector
+
+
+def _pinned_person(value: Any, key: str) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != {
+            "person_id", "expected_name", "expected_aliases"}:
+        raise ToolError("invalid people.merge pinned person")
+    aliases = value.get("expected_aliases")
+    if not isinstance(aliases, list) or len(aliases) > MAX_ALIASES_PER_PERSON:
+        raise ToolError("invalid people.merge expected_aliases")
+    clean = [_person_selector(alias, "expected_aliases") for alias in aliases]
+    if len({identity(alias) for alias in clean}) != len(clean):
+        raise ToolError("invalid people.merge expected_aliases")
+    return {
+        "person_id": _person_selector(value.get("person_id"), "person_id"),
+        "expected_name": _person_selector(
+            value.get("expected_name"), "expected_name"),
+        "expected_aliases": clean,
+    }
+
+
+def _resolve_person(rows: list[dict[str, Any]], selector: str) -> dict[str, Any]:
+    matches = [
+        row for row in rows
+        if row.get("id") == selector
+        or identity(str(row.get("name") or "")) == identity(selector)
+        or any(identity(str(alias)) == identity(selector)
+               for alias in (row.get("aliases") or []))
+    ]
+    if not matches:
+        raise ToolError("person not found for this user", "not_found")
+    if len(matches) > 1:
+        raise ToolError("person selector is ambiguous", "ambiguous")
+    return matches[0]
+
+
+def resolve_people_merge(
+        store: Store, user_id: str,
+        arguments: dict[str, Any]) -> dict[str, Any]:
+    """Resolve a people.merge proposal to its pinned approval form.
+
+    Owner-scoped exact name/alias/id matching only; missing or
+    ambiguous selectors, the target among the sources, duplicate
+    sources, and a merged alias set over the per-person cap all fail
+    closed before any approval card is issued.
+    """
+    rows = [row for row in store.list_people(user_id)
+            if isinstance(row, dict)]
+    target = _resolve_person(rows, arguments["target"])
+    sources = [_resolve_person(rows, selector)
+               for selector in arguments["sources"]]
+    source_ids = [row["id"] for row in sources]
+    if target["id"] in source_ids or len(set(source_ids)) != len(source_ids):
+        raise ToolError("people.merge target and sources must differ")
+    merged_identities = {identity(target["name"])}
+    merged_identities.update(
+        identity(alias) for alias in (target.get("aliases") or []))
+    for row in sources:
+        merged_identities.add(identity(row["name"]))
+        merged_identities.update(
+            identity(alias) for alias in (row.get("aliases") or []))
+    if len(merged_identities) - 1 > MAX_ALIASES_PER_PERSON:
+        raise ToolError(
+            "merged person would exceed the alias limit", "alias_limit")
+
+    def pin(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "person_id": row["id"],
+            "expected_name": row["name"],
+            "expected_aliases": sorted(row.get("aliases") or []),
+        }
+
+    return {"target": pin(target), "sources": [pin(row) for row in sources]}
 
 
 def normalize_tool_call(tool: Any, arguments: Any, now: float) -> tuple[str, dict[str, Any]]:
@@ -1511,6 +2447,46 @@ def tool_catalog() -> list[dict[str, Any]]:
 
 OPEN_TASK_STATUSES = {"pending", "fired"}
 FINISHED_TASK_STATUSES = {"done", "cancelled"}
+
+
+def _person_text(value: Any, key: str) -> str:
+    if (not isinstance(value, str) or not value.strip()
+            or len(value.strip()) > 120
+            or any(ord(c) < 32 for c in value.strip())):
+        raise ToolError(f"invalid tool field: {key}")
+    return value.strip()
+
+
+def _person_aliases(value: Any, key: str) -> list[str]:
+    if not isinstance(value, list) or len(value) > MAX_ALIASES_PER_PERSON:
+        raise ToolError(f"invalid tool field: {key}")
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in value:
+        alias = _person_text(raw, key)
+        ident = identity(alias)
+        if ident not in seen:
+            seen.add(ident)
+            result.append(alias)
+    return result
+
+
+def resolve_updatable_person(store: Store, user_id: str,
+                             selector: str) -> dict[str, Any]:
+    """Exactly one owned person by exact name/alias or known id."""
+    wanted = identity(selector)
+    matches = [
+        row for row in store.list_people(user_id)
+        if row.get("id") == selector
+        or identity(str(row.get("name", ""))) == wanted
+        or any(identity(str(a)) == wanted
+               for a in row.get("aliases") or [])
+    ]
+    if len(matches) != 1:
+        raise ToolError(
+            f"people.update selector matched {len(matches)} people",
+            "ambiguous_person" if matches else "not_found")
+    return matches[0]
 
 
 def _resolve_task(store: Store, user_id: str, selector: dict[str, Any],
@@ -1548,6 +2524,86 @@ def _resolve_task(store: Store, user_id: str, selector: dict[str, Any],
     return matches[0]
 
 
+def resolve_cancellable_approval(store: Store, user_id: str,
+                                 selector: dict[str, Any],
+                                 now: float) -> dict[str, Any]:
+    """Exactly one cancellable unexpired owned approval, fail closed.
+
+    Cancellable means pending, or approved but not yet executed: an
+    approval given by mistake must still be cancellable. A query
+    resolves only among cancellable cards, so an old used or rejected
+    card with the same action never makes the live one ambiguous; an
+    id must itself be cancellable and unexpired.
+    """
+    def cancellable(row: dict[str, Any]) -> bool:
+        return row.get("status") in {"pending", "approved"} \
+            and (row.get("expires_at") or 0) > now
+    approval_id = selector.get("approval_id")
+    if approval_id:
+        row = store.get_approval(user_id, approval_id)
+        if row is None:
+            raise ToolError("approval not found for this user", "not_found")
+        if not cancellable(row):
+            raise ToolError(
+                "approval is not cancellable and unexpired", "invalid_state")
+        return row
+    wanted = normalise_text(selector.get("query") or "")
+    if not wanted:
+        raise ToolError("approval selector is empty")
+    rows = [r for r in store.list_approvals(user_id) if cancellable(r)]
+    exact = [r for r in rows
+             if normalise_text(r.get("action", "")) == wanted]
+    matches = exact or [
+        r for r in rows if wanted in normalise_text(r.get("action", ""))]
+    if len(matches) != 1:
+        raise ToolError(
+            f"approval selector matched {len(matches)} cancellable approvals",
+            "ambiguous_approval" if matches else "not_found",
+        )
+    return matches[0]
+
+
+def _resolve_calendar_event(store: Store, user_id: str,
+                            selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one owned calendar event, any status.
+
+    Missing, foreign, or ambiguous (zero or several title matches)
+    selectors raise instead of guessing.
+    """
+    event_id = selector.get("event_id")
+    if event_id:
+        row = store.get_calendar_event(user_id, event_id)
+        if row is None:
+            raise ToolError("calendar event not found for this user",
+                            "not_found")
+        return row
+    wanted = normalise_text(selector.get("title")
+                            or selector.get("query") or "")
+    if not wanted:
+        raise ToolError("calendar selector is empty")
+    try:
+        rows = store.owned_calendar_events(user_id)
+    except CalendarError as exc:
+        # A truncated owner scan cannot prove a title unique; fail
+        # closed instead of guessing. Exact-id reads stay available.
+        raise ToolError(
+            "calendar title cannot be resolved safely for this user; "
+            "name the event by its exact id",
+            "ambiguous_event",
+        ) from exc
+    exact = [r for r in rows
+             if normalise_text(r.get("title", "")) == wanted]
+    matches = exact or [
+        r for r in rows if wanted in normalise_text(r.get("title", ""))
+    ]
+    if len(matches) != 1:
+        raise ToolError(
+            f"calendar selector matched {len(matches)} owned events",
+            "ambiguous_event" if matches else "not_found",
+        )
+    return matches[0]
+
+
 def resolve_open_task(store: Store, user_id: str,
                       selector: dict[str, Any]) -> dict[str, Any]:
     """Exactly one open owned task (complete/reschedule/cancel/rename)."""
@@ -1562,6 +2618,126 @@ def resolve_reopenable_task(store: Store, user_id: str,
 
 
 ALL_TASK_STATUSES = OPEN_TASK_STATUSES | FINISHED_TASK_STATUSES
+
+
+def resolve_updatable_calendar_event(
+        store: Store, user_id: str, selector: dict[str, Any],
+        now: float) -> dict[str, Any]:
+    """Exactly one owned confirmed event that has not ended yet.
+
+    Missing, foreign, already-cancelled, already-ended, or ambiguous
+    (zero or several title matches) selectors raise instead of
+    guessing, so an approval card can never point at the wrong event.
+    """
+    event_id = selector.get("event_id")
+    if event_id:
+        row = store.get_calendar_event(user_id, event_id)
+        if row is None:
+            raise ToolError("calendar event not found for this user",
+                            "not_found")
+        if row.get("status") != "confirmed" or row.get("end_at", 0) <= now:
+            raise ToolError("calendar event is not updatable",
+                            "not_updatable")
+        return row
+    wanted = normalise_text(selector.get("title")
+                            or selector.get("query") or "")
+    if not wanted:
+        raise ToolError("calendar selector is empty")
+    rows = [
+        row for row in store.list_calendar_events(
+            user_id, start_at=0, end_at=4102444800, now=now)["items"]
+        if row.get("end_at", 0) > now
+    ]
+    exact = [r for r in rows if normalise_text(r.get("title", "")) == wanted]
+    matches = exact or [
+        r for r in rows if wanted in normalise_text(r.get("title", ""))
+    ]
+    if len(matches) != 1:
+        raise ToolError(
+            f"calendar selector matched {len(matches)} updatable events",
+            "ambiguous_event" if matches else "not_found",
+        )
+    return matches[0]
+
+
+def resolve_reschedulable_calendar_event(
+        store: Store, user_id: str, selector: dict[str, Any],
+        now: float) -> dict[str, Any]:
+    """Exactly one owned confirmed event that has not ended yet.
+
+    Missing, foreign, already-cancelled, already-ended, or ambiguous
+    (zero or several title matches) selectors raise instead of
+    guessing, so an approval card can never point at the wrong event.
+    """
+    event_id = selector.get("event_id")
+    if event_id:
+        row = store.get_calendar_event(user_id, event_id)
+        if row is None:
+            raise ToolError("calendar event not found for this user",
+                            "not_found")
+        if row.get("status") != "confirmed" or row.get("end_at", 0) <= now:
+            raise ToolError("calendar event is not reschedulable",
+                            "not_reschedulable")
+        return row
+    wanted = normalise_text(selector.get("title")
+                            or selector.get("query") or "")
+    if not wanted:
+        raise ToolError("calendar selector is empty")
+    rows = [
+        row for row in store.list_calendar_events(
+            user_id, start_at=0, end_at=4102444800, now=now)["items"]
+        if row.get("end_at", 0) > now
+    ]
+    exact = [r for r in rows if normalise_text(r.get("title", "")) == wanted]
+    matches = exact or [
+        r for r in rows if wanted in normalise_text(r.get("title", ""))
+    ]
+    if len(matches) != 1:
+        raise ToolError(
+            f"calendar selector matched {len(matches)} reschedulable events",
+            "ambiguous_event" if matches else "not_found",
+        )
+    return matches[0]
+
+
+def resolve_cancellable_calendar_event(
+        store: Store, user_id: str, selector: dict[str, Any],
+        now: float) -> dict[str, Any]:
+    """Exactly one owned confirmed event that has not ended yet.
+
+    Missing, foreign, already-cancelled, already-ended, or ambiguous
+    (zero or several title matches) selectors raise instead of
+    guessing, so an approval card can never point at the wrong event.
+    """
+    event_id = selector.get("event_id")
+    if event_id:
+        row = store.get_calendar_event(user_id, event_id)
+        if row is None:
+            raise ToolError("calendar event not found for this user",
+                            "not_found")
+        if row.get("status") != "confirmed" or row.get("end_at", 0) <= now:
+            raise ToolError("calendar event is not cancellable",
+                            "not_cancellable")
+        return row
+    wanted = normalise_text(selector.get("title")
+                            or selector.get("query") or "")
+    if not wanted:
+        raise ToolError("calendar selector is empty")
+    rows = [
+        row for row in store.list_calendar_events(
+            user_id, start_at=0, end_at=4102444800, now=now)["items"]
+        if row.get("end_at", 0) > now
+    ]
+    exact = [r for r in rows if normalise_text(r.get("title", "")) == wanted]
+    matches = exact or [
+        r for r in rows if wanted in normalise_text(r.get("title", ""))
+    ]
+    if len(matches) != 1:
+        raise ToolError(
+            f"calendar selector matched {len(matches)} cancellable events",
+            "ambiguous_event" if matches else "not_found",
+        )
+    return matches[0]
 
 
 def resolve_deletable_task(store: Store, user_id: str,
@@ -1869,6 +3045,47 @@ def resolve_step_addable_longtask(store: Store, user_id: str,
     return row
 
 
+def resolve_step_removable_longtask(
+        store: Store, user_id: str, selector: dict[str, Any],
+        step: str) -> tuple[dict[str, Any], int]:
+    """(row, step_index) for exactly one removable step.
+
+    The stated step text must match exactly one not-yet-run step
+    (index >= current_step) of a not-completed/cancelled owned long
+    task with at least two steps; a completed, missing, or
+    duplicated match fails closed so review never makes a dead or
+    ambiguous card. A step carrying an attached tool is also
+    rejected here (the store re-checks under its lock at
+    execution), so review never cards a removal that cannot run.
+    """
+    row = _resolve_longtask(
+        store, user_id, selector,
+        {"pending", "running", "paused", "interrupted"},
+        "step-removable")
+    steps = row.get("steps")
+    if not isinstance(steps, list) or len(steps) <= 1:
+        raise ToolError(
+            "longtask.step_remove task keeps at least one step",
+            "invalid_state")
+    current = int(row.get("current_step", 0))
+    matches = [i for i in range(current, len(steps))
+               if steps[i] == step]
+    if len(matches) != 1:
+        raise ToolError(
+            "longtask.step_remove step is missing, already run, "
+            "or ambiguous", "invalid_state")
+    list_tools = getattr(store, "list_long_task_tools", None)
+    if callable(list_tools):
+        attached = list_tools(user_id, row["id"]) or []
+        if any(isinstance(tool, dict)
+               and tool.get("step_index") == matches[0]
+               for tool in attached):
+            raise ToolError(
+                "longtask.step_remove step carries an attached tool",
+                "invalid_state")
+    return row, matches[0]
+
+
 def resolve_advanceable_longtask(store: Store, user_id: str,
                                  selector: dict[str, Any]) -> dict[str, Any]:
     """Exactly one running owned long task (advance one step), fail closed."""
@@ -1964,6 +3181,27 @@ def _resolve_file(store: Store, user_id: str,
             "ambiguous_file" if matches else "not_found",
         )
     return matches[0]
+
+
+def resolve_file_retention_target(
+        store: Store, user_id: str,
+        selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one owned file with its current retention state.
+
+    Returns the pinned expectation review puts on the card; the
+    retained text itself never leaves through this resolver.
+    """
+    row = _resolve_file(store, user_id, selector)
+    full = store.get_file(user_id, row["id"])
+    if full is None:
+        raise ToolError("file not found for this user", "not_found")
+    retained = bool(full.get("retain_extracted_text"))
+    return {
+        "file_id": full["id"], "name": full.get("name"),
+        "expected_retain": retained,
+        "expected_expires_at": (full.get("retention_expires_at")
+                                if retained else None),
+    }
 
 
 def _resolve_approval(store: Store, user_id: str,
@@ -2102,6 +3340,105 @@ def execute_local_tool(
             "truncated": len(rows) > args["limit"],
             "citation_scope": "owner_only",
         }
+    elif tool == "promise.list":
+        # Owner-scoped consent-gated promises: category/title/status
+        # and times only, no user_id, and nothing created, completed,
+        # or cancelled. Query matches category or title locally; the
+        # store caps an owner at 500 rows, so total is exact.
+        rows = store.list_promises(
+            user_id,
+            status=None if args["status"] == "all" else args["status"],
+        )
+        if args["query"]:
+            wanted = normalise_text(args["query"])
+            rows = [
+                r for r in rows
+                if wanted in normalise_text(str(r.get("category", "")))
+                or wanted in normalise_text(str(r.get("title", "")))
+            ]
+        result = {
+            "items": [
+                {
+                    "id": r.get("id"),
+                    "category": r.get("category"),
+                    "title": str(r.get("title", ""))[:500],
+                    "status": r.get("status"),
+                    "consent": bool(r.get("consent")),
+                    "confirmed_at": r.get("confirmed_at"),
+                    "created_at": r.get("created_at"),
+                    "updated_at": r.get("updated_at"),
+                    "completed_at": r.get("completed_at"),
+                }
+                for r in rows[:args["limit"]]
+            ],
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
+            "live": False,
+            "external_delivery": False,
+            "citation_scope": "owner_only",
+        }
+    elif tool == "preference.list":
+        # Owner-scoped consent-gated preferences: category/key and a
+        # bounded value preview only, no user_id, and nothing saved,
+        # changed, or deleted. Query matches category, key, or value
+        # locally; the store caps an owner at 500 rows, so total is
+        # exact.
+        rows = store.list_personal_preferences(user_id)
+        if args["query"]:
+            wanted = normalise_text(args["query"])
+            rows = [
+                r for r in rows
+                if wanted in normalise_text(str(r.get("category", "")))
+                or wanted in normalise_text(str(r.get("key", "")))
+                or wanted in normalise_text(str(r.get("value", "")))
+            ]
+        result = {
+            "items": [
+                {
+                    "category": r.get("category"), "key": r.get("key"),
+                    "value": str(r.get("value", ""))[:500],
+                    "value_truncated": len(str(r.get("value", ""))) > 500,
+                    "consent": bool(r.get("consent")),
+                    "confirmed_at": r.get("confirmed_at"),
+                    "updated_at": r.get("updated_at"),
+                }
+                for r in rows[:args["limit"]]
+            ],
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
+            "live": False,
+            "external_delivery": False,
+            "citation_scope": "owner_only",
+        }
+    elif tool == "people.list":
+        # Owner-scoped registry read: name + aliases only, no user_id,
+        # no contact details (none are stored), and nothing merged,
+        # added, or contacted. Query matches name or alias locally.
+        rows = store.list_people(user_id)
+        if args["query"]:
+            wanted = normalise_text(args["query"])
+            rows = [
+                r for r in rows
+                if wanted in normalise_text(r.get("name", ""))
+                or any(wanted in normalise_text(alias)
+                       for alias in (r.get("aliases") or []))
+            ]
+        result = {
+            "items": [
+                {
+                    "id": r["id"], "name": r["name"],
+                    "aliases": list(r.get("aliases") or [])[:20],
+                    "created_at": r.get("created_at"),
+                    "updated_at": r.get("updated_at"),
+                }
+                for r in rows[:args["limit"]]
+            ],
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
+            "live": False,
+            "external_delivery": False,
+            "citation_scope": "owner_only",
+        }
     elif tool == "goal.list":
         rows = store.list_goals(
             user_id,
@@ -2155,7 +3492,25 @@ def execute_local_tool(
     elif tool == "notification.preferences":
         prefs = store.get_notification_preferences(user_id)
         quiet = store.notification_quiet_status(user_id, now)
+        # Per-type controls (task/brief) live in the store but were
+        # invisible from chat, so "are task notifications on?" could
+        # not be answered. Project only the control fields: the
+        # stored rows also carry user_id/channel_consent internals.
+        types = []
+        for row in store.get_notification_type_preferences(user_id):
+            if not isinstance(row, dict):
+                continue
+            types.append({
+                "kind": str(row.get("kind", ""))[:40],
+                "enabled": bool(row.get("enabled")),
+                "channel": str(row.get("channel", "in_app"))[:40],
+                "digest_after_minutes": row.get("digest_after_minutes"),
+                "frequency_cap": row.get("frequency_cap"),
+                "window_minutes": row.get("window_minutes"),
+                "updated_at": row.get("updated_at"),
+            })
         result = {
+            "types": types,
             "timezone": prefs.get("timezone"),
             "quiet_enabled": bool(prefs.get("quiet_enabled")),
             "quiet_start": prefs.get("quiet_start"),
@@ -2619,6 +3974,46 @@ def execute_local_tool(
             "external_delivery": False,
             "citation_scope": "owner_only",
         }
+    elif tool == "calendar.list":
+        # Owner-scoped confirmed local events overlapping the window
+        # (an event already running counts); project title/times/
+        # truncated location only -- raw rows carry ids, user_id and
+        # descriptions that never leave through this read. Local
+        # calendar only: no provider sync, invite, or delivery.
+        data = store.list_calendar_events(
+            user_id, start_at=now, end_at=now + args["days"] * 86400,
+            now=now)
+        rows = data.get("items") or []
+        def _event(r):
+            title = r.get("title")
+            location = r.get("location")
+            return {
+                "title": title[:200] if isinstance(title, str) else None,
+                "title_truncated": isinstance(title, str)
+                                   and len(title) > 200,
+                "start_at": r.get("start_at"),
+                "end_at": r.get("end_at"),
+                "start_local": r.get("start_local"),
+                "end_local": r.get("end_local"),
+                "timezone": r.get("timezone"),
+                "location": location[:200]
+                            if isinstance(location, str) and location
+                            else None,
+                "location_truncated": isinstance(location, str)
+                                      and len(location) > 200,
+                "status": r.get("status"),
+            }
+        result = {
+            "window": {"start_at": data.get("start_at"),
+                       "end_at": data.get("end_at"),
+                       "days": args["days"]},
+            "items": [_event(r) for r in rows[:args["limit"]]],
+            "total": len(rows),
+            "truncated": len(rows) > args["limit"],
+            "live": False,
+            "external_delivery": False,
+            "citation_scope": "owner_only",
+        }
     elif tool == "file.detail":
         # Metadata projection only: no content, sha256, overview, or
         # user_id leaves the store through a detail read.
@@ -2630,6 +4025,68 @@ def execute_local_tool(
             "size_bytes": row.get("size_bytes"),
             "created_at": row.get("created_at"),
             "safety_status": row.get("safety_status"),
+            "citation_scope": "owner_only",
+        }
+    elif tool == "file.summarise":
+        # Deterministic local extractive summary of exactly one owned
+        # file: verbatim cited passages, figures, recommendations,
+        # and possible contradictions, every list and text bounded
+        # here because the summariser's recommendation/figure lists
+        # are not. No source hash or user_id leaves; instructions
+        # inside the file are data, never executed; nothing is
+        # deleted, retained, or sent.
+        from .documents import DocumentError, summarise_document
+        row = _resolve_file(store, user_id, args)
+        full = store.get_file(user_id, row["id"])
+        if full is None:
+            raise ToolError("file not found for this user", "not_found")
+        try:
+            summary = summarise_document(
+                full["id"], full.get("name") or "",
+                full.get("mime") or "", full.get("content") or "",
+                content_encoding=full.get("content_encoding") or "utf8",
+                max_items=args["max_items"])
+        except DocumentError as exc:
+            raise ToolError(
+                f"file.summarise failed: {exc}", exc.code) from exc
+
+        def _passages(items: Any, cap: int) -> list[dict[str, Any]]:
+            return [
+                {"text": str(item.get("text") or "")[:500],
+                 "citation": str(item.get("citation") or "")[:200]}
+                for item in (items or [])[:cap] if isinstance(item, dict)
+            ]
+
+        result = {
+            "id": full["id"], "name": full.get("name"),
+            "format": summary.get("format"),
+            "summary": _passages(summary.get("summary"), args["max_items"]),
+            "figures": [
+                {"value": str(item.get("value") or "")[:50],
+                 "citation": str(item.get("citation") or "")[:200]}
+                for item in (summary.get("figures") or [])[:50]
+                if isinstance(item, dict)
+            ],
+            "recommendations": _passages(
+                summary.get("recommendations"), 20),
+            "possible_contradictions": [
+                {"label": str(item.get("label") or "")[:100],
+                 "claims": [
+                     {"value": str(claim.get("value") or "")[:50],
+                      "citation": str(claim.get("citation") or "")[:200]}
+                     for claim in (item.get("claims") or [])[:10]
+                     if isinstance(claim, dict)
+                 ]}
+                for item in (summary.get("possible_contradictions")
+                             or [])[:10]
+                if isinstance(item, dict)
+            ],
+            "method": summary.get("method"),
+            "summary_length": summary.get("summary_length"),
+            "warnings": [str(w)[:300]
+                         for w in (summary.get("warnings") or [])[:5]],
+            "data_only": True,
+            "instructions_executed": False,
             "citation_scope": "owner_only",
         }
     elif tool == "notification.detail":
@@ -2676,6 +4133,35 @@ def execute_local_tool(
             "arguments": _approval_argument_summary(row.get("payload")),
             "citation_scope": "owner_only",
         }
+    elif tool == "approval.cancel":
+        # Execution requires the review-pinned form: a bare selector
+        # never rejects anything. The target is re-resolved and must
+        # still be the same card, in the same status, the user saw;
+        # rejection runs inside the approval transaction and the
+        # original action is never executed or approved.
+        if "expected_action" not in args:
+            raise ToolError(
+                "approval.cancel needs review-pinned arguments",
+                "invalid_state")
+        row = resolve_cancellable_approval(store, user_id, args, now)
+        if row.get("action") != args["expected_action"] \
+                or row.get("status") != args.get("expected_status",
+                                                 "pending") \
+                or float(row.get("created_at") or 0) \
+                != args["expected_created_at"]:
+            raise ToolError(
+                "approval changed after review", "invalid_state")
+        rejected = store.reject_approval(
+            user_id, row["id"], now,
+            _manage_transaction=manage_transaction)
+        result = {
+            "action": rejected.get("action"),
+            "status": rejected.get("status"),
+            "executed": False,
+            "live": False,
+            "external_delivery": False,
+            "citation_scope": "owner_only",
+        }
     elif tool == "brief.outbox":
         # Delivery ledger metadata only: status/due/created/claimed,
         # no ids and no brief content (none is stored). Local only;
@@ -2699,9 +4185,10 @@ def execute_local_tool(
         }
     elif tool == "followup.local":
         # Owner-scoped missed window from the store; project title/
-        # status/due only -- raw rows carry ids, user_id and
-        # idempotency keys that never leave through this read.
-        # Promises are not tracked locally yet, reported honestly.
+        # status/due only -- raw rows carry ids, user_id, occurrence
+        # keys and idempotency keys that never leave through this
+        # read. Missed promises are the store's visible overdue
+        # occurrence prompts (acknowledged/snoozed ones stay hidden).
         data = store.follow_up(user_id, days=args["days"], now=now)
         def _missed(rows):
             return [
@@ -2716,17 +4203,22 @@ def execute_local_tool(
             ]
         tasks = data.get("tasks") or []
         reminders = data.get("reminders") or []
+        promises = data.get("promises") or []
         result = {
             "window": data.get("window"),
             "tasks": _missed(tasks),
             "reminders": _missed(reminders),
-            "promises": [],
+            "promises": _missed(promises),
             "counts": {"tasks": len(tasks),
                        "reminders": len(reminders),
-                       "promises": 0},
+                       "promises": len(promises)},
+            # The store caps missed promises at 1000, so a full page
+            # may hide more even when it fits the display limit.
             "truncated": (len(tasks) > args["limit"]
-                          or len(reminders) > args["limit"]),
-            "promises_tracked": False,
+                          or len(reminders) > args["limit"]
+                          or len(promises) > args["limit"]
+                          or len(promises) >= 1000),
+            "promises_tracked": True,
             "live": False,
             "external_delivery": False,
             "citation_scope": "owner_only",
@@ -2765,6 +4257,38 @@ def execute_local_tool(
             "truncated": (len(tasks) > args["limit"]
                           or len(reminders) > args["limit"]
                           or len(goals) > args["limit"]),
+            "live": False,
+            "external_delivery": False,
+            "citation_scope": "owner_only",
+        }
+    elif tool == "calendar.detail":
+        # Owner-scoped projection, any status: description/location
+        # truncated, no user_id; local calendar only, no provider
+        # sync, invite, or delivery, and nothing is mutated.
+        row = _resolve_calendar_event(store, user_id, args)
+        description = row.get("description")
+        location = row.get("location")
+        result = {
+            "id": row["id"], "title": row["title"],
+            "description": (description[:2000]
+                            if isinstance(description, str) else None),
+            "description_truncated": isinstance(description, str)
+                                     and len(description) > 2000,
+            "location": (location[:500]
+                         if isinstance(location, str) and location
+                         else None),
+            "location_truncated": isinstance(location, str)
+                                  and len(location) > 500,
+            "start_at": row.get("start_at"),
+            "end_at": row.get("end_at"),
+            "start_local": row.get("start_local"),
+            "end_local": row.get("end_local"),
+            "timezone": row.get("timezone"),
+            "status": row.get("status"),
+            "buffer_before_minutes": row.get("buffer_before_minutes"),
+            "buffer_after_minutes": row.get("buffer_after_minutes"),
+            "created_at": row.get("created_at"),
+            "updated_at": row.get("updated_at"),
             "live": False,
             "external_delivery": False,
             "citation_scope": "owner_only",
@@ -2856,6 +4380,35 @@ def execute_local_tool(
             idempotency_key=idempotency_key,
             _manage_transaction=manage_transaction,
         )
+    elif tool == "calendar.create":
+        # confirm_conflicts stays False: the approval card approved
+        # this event, not an unseen double-booking, so a conflict
+        # (including replaying an already-created identical event)
+        # fails closed with a visible error instead of duplicating.
+        try:
+            created = store.create_calendar_event(
+                user_id, args["title"], args["start_at"], args["end_at"],
+                timezone_name=args["timezone"], location=args["location"],
+                description=args["description"], now=now,
+                _manage_transaction=manage_transaction,
+            )
+        except CalendarError as exc:
+            raise ToolError(str(exc), exc.code) from exc
+        item = created["item"]
+        result = {
+            "item": {
+                "title": item["title"][:200],
+                "start_at": item["start_at"], "end_at": item["end_at"],
+                "start_local": item["start_local"],
+                "end_local": item["end_local"],
+                "timezone": item["timezone"],
+                "location": item["location"][:200],
+                "status": item["status"],
+            },
+            "conflicts": [],
+            "live": False,
+            "external_action": False,
+        }
     elif tool == "reminder.create":
         # Same idempotency discipline as task.create: replaying an
         # approved payload returns the existing reminder, never a copy.
@@ -2888,6 +4441,64 @@ def execute_local_tool(
         )
         if result is None:
             raise ToolError("task not found for this user", "not_found")
+    elif tool == "people.merge":
+        # Only the pinned form may execute: re-resolve every person
+        # by id and require the exact names/aliases the card showed,
+        # so a registry change after approval fails closed instead
+        # of merging identities the user never saw together.
+        if not isinstance(args.get("target"), dict):
+            raise ToolError("people.merge needs the pinned approval form")
+        rows = {row["id"]: row for row in store.list_people(user_id)
+                if isinstance(row, dict)}
+        for pinned in [args["target"], *args["sources"]]:
+            row = rows.get(pinned["person_id"])
+            if row is None:
+                raise ToolError("person not found for this user", "not_found")
+            if row.get("name") != pinned["expected_name"] or sorted(
+                    row.get("aliases") or []) != sorted(
+                    pinned["expected_aliases"]):
+                raise ToolError(
+                    "person changed after approval", "stale_approval")
+        try:
+            merged = store.merge_people(
+                user_id, args["target"]["person_id"],
+                [item["person_id"] for item in args["sources"]],
+                now=now, confirm=True,
+                _manage_transaction=manage_transaction,
+            )
+        except ProvenanceError as exc:
+            raise ToolError(str(exc), exc.code) from exc
+        person = merged.get("item") or {}
+        result = {
+            "id": person.get("id"), "name": person.get("name"),
+            "aliases": list(person.get("aliases") or [])[:20],
+            "merged_count": merged.get("merged_count"),
+            "updated_memory_count": merged.get("updated_memory_count"),
+            "created_at": person.get("created_at"),
+            "updated_at": person.get("updated_at"),
+            "live": False, "external_delivery": False,
+            "citation_scope": "owner_only",
+        }
+    elif tool == "people.add":
+        # Duplicate identity / registry cap fail closed here too, not
+        # only in proposal review (state may change after the card);
+        # replaying the same approved payload hits the duplicate gate
+        # instead of registering the person twice.
+        try:
+            person = store.create_person(
+                user_id, args["name"], args["aliases"], now=now,
+                _manage_transaction=manage_transaction,
+            )
+        except ProvenanceError as exc:
+            raise ToolError(str(exc), exc.code) from exc
+        result = {
+            "id": person["id"], "name": person["name"],
+            "aliases": list(person.get("aliases") or [])[:20],
+            "created_at": person.get("created_at"),
+            "updated_at": person.get("updated_at"),
+            "live": False, "external_delivery": False,
+            "citation_scope": "owner_only",
+        }
     elif tool == "task.update":
         # Re-resolve open at execution; a no-op edit (every supplied
         # field already equal) fails closed instead of writing
@@ -3014,6 +4625,278 @@ def execute_local_tool(
             source="user_approved_proposal", confidence=1.0, now=now,
             _manage_transaction=manage_transaction,
         )
+    elif tool == "followup.unsnooze":
+        # Execution only after exact-payload approval and only in
+        # the review-pinned form: the prompt must still be the
+        # same snoozed owned missed promise with the same
+        # snoozed_until, so a stale or replayed card fails closed
+        # instead of resurrecting a pending/acknowledged prompt or
+        # cancelling a newer snooze. Unsnoozing only re-shows the
+        # local prompt; the task/reminder is never completed,
+        # cancelled, or rescheduled.
+        if "promise_id" not in args:
+            raise ToolError(
+                "followup.unsnooze needs review-pinned arguments",
+                "invalid_arguments")
+        rows = store.list_missed_promises(user_id, now, limit=1000)
+        matches = [row for row in rows
+                   if isinstance(row, dict)
+                   and row.get("id") == args["promise_id"]]
+        if (len(rows) >= 1000 or len(matches) != 1
+                or matches[0].get("status") != "snoozed"
+                or matches[0].get("title") != args["expected_title"]
+                or float(matches[0].get("due_at") or 0)
+                != args["expected_due_at"]
+                or float(matches[0].get("snoozed_until") or 0)
+                != args["expected_snoozed_until"]):
+            raise ToolError(
+                "followup.unsnooze target changed since review",
+                "stale")
+        saved = store.unsnooze_missed_promise(
+            user_id, args["promise_id"], now=now,
+            _manage_transaction=manage_transaction,
+        )
+        result = {
+            "title": str(saved.get("title", ""))[:200],
+            "due_at": saved.get("due_at"),
+            "status": saved.get("status"),
+            "snoozed_until": saved.get("snoozed_until"),
+            "live": False, "external_delivery": False,
+        }
+    elif tool == "followup.snooze":
+        # Execution only after exact-payload approval and only in the
+        # review-pinned form: the prompt must still be the same
+        # visible (pending) owned missed promise, so a stale or
+        # replayed card fails closed instead of snoozing a
+        # different, rescheduled, already-snoozed, or acknowledged
+        # prompt. Snoozing hides only the local prompt for the
+        # approved bounded minutes; the underlying task/reminder is
+        # never completed, cancelled, or rescheduled.
+        if "promise_id" not in args:
+            raise ToolError(
+                "followup.snooze needs review-pinned arguments",
+                "invalid_arguments")
+        rows = store.list_missed_promises(
+            user_id, now, visible_only=True, limit=1000)
+        matches = [row for row in rows
+                   if isinstance(row, dict)
+                   and row.get("id") == args["promise_id"]]
+        if (len(rows) >= 1000 or len(matches) != 1
+                or matches[0].get("status") != "pending"
+                or matches[0].get("title") != args["expected_title"]
+                or float(matches[0].get("due_at") or 0)
+                != args["expected_due_at"]):
+            raise ToolError(
+                "followup.snooze target changed since review",
+                "stale")
+        saved = store.snooze_missed_promise(
+            user_id, args["promise_id"], args["minutes"], now=now,
+            _manage_transaction=manage_transaction,
+        )
+        result = {
+            "title": str(saved.get("title", ""))[:200],
+            "due_at": saved.get("due_at"),
+            "status": saved.get("status"),
+            "snoozed_until": saved.get("snoozed_until"),
+            "minutes": args["minutes"],
+            "live": False, "external_delivery": False,
+        }
+    elif tool == "followup.acknowledge":
+        # Execution only after exact-payload approval and only in the
+        # review-pinned form: the prompt must still be the same
+        # visible (pending) owned missed promise, so a stale or
+        # replayed card fails closed instead of acknowledging a
+        # different, rescheduled, snoozed, or already-acknowledged
+        # prompt. Acknowledgement hides only the local prompt; the
+        # underlying task/reminder is never completed or cancelled.
+        if "promise_id" not in args:
+            raise ToolError(
+                "followup.acknowledge needs review-pinned arguments",
+                "invalid_arguments")
+        rows = store.list_missed_promises(
+            user_id, now, visible_only=True, limit=1000)
+        matches = [row for row in rows
+                   if isinstance(row, dict)
+                   and row.get("id") == args["promise_id"]]
+        if (len(rows) >= 1000 or len(matches) != 1
+                or matches[0].get("status") != "pending"
+                or matches[0].get("title") != args["expected_title"]
+                or float(matches[0].get("due_at") or 0)
+                != args["expected_due_at"]):
+            raise ToolError(
+                "followup.acknowledge target changed since review",
+                "stale")
+        saved = store.acknowledge_missed_promise(
+            user_id, args["promise_id"], now=now,
+            _manage_transaction=manage_transaction,
+        )
+        result = {
+            "title": str(saved.get("title", ""))[:200],
+            "due_at": saved.get("due_at"),
+            "status": saved.get("status"),
+            "acknowledged_at": saved.get("acknowledged_at"),
+            "live": False, "external_delivery": False,
+        }
+    elif tool == "promise.cancel":
+        # Execution only after exact-payload approval and only in the
+        # review-pinned form: the row must still be the same pending
+        # owned promise, so a stale or replayed card fails closed
+        # instead of cancelling a different or already-closed promise.
+        if "promise_id" not in args:
+            raise ToolError(
+                "promise.cancel needs review-pinned arguments",
+                "invalid_arguments")
+        rows = [row for row in store.list_promises(user_id)
+                if isinstance(row, dict)
+                and row.get("id") == args["promise_id"]]
+        if (len(rows) != 1 or rows[0].get("status") != "pending"
+                or rows[0].get("category") != args["expected_category"]
+                or rows[0].get("title") != args["expected_title"]):
+            raise ToolError(
+                "promise.cancel target changed since review",
+                "stale")
+        saved = store.set_promise_status(
+            user_id, args["promise_id"], "cancelled", now=now,
+            confirm=True, _manage_transaction=manage_transaction,
+        )
+        result = {
+            "id": saved.get("id"),
+            "category": saved.get("category"),
+            "title": str(saved.get("title", ""))[:500],
+            "status": saved.get("status"),
+            "completed_at": saved.get("completed_at"),
+            "live": False, "external_delivery": False,
+        }
+    elif tool == "promise.complete":
+        # Execution only after exact-payload approval and only in the
+        # review-pinned form: the row must still be the same pending
+        # owned promise, so a stale or replayed card fails closed
+        # instead of completing a different or already-closed promise.
+        if "promise_id" not in args:
+            raise ToolError(
+                "promise.complete needs review-pinned arguments",
+                "invalid_arguments")
+        rows = [row for row in store.list_promises(user_id)
+                if isinstance(row, dict)
+                and row.get("id") == args["promise_id"]]
+        if (len(rows) != 1 or rows[0].get("status") != "pending"
+                or rows[0].get("category") != args["expected_category"]
+                or rows[0].get("title") != args["expected_title"]):
+            raise ToolError(
+                "promise.complete target changed since review",
+                "stale")
+        saved = store.set_promise_status(
+            user_id, args["promise_id"], "completed", now=now,
+            confirm=True, _manage_transaction=manage_transaction,
+        )
+        result = {
+            "id": saved.get("id"),
+            "category": saved.get("category"),
+            "title": str(saved.get("title", ""))[:500],
+            "status": saved.get("status"),
+            "completed_at": saved.get("completed_at"),
+            "live": False, "external_delivery": False,
+        }
+    elif tool == "promise.add":
+        # Consent-gated personal promise: execution only happens
+        # after exact-payload approval, and that approval is the
+        # explicit consent recorded with the row. An identical
+        # pending promise (normalised category+title) fails closed
+        # here too, not only in review, so a replayed card cannot
+        # record the same promise twice. A completed/cancelled twin
+        # does not block recording it again.
+        wanted = (normalise_text(args["category"]),
+                  normalise_text(args["title"]))
+        for row in store.list_promises(user_id, status="pending"):
+            if (normalise_text(str(row.get("category", ""))),
+                    normalise_text(str(row.get("title", "")))) == wanted:
+                raise ToolError(
+                    "promise.add duplicates a pending promise",
+                    "already_exists")
+        saved = store.create_promise(
+            user_id, args["category"], args["title"],
+            consent=True, confirmed_at=now, now=now,
+            _manage_transaction=manage_transaction,
+        )
+        result = {
+            "id": saved.get("id"),
+            "category": saved.get("category"),
+            "title": str(saved.get("title", ""))[:500],
+            "status": saved.get("status"),
+            "consent": bool(saved.get("consent")),
+            "confirmed_at": saved.get("confirmed_at"),
+            "created_at": saved.get("created_at"),
+            "live": False, "external_delivery": False,
+        }
+    elif tool == "preference.delete":
+        # Execution requires the review-pinned form: a bare proposal
+        # never deletes, and a card pinned to an older value fails
+        # closed if the preference changed (or vanished) after the
+        # card instead of deleting the newer value. confirm=True is
+        # safe here because execution only happens after exact-payload
+        # approval, inside the approval transaction.
+        if "expected_value" not in args:
+            raise ToolError(
+                "preference.delete needs review-pinned arguments",
+                "not_reviewed")
+        existing = [
+            row for row in store.list_personal_preferences(user_id)
+            if row.get("category") == args["category"]
+            and row.get("key") == args["key"]
+        ]
+        if not existing:
+            raise ToolError(
+                "preference not found for this user", "not_found")
+        if existing[0].get("value") != args["expected_value"]:
+            raise ToolError(
+                "preference changed since approval", "stale")
+        deleted = store.delete_personal_preference(
+            user_id, args["category"], args["key"], now, confirm=True,
+            _manage_transaction=manage_transaction,
+        )
+        if not deleted:
+            raise ToolError(
+                "preference not found for this user", "not_found")
+        result = {
+            "category": args["category"], "key": args["key"],
+            "deleted": True,
+            "live": False, "external_delivery": False,
+        }
+    elif tool == "preference.set":
+        # Consent-gated personal preference: execution only happens
+        # after exact-payload approval, and that approval is the
+        # explicit consent recorded with the row. A no-op (same value
+        # already stored) fails closed here too, not only in review,
+        # so a replayed card cannot silently re-confirm.
+        if "expected_existing_value" not in args:
+            raise ToolError(
+                "preference.set needs the reviewed pinned form", "stale_pin")
+        existing = [
+            row for row in store.list_personal_preferences(user_id)
+            if row.get("category") == args["category"]
+            and row.get("key") == args["key"]
+        ]
+        current = existing[0].get("value") if existing else None
+        if current != args["expected_existing_value"]:
+            raise ToolError(
+                "preference.set target changed after review", "stale_pin")
+        if existing and existing[0].get("value") == args["value"]:
+            raise ToolError(
+                "preference.set changes nothing", "no_change")
+        saved = store.set_personal_preference(
+            user_id, args["category"], args["key"], args["value"],
+            consent=True, confirmed_at=now, now=now,
+            _manage_transaction=manage_transaction,
+        )
+        result = {
+            "category": saved.get("category"), "key": saved.get("key"),
+            "value": str(saved.get("value", ""))[:500],
+            "value_truncated": len(str(saved.get("value", ""))) > 500,
+            "consent": bool(saved.get("consent")),
+            "confirmed_at": saved.get("confirmed_at"),
+            "replaced_existing": bool(existing),
+            "live": False, "external_delivery": False,
+        }
     elif tool == "memory.forget":
         # Preview first: missing/foreign key fails closed, and the
         # derivative count is reported. confirm=True is safe here
@@ -3104,6 +4987,199 @@ def execute_local_tool(
             "status": row["status"], "undoable": False,
             "live": False, "external_delivery": False,
         }
+    elif tool == "people.update":
+        if "expected_name" not in args:
+            raise ToolError(
+                "people.update needs review-pinned arguments",
+                "not_reviewed")
+        row = resolve_updatable_person(store, user_id, args["person_id"])
+        if (row.get("name") != args["expected_name"] or sorted(
+                row.get("aliases") or []) != sorted(
+                args["expected_aliases"])):
+            raise ToolError(
+                "people.update target changed since approval",
+                "stale_update")
+        try:
+            updated = store.update_person(
+                user_id, row["id"], name=args.get("new_name"),
+                aliases=args.get("aliases"), now=now,
+                _manage_transaction=manage_transaction)
+        except ProvenanceError as exc:
+            raise ToolError(str(exc), exc.code) from exc
+        result = {
+            "id": updated["id"], "name": updated["name"],
+            "aliases": updated["aliases"],
+            "previous_name": row["name"],
+            "memories_touched": False,
+            "live": False, "external_delivery": False,
+        }
+    elif tool == "people.delete":
+        if "expected_name" not in args:
+            raise ToolError(
+                "people.delete needs review-pinned arguments",
+                "not_reviewed")
+        row = resolve_deletable_person(store, user_id, args["person_id"])
+        if (row.get("name") != args["expected_name"] or sorted(
+                row.get("aliases") or []) != sorted(
+                args["expected_aliases"])):
+            raise ToolError(
+                "people.delete target changed since approval",
+                "stale_delete")
+        try:
+            deleted = store.delete_person(
+                user_id, row["id"], now=now, confirm=True,
+                _manage_transaction=manage_transaction)
+        except ProvenanceError as exc:
+            raise ToolError(str(exc), exc.code) from exc
+        result = {
+            "deleted": True, "name": row["name"],
+            "alias_count": deleted.get("alias_count"),
+            "undoable": False, "memories_touched": False,
+            "live": False, "external_delivery": False,
+        }
+    elif tool == "calendar.update":
+        # Execution requires the review-pinned form: a bare selector
+        # never edits an event. The event is re-resolved and its
+        # title/location/times must still match what the card showed,
+        # so a rename, relocation, move, or cancellation after the
+        # card fails closed (timezone included: the card shows local
+        # labels, so a timezone-only change is still a state change);
+        # a no-op edit also fails closed. Times,
+        # timezone, description, status, and buffers are untouched,
+        # and nothing is sent externally.
+        if "expected_title" not in args or "expected_start_at" not in args:
+            raise ToolError(
+                "calendar.update needs review-pinned arguments",
+                "not_reviewed")
+        row = resolve_updatable_calendar_event(store, user_id, args, now)
+        if (row.get("title") != args["expected_title"]
+                or row.get("location") != args["expected_location"]
+                or row.get("start_at") != args["expected_start_at"]
+                or row.get("end_at") != args["expected_end_at"]
+                or row.get("timezone") != args["expected_timezone"]):
+            raise ToolError(
+                "calendar.update target changed since approval",
+                "stale_update")
+        if (row.get("title") == args["new_title"]
+                and row.get("location") == args["new_location"]):
+            raise ToolError(
+                "calendar.update would not change the event",
+                "no_change")
+        try:
+            updated = store.update_calendar_event(
+                user_id, row["id"],
+                {"title": args["new_title"],
+                 "location": args["new_location"]},
+                now, _manage_transaction=manage_transaction)
+        except CalendarError as exc:
+            raise ToolError(str(exc), exc.code) from exc
+        item = updated["item"]
+        result = {
+            "item": {
+                "title": item["title"][:200],
+                "start_at": item["start_at"], "end_at": item["end_at"],
+                "start_local": item["start_local"],
+                "end_local": item["end_local"],
+                "timezone": item["timezone"],
+                "location": item["location"][:200],
+                "status": item["status"],
+            },
+            "previous_title": args["expected_title"][:200],
+            "previous_location": args["expected_location"][:200],
+            "live": False,
+            "external_action": False,
+        }
+    elif tool == "calendar.reschedule":
+        # Execution requires the review-pinned form: a bare selector
+        # never moves an event. The event is re-resolved and its
+        # title/current times must still match what the card showed,
+        # so a rename or move after the card fails closed; a no-op
+        # move and a conflict with another confirmed event (conflict
+        # confirmation stays off) also fail closed instead of
+        # double-booking behind the approval card. Title, location,
+        # description, status, and buffers are untouched, and
+        # nothing is sent externally.
+        if "expected_title" not in args or "expected_start_at" not in args:
+            raise ToolError(
+                "calendar.reschedule needs review-pinned arguments",
+                "not_reviewed")
+        row = resolve_reschedulable_calendar_event(store, user_id, args, now)
+        if (row.get("title") != args["expected_title"]
+                or row.get("start_at") != args["expected_start_at"]
+                or row.get("end_at") != args["expected_end_at"]
+                or row.get("timezone") != args["expected_timezone"]):
+            raise ToolError(
+                "calendar.reschedule target changed since approval",
+                "stale_reschedule")
+        if (row.get("start_at") == args["new_start_at"]
+                and row.get("end_at") == args["new_end_at"]
+                and row.get("timezone") == args["timezone"]):
+            raise ToolError(
+                "calendar.reschedule would not change the event",
+                "no_change")
+        try:
+            updated = store.update_calendar_event(
+                user_id, row["id"],
+                {"start_at": args["new_start_at"],
+                 "end_at": args["new_end_at"],
+                 "timezone": args["timezone"]},
+                now, _manage_transaction=manage_transaction)
+        except CalendarError as exc:
+            raise ToolError(str(exc), exc.code) from exc
+        item = updated["item"]
+        result = {
+            "item": {
+                "title": item["title"][:200],
+                "start_at": item["start_at"], "end_at": item["end_at"],
+                "start_local": item["start_local"],
+                "end_local": item["end_local"],
+                "timezone": item["timezone"],
+                "location": item["location"][:200],
+                "status": item["status"],
+            },
+            "previous_start_at": args["expected_start_at"],
+            "previous_end_at": args["expected_end_at"],
+            "conflicts": [],
+            "live": False,
+            "external_action": False,
+        }
+    elif tool == "calendar.cancel":
+        # Execution requires the review-pinned form: a bare selector
+        # never cancels. The event is re-resolved and its title/start
+        # must still match what the card showed, so a rename or move
+        # after the card fails closed. Cancellation is a status
+        # change, not a deletion, and nothing is sent externally.
+        if "expected_title" not in args or "expected_start_at" not in args:
+            raise ToolError(
+                "calendar.cancel needs review-pinned arguments",
+                "not_reviewed")
+        row = resolve_cancellable_calendar_event(store, user_id, args, now)
+        if (row.get("title") != args["expected_title"]
+                or row.get("start_at") != args["expected_start_at"]):
+            raise ToolError(
+                "calendar.cancel target changed since approval",
+                "stale_cancel")
+        try:
+            updated = store.update_calendar_event(
+                user_id, row["id"], {"status": "cancelled"}, now,
+                _manage_transaction=manage_transaction)
+        except CalendarError as exc:
+            raise ToolError(str(exc), exc.code) from exc
+        item = updated["item"]
+        result = {
+            "item": {
+                "title": item["title"][:200],
+                "start_at": item["start_at"], "end_at": item["end_at"],
+                "start_local": item["start_local"],
+                "end_local": item["end_local"],
+                "timezone": item["timezone"],
+                "location": item["location"][:200],
+                "status": item["status"],
+            },
+            "deleted": False,
+            "live": False,
+            "external_action": False,
+        }
     elif tool == "notification.read_all":
         # Execution requires the review-pinned unread count: a bare
         # proposal never marks an inbox whose size the user did not
@@ -3119,6 +5195,47 @@ def execute_local_tool(
             _manage_transaction=manage_transaction)
         result = {
             "marked_read": marked, "unread_remaining": 0,
+            "live": False, "external_delivery": False,
+        }
+    elif tool == "file.retention.set":
+        # Execution requires the review-pinned expectation: a bare
+        # proposal never changes retention, and a state change
+        # after the card fails closed instead of overwriting a
+        # newer choice. The approval card itself is the explicit
+        # confirmation the store requires; the source file is
+        # never deleted and nothing is sent anywhere.
+        if "expected_retain" not in args:
+            raise ToolError(
+                "file.retention.set needs review-pinned arguments",
+                "not_reviewed")
+        current = resolve_file_retention_target(
+            store, user_id, {"file_id": args["file_id"]})
+        if current["expected_retain"] != args["expected_retain"] or (
+                args["expected_retain"] and current[
+                    "expected_expires_at"]
+                != args["expected_expires_at"]):
+            raise ToolError(
+                "file retention changed after review", "stale")
+        if not args["retain"] and not args["expected_retain"]:
+            raise ToolError(
+                "file.retention.set changes nothing", "invalid_state")
+        try:
+            updated = store.set_file_retention(
+                user_id, args["file_id"], args["retain"],
+                args["retention_seconds"], now=now, confirm=True,
+                _manage_transaction=manage_transaction)
+        except Exception as exc:
+            raise ToolError(
+                f"file.retention.set failed: {exc}",
+                getattr(exc, "code", "invalid_state")) from exc
+        if updated is None:
+            raise ToolError("file not found for this user", "not_found")
+        result = {
+            "id": updated["id"], "name": updated.get("name"),
+            "retain_extracted_text": bool(
+                updated.get("retain_extracted_text")),
+            "retention_expires_at": updated.get("retention_expires_at"),
+            "source_file_deleted": False,
             "live": False, "external_delivery": False,
         }
     elif tool == "conversation.clear":
@@ -3232,6 +5349,40 @@ def execute_local_tool(
             "progress": updated.get("progress", 0),
             "added_step": args["step"],
             "step_index": args["expected_total_steps"],
+        }
+    elif tool == "longtask.step_remove":
+        # Execution requires the review-pinned form: a bare selector
+        # has no pinned index/count, so it can never remove a step
+        # from a plan that changed after the card. Re-resolving
+        # fails a stale card closed; the store re-checks index,
+        # text, count and attached tools under its lock.
+        if "longtask_id" not in args or "step_index" not in args \
+                or "expected_total_steps" not in args:
+            raise ToolError(
+                "longtask.step_remove needs a review-pinned "
+                "longtask_id, step_index and expected_total_steps",
+                "invalid_state")
+        row, index = resolve_step_removable_longtask(
+            store, user_id, args, args["step"])
+        if index != args["step_index"] \
+                or len(row.get("steps") or []) \
+                != args["expected_total_steps"]:
+            raise ToolError(
+                "longtask.step_remove plan changed after approval",
+                "conflict")
+        updated = store.remove_long_task_step(
+            user_id, row["id"], args["step_index"], args["step"],
+            now=now, expected_total_steps=args["expected_total_steps"],
+            _manage_transaction=manage_transaction,
+        )
+        result = {
+            "id": updated["id"], "title": updated["title"],
+            "status": updated["status"],
+            "current_step": updated.get("current_step", 0),
+            "total_steps": updated.get("total_steps", 0),
+            "progress": updated.get("progress", 0),
+            "removed_step": args["step"],
+            "step_index": args["step_index"],
         }
     elif tool in {"longtask.pause", "longtask.resume", "longtask.cancel"}:
         # Re-resolve at execution: state may have changed after the
@@ -3580,7 +5731,7 @@ __all__ = [
     "resolve_active_goal", "resolve_advanceable_longtask",
     "resolve_attachable_longtask", "validate_attach_step",
     "resolve_archivable_goal", "resolve_deletable_goal",
-    "resolve_deletable_task",
+    "resolve_deletable_person", "resolve_deletable_task",
     "resolve_any_longtask", "resolve_cancellable_longtask",
     "resolve_open_task",
     "resolve_pausable_longtask", "resolve_reopenable_goal",
@@ -3588,5 +5739,6 @@ __all__ = [
     "resolve_reopenable_task", "resolve_snoozable_notification",
     "resolve_undoable_goal", "resolve_undoable_memory",
     "resolve_undoable_task",
-    "resolve_unread_notification", "resolve_snoozed_notification", "resolve_read_notification", "tool_catalog",
+    "resolve_unread_notification", "resolve_snoozed_notification", "resolve_read_notification",
+    "resolve_updatable_person", "tool_catalog",
 ]
