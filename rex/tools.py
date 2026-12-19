@@ -39,7 +39,7 @@ READ_ONLY_TOOLS = {
     "conversation.search", "data.summary", "memory.review",
     "promise.list",
     "preference.list",
-    "people.list",
+    "people.list", "calendar.detail",
 }
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
@@ -63,7 +63,12 @@ WRITE_TOOLS = {
     "preference.delete",
     "preference.set",
     "longtask.delete", "notification.read_all", "notification.unsnooze",
-    "notification.unread", "calendar.create",
+    "notification.unread", "calendar.create", "calendar.cancel",
+    "calendar.reschedule", "calendar.update", "approval.cancel",
+    "people.add", "people.merge", "people.delete", "people.update",
+    "promise.add", "promise.complete", "promise.cancel",
+    "file.retention.set", "followup.acknowledge", "followup.snooze",
+    "followup.unsnooze",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {

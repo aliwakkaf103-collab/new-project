@@ -39,7 +39,7 @@ def test_catalog_unchanged_read_only():
     entry = {i["id"]: i for i in tool_catalog()}["notification.preferences"]
     assert entry["kind"] == "read"
     assert entry["live"] is False and entry["external_action"] is False
-    assert len(tool_catalog()) == 82
+    assert len(tool_catalog()) == 107
 
 
 def test_prompt_routes_per_type_questions():

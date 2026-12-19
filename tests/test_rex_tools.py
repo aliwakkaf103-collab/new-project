@@ -33,7 +33,7 @@ def test_tool_api_read_write_approval_and_exact_payload(tmp_path):
         assert kinds.count("read") == 41
         assert kinds.count("write") == 66
         by_id = {item["id"]: item["kind"] for item in catalog}
-        assert len(by_id) == 83
+        assert len(by_id) == 107
         for tool_id, kind in {
             "memory.search": "read",
             "file.search": "read",
