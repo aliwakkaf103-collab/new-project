@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from contextlib import nullcontext
 from typing import Any
 
 NOTIFICATION_KINDS = ("task", "brief")
@@ -66,7 +67,11 @@ class NotificationMixin:
         self, user_id: str, kind: str, enabled: bool, channel: str = "in_app",
         channel_consent: bool = True, digest_after_minutes: int = 0,
         frequency_cap: int = 0, window_minutes: int = 60, now: float | None = None,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any]:
+        # _manage_transaction=False lets an approval executor update the
+        # control inside the approval-consumption transaction, so the
+        # card and the change commit or roll back together.
         _kind(kind)
         if not isinstance(enabled, bool) or not isinstance(channel_consent, bool):
             raise NotificationControlError("invalid notification control")
@@ -76,7 +81,8 @@ class NotificationMixin:
         cap = _integer(frequency_cap, "frequency cap", 0, MAX_NOTIFICATION_FREQUENCY_CAP)
         window = _integer(window_minutes, "frequency window", 1, MAX_NOTIFICATION_WINDOW_MINUTES)
         now = float(time.time() if now is None else now)
-        with self.lock, self.db:
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
             self.db.execute(
                 """
                 INSERT INTO notification_type_preferences(
