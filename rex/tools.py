@@ -53,7 +53,7 @@ WRITE_TOOLS = {
     "occurrence.reschedule", "notification.preferences.set",
     "conversation.preferences.set", "brief.outbox.clear",
     "conversation.clear", "task.delete", "goal.delete",
-    "longtask.delete", "notification.read_all", "notification.unsnooze",
+    "longtask.delete", "notification.read_all", "notification.unsnooze", "notification.type.set",
     "notification.unread",
 }
 TOOL_DEFINITIONS = {
@@ -348,6 +348,10 @@ TOOL_DEFINITIONS = {
     "notification.preferences.set": {
         "title": "ضبط تفضيلات الإشعارات المحلية", "kind": "write",
         "description": "ضبط المنطقة الزمنية وساعات الهدوء المحلية كما ذكرها المستخدم بعد موافقة تطابق الحمولة تماماً؛ الإشعارات محلية ولا تُرسل خارجيًا.",
+    },
+    "notification.type.set": {
+        "title": "ضبط إشعارات نوع محلي", "kind": "write",
+        "description": "تفعيل أو إيقاف إشعارات المهام أو الموجز المحلية وضبط تأخير التجميع وحد التكرار ونافذته كما ذكرها المستخدم بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت الحالة الحالية والهدف قبل البطاقة، والقناة داخل التطبيق فقط ولا يُرسل شي خارجيًا.",
     },
     "brief.outbox.clear": {
         "title": "مسح سجل الموجزات المحلية",
@@ -829,6 +833,47 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             except ScheduleError as exc:
                 raise ToolError(str(exc)) from exc
             result["timezone"] = timezone.strip()
+        return result
+    if tool == "notification.type.set":
+        # Proposal form: kind (task/brief) plus any subset of enabled /
+        # digest_after_minutes / frequency_cap / window_minutes the user
+        # stated. Local review pins the full target plus the expected
+        # current state (expected_*); that pinned form is re-validated
+        # here at execution. The model can never name a user, a channel,
+        # or channel consent — delivery stays in-app only.
+        fields = {"enabled", "digest_after_minutes", "frequency_cap",
+                  "window_minutes"}
+        expected = {"expected_" + f for f in fields}
+        allowed = {"kind"} | fields | expected
+        if not set(arguments) <= allowed or "kind" not in arguments:
+            raise ToolError(
+                "notification.type.set needs kind and enabled, "
+                "digest_after_minutes, frequency_cap and/or "
+                "window_minutes only")
+        if arguments["kind"] not in ("task", "brief"):
+            raise ToolError("notification.type.set kind must be task or brief")
+        if set(arguments) & expected and not (
+                expected <= set(arguments) and fields <= set(arguments)):
+            raise ToolError("notification.type.set pinned form is incomplete")
+        if not (set(arguments) & fields):
+            raise ToolError(
+                "notification.type.set needs at least one stated control")
+        bounds = {"digest_after_minutes": (0, 7 * 24 * 60),
+                  "frequency_cap": (0, 1000),
+                  "window_minutes": (1, 7 * 24 * 60)}
+        result: dict[str, Any] = {"kind": arguments["kind"]}
+        for key in sorted(fields | expected):
+            if key not in arguments:
+                continue
+            base_key = key.removeprefix("expected_")
+            if base_key == "enabled":
+                if not isinstance(arguments[key], bool):
+                    raise ToolError(
+                        f"notification.type.set {key} must be a boolean")
+                result[key] = arguments[key]
+            else:
+                lo, hi = bounds[base_key]
+                result[key] = _integer(arguments[key], key, lo, hi)
         return result
     if tool == "conversation.preferences.set":
         # Proposal form: any subset of enabled / max_turns /
@@ -3473,6 +3518,46 @@ def execute_local_tool(
             "quiet_enabled": bool(updated.get("quiet_enabled")),
             "quiet_start": updated.get("quiet_start"),
             "quiet_end": updated.get("quiet_end"),
+            "updated_at": updated.get("updated_at"),
+            "live": False,
+            "external_delivery": False,
+        }
+    elif tool == "notification.type.set":
+        # Execution requires the review-pinned target plus expected
+        # current state; a bare proposal can never guess unstated
+        # fields, and a card approved against an older state fails
+        # closed instead of overwriting a newer change.
+        fields = ("enabled", "digest_after_minutes", "frequency_cap",
+                  "window_minutes")
+        pinned = {"kind", *fields, *("expected_" + f for f in fields)}
+        if set(args) != pinned:
+            raise ToolError(
+                "notification.type.set needs review-pinned kind, target "
+                "and expected current controls", "no_change")
+        current = store.get_notification_type_preference(
+            user_id, args["kind"])
+        if any(bool(current[f]) != args["expected_" + f] if f == "enabled"
+               else current[f] != args["expected_" + f] for f in fields):
+            raise ToolError(
+                "notification.type.set current controls changed since "
+                "review", "no_change")
+        if all(bool(current[f]) == args[f] if f == "enabled"
+               else current[f] == args[f] for f in fields):
+            raise ToolError(
+                "notification.type.set changes nothing", "no_change")
+        updated = store.update_notification_type_preference(
+            user_id, args["kind"], args["enabled"],
+            digest_after_minutes=args["digest_after_minutes"],
+            frequency_cap=args["frequency_cap"],
+            window_minutes=args["window_minutes"], now=now,
+            _manage_transaction=manage_transaction)
+        result = {
+            "kind": updated.get("kind"),
+            "enabled": bool(updated.get("enabled")),
+            "channel": updated.get("channel"),
+            "digest_after_minutes": updated.get("digest_after_minutes"),
+            "frequency_cap": updated.get("frequency_cap"),
+            "window_minutes": updated.get("window_minutes"),
             "updated_at": updated.get("updated_at"),
             "live": False,
             "external_delivery": False,
