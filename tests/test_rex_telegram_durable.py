@@ -102,6 +102,16 @@ def test_consent_row_validates_owner_binding_and_state():
         "synthetic\u115fchat",   # Hangul filler
         "synthetic\u2800chat",   # braille blank
         "synthetic\ufe0fchat",   # variation selector
+        "synthetic\u180bchat",   # Mongolian free variation selector one
+        "synthetic\u180cchat",   # Mongolian free variation selector two
+        "synthetic\u180dchat",   # Mongolian free variation selector three
+        "synthetic\u180echat",   # Mongolian vowel separator (Cf)
+        "synthetic\u180fchat",   # Mongolian free variation selector four
+        "synthetic\u2064chat",   # invisible plus (Cf)
+        "synthetic\u061cchat",   # Arabic letter mark (Cf)
+        "synthetic\U0001bca0chat",  # shorthand format control (Cf)
+        "synthetic\U0001d173chat",  # musical format control (Cf)
+        "synthetic\ufffcchat",   # object replacement character
         "synthetic\U000e0020chat",  # tag space (Cf, not enumerated before)
         "synthetic\ufff9chat",   # interlinear annotation anchor (Cf)
         "synthetic\ud800chat",   # lone surrogate (cannot encode as UTF-8)

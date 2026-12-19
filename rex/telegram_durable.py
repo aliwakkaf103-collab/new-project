@@ -69,10 +69,12 @@ _CONSENT_NON_ACTIONS = (
 
 # Assigned characters that render invisibly or as blank filler but are not
 # in a Unicode "C" category: combining grapheme joiner, Hangul fillers,
-# Khmer inherent vowels, and braille blank.  Variation selectors are handled
-# by range below.
+# Khmer inherent vowels, braille blank, and the object replacement
+# character.  Variation selectors are handled by range below, including
+# the Mongolian free variation selectors (U+180B–U+180D, U+180F, category
+# Mn), which the category rule alone would miss.
 _INVISIBLE_ID_CODEPOINTS = frozenset(
-    {0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0}
+    {0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0, 0xFFFC}
 )
 
 
@@ -94,6 +96,7 @@ def _is_forbidden_id_character(ch: str) -> bool:
     code = ord(ch)
     return (
         code in _INVISIBLE_ID_CODEPOINTS
+        or 0x180B <= code <= 0x180F
         or 0xFE00 <= code <= 0xFE0F
         or 0xE0100 <= code <= 0xE01EF
     )
