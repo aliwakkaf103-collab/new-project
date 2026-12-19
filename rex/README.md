@@ -55,6 +55,8 @@ Set the key before creating a new database. To encrypt an existing plaintext dat
 
 When the key is configured, `GET /api/export` and `GET /api/export/encrypted` return `rex-v1-encrypted-backup` envelopes; `POST /api/restore` accepts those envelopes or legacy open JSON backups with explicit confirmation and CSRF. Authentication failures, wrong keys, and tampering are rejected without changing the current user's data. Encryption does not retroactively encrypt old plaintext backup files; securely delete or rotate those separately. Key rotation and a production key-management/backup-recovery drill remain outside this prototype batch.
 
+Local-only security acceptance evidence is indexed in [`docs/SECURITY_ACCEPTANCE.md`](../docs/SECURITY_ACCEPTANCE.md). It includes the threat model, the executable session/CSRF matrix (`SC-01`–`SC-08`), and synthetic encrypted-backup failure drills (`BD-01`–`BD-08`). The drills use temporary or in-memory stores and never contact external services; they are regression evidence, not a production security certification.
+
 ## Test
 
 ```sh

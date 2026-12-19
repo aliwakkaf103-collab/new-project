@@ -129,7 +129,7 @@ Implemented and tested together:
 
 Evidence: the focused notification/control/security/portability/calendar set passed **28 tests**; the complete Rex suite passed **204 tests**; the full repository run passed **1591 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
 
-Limits: E2a persists digest/cap preferences but does not yet enforce digest delivery or frequency caps during `deliver_due`; E2b covers task enforcement below. Brief digest/cap scheduling remains later work; E3 provides only local missed-promise acknowledgement/snooze, not reschedule/complete/drop actions.
+Limits: E2a persists digest/cap preferences but does not yet enforce digest delivery or frequency caps during `deliver_due`; E2b covers task enforcement below. Brief digest/cap scheduling was later enforced in `claim_due_briefs` (PR #65); E3 provides only local missed-promise acknowledgement/snooze, not reschedule/complete/drop actions.
 
 ## Completed batch E2b: task digest release and frequency-cap enforcement
 
@@ -142,7 +142,7 @@ Implemented and tested together:
 
 Evidence: the focused delivery/control/notification/scheduling set passed **18 tests**; the complete Rex suite passed **208 tests**; the full repository run passed **1595 tests, 10 skipped, 16 deselected**. Ruff, Bandit, Python compilation, JavaScript syntax checks, and diff checks passed.
 
-Limits: digest grouping is per notification and in-app only; no external channel is sent. Brief outbox digest-delay/frequency-cap scheduling is not yet enforced; E3 adds local missed-promise prompt tracking.
+Limits: digest grouping is per notification and in-app only; no external channel is sent. Brief outbox digest-delay/frequency-cap scheduling was later enforced in `claim_due_briefs` (PR #65); E3 adds local missed-promise prompt tracking.
 
 ## Completed batch E3: owner-scoped local missed-promise prompts
 
@@ -156,7 +156,7 @@ Implemented and tested together:
 
 Evidence: the focused missed-promise regression set passed **13 tests**; the final complete repository run passed **1665 passed, 10 skipped, 16 deselected, 30 warnings in 133.26s**. Ruff, Bandit, Python compilation, JavaScript syntax checks, query-plan inspection, and `git diff --check` passed. Full-run log: `/tmp/missed-promise-review-final.log`.
 
-Limits: this is a local prompt-state layer, not general conversation-promise tracking, external delivery, notification synchronization, or a substitute for explicit task completion/rescheduling. Brief digest/cap scheduling and production device/offline acceptance remain separate work.
+Limits: this is a local prompt-state layer, not general conversation-promise tracking, external delivery, notification synchronization, or a substitute for explicit task completion/rescheduling. Production device/offline acceptance remains separate work (brief digest/cap scheduling was later enforced, PR #65).
 
 ## Completed batch C1: bounded editable document creation and retention
 
@@ -335,7 +335,7 @@ Evidence: the complete Rex suite passed **110 tests in 16.39s**; Ruff, Bandit, P
 - Telegram channel preparation is a disabled catalog/readiness manifest only. It reads no bot token, exposes no send/publish route, and performs no network or external delivery; activation requires separate explicit approval.
 - Evidence: the complete Rex suite passed **115 tests in 17.22s**; Ruff, Bandit, Python compilation, JavaScript syntax checks, and `git diff --check` passed. The full repository run reached **1497 passed, 10 skipped, 16 deselected, 3 failed in 168.61s**; the failures remain outside Rex in `test_linkguard.py::test_health_blocklist_freshness_check`, `test_ops.py::test_backup_then_restore_really_recovers`, and `test_repair.py::test_syntax_error_never_reaches_sandbox`. Full-run log: `/tmp/rex-full-repo-channels.log`. This is disabled-preparation evidence only, not an activated channel or delivery test.
 - Local day/week/agenda calendar, event creation/editing, conflict/buffer analysis, and invitation drafts without sending (E1 is complete above; live calendar sync remains disabled).
-- Grouped notification center, per-type disable controls, task digest timing/frequency caps, and consented in-app channel preferences (E2a/E2b complete; brief digest/cap scheduling remains).
+- Grouped notification center, per-type disable controls, task digest timing/frequency caps, and consented in-app channel preferences (E2a/E2b complete; brief digest/cap scheduling enforced in PR #65).
 - Owner-scoped local missed-promise acknowledgement and snooze are complete (E3); neutral reschedule/complete/drop actions and external delivery remain outside scope.
 
 ### F — Security, PWA, portability, and acceptance evidence
@@ -957,3 +957,44 @@ applied); suppression counts cover the synthetic pending list passed in, not
 a real outbound queue. Live Telegram sending, token provisioning, and the
 consent flow itself remain a future explicitly approved batch. Instinct
 coordinates merges; activation remains gated on Ali's explicit approval.
+
+## Completed batch: local security acceptance evidence (threat model, session/CSRF matrix, encrypted-backup failure drills)
+
+Successor of PR #27, rebased onto current main without runtime changes; this
+increment adds documentation and regression tests only. It does not change
+authentication, CSRF, storage, provider, OCR, semantic, office, search, or
+conversion behavior. The canonical index is
+[`docs/SECURITY_ACCEPTANCE.md`](../docs/SECURITY_ACCEPTANCE.md).
+
+- **Threat-model evidence** maps session theft/fixation, CSRF, cross-owner
+  access, backup tampering/wrong keys, authenticated-but-invalid backups,
+  partial-restore faults, SQLCipher fallback, and authentication abuse to
+  executable controls and residual deployment limits.
+- **Session/CSRF matrix** (`SC-01`–`SC-08`) covers cookie attributes and hashed
+  tokens, HTTPS Secure cookies, anonymous/unknown/expired sessions, logout,
+  missing/empty/wrong/cross-origin/valid CSRF cases, owner isolation, fresh
+  login tokens, security headers, and disabled cross-origin CORS.
+- **Encrypted-backup drills** (`BD-01`–`BD-08`) cover strict envelopes and
+  plaintext/key non-disclosure, ciphertext/nonce/field/encoding failures, wrong
+  keys, post-decryption validation, confirmation and CSRF gates, portable but
+  owner-scoped restore, transaction rollback after an injected local extraction
+  fault, and SQLCipher wrong/missing-key fail-closed behavior.
+- All drills use fixed synthetic identities/data and in-memory or pytest
+  temporary stores. No provider writes, OAuth, credential lookup, network
+  synchronization, external document/OCR/search/conversion service, or durable
+  sync state is used.
+
+Original focused evidence on PR #27: **20 passed in 6.88s**; original full
+repository evidence: **1746 passed, 10 skipped, 16 deselected**. Those counts
+predate later merges and are not claimed for this successor head; the hosted
+CI run on the successor head is the current full-suite proof.
+
+Not done here (honest limits): this is local regression evidence, not a
+penetration test, real-browser security audit, production key-management or
+disaster-recovery certification, or live integration test. Valid bearer tokens
+remain usable until expiry/revocation; login does not globally revoke other
+sessions. Legacy open JSON restore remains an existing contract and requires
+separate secure handling. SQLCipher remains an optional native dependency, and
+its drills skip explicitly when that module is unavailable. Key rotation,
+production recovery, CSP/HSTS, and distributed identity/abuse controls remain
+outside this batch. Instinct alone coordinates the merge after checks pass.
