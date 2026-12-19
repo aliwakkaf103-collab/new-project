@@ -555,9 +555,10 @@ class RexService:
             except Exception as exc:
                 item["review"]["findings"] = findings + [str(exc)[:200]]
                 return item, None
+            effective_timezone = normalized.get("timezone") or row["timezone"]
             if (row.get("start_at") == normalized["new_start_at"]
                     and row.get("end_at") == normalized["new_end_at"]
-                    and row.get("timezone") == normalized["timezone"]):
+                    and row.get("timezone") == effective_timezone):
                 item["review"]["findings"] = findings + [
                     "calendar.reschedule would not change the event"]
                 return item, None
@@ -571,9 +572,10 @@ class RexService:
                 "expected_title": row["title"],
                 "expected_start_at": row["start_at"],
                 "expected_end_at": row["end_at"],
+                "expected_timezone": row["timezone"],
                 "new_start_at": normalized["new_start_at"],
                 "new_end_at": normalized["new_end_at"],
-                "timezone": normalized["timezone"],
+                "timezone": effective_timezone,
             }
         if tool == "memory.correct":
             # A correction for a key the user does not have can never

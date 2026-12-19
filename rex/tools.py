@@ -1073,8 +1073,8 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         keys = set(arguments)
         selectors = keys & {"event_id", "title", "query"}
         if keys == {"event_id", "expected_title", "expected_start_at",
-                    "expected_end_at", "new_start_at", "new_end_at",
-                    "timezone"}:
+                    "expected_end_at", "expected_timezone",
+                    "new_start_at", "new_end_at", "timezone"}:
             pinned = {}
             for key in ("expected_start_at", "expected_end_at",
                         "new_start_at", "new_end_at"):
@@ -1090,8 +1090,12 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
                 raise ToolError("invalid calendar.reschedule duration")
             timezone_name = _string(
                 arguments.get("timezone"), "timezone", 100)
+            expected_timezone = _string(
+                arguments.get("expected_timezone"),
+                "expected_timezone", 100)
             try:
                 get_zone(timezone_name)
+                get_zone(expected_timezone)
             except ScheduleError as exc:
                 raise ToolError("invalid timezone") from exc
             return {
@@ -1100,6 +1104,7 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
                 "expected_title": _string(
                     arguments.get("expected_title"), "expected_title", 500),
                 **pinned,
+                "expected_timezone": expected_timezone,
                 "timezone": timezone_name,
             }
         if len(selectors) != 1 or not keys <= (
@@ -1116,12 +1121,18 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
                 or new_end - new_start > MAX_CALENDAR_EVENT_SECONDS
                 or new_end <= now):
             raise ToolError("invalid calendar.reschedule duration")
-        timezone_name = _string(
-            arguments.get("timezone", DEFAULT_TIMEZONE), "timezone", 100)
-        try:
-            get_zone(timezone_name)
-        except ScheduleError as exc:
-            raise ToolError("invalid timezone") from exc
+        # An unstated timezone is None, never a default: review pins
+        # the event's own timezone, so moving an event cannot silently
+        # rewrite its timezone to a default the user never asked for.
+        if "timezone" in arguments:
+            timezone_name = _string(
+                arguments.get("timezone"), "timezone", 100)
+            try:
+                get_zone(timezone_name)
+            except ScheduleError as exc:
+                raise ToolError("invalid timezone") from exc
+        else:
+            timezone_name = None
         return {**selector, "new_start_at": new_start,
                 "new_end_at": new_end, "timezone": timezone_name}
     if tool in {"task.complete", "reminder.cancel"}:
@@ -3246,7 +3257,8 @@ def execute_local_tool(
         row = resolve_reschedulable_calendar_event(store, user_id, args, now)
         if (row.get("title") != args["expected_title"]
                 or row.get("start_at") != args["expected_start_at"]
-                or row.get("end_at") != args["expected_end_at"]):
+                or row.get("end_at") != args["expected_end_at"]
+                or row.get("timezone") != args["expected_timezone"]):
             raise ToolError(
                 "calendar.reschedule target changed since approval",
                 "stale_reschedule")

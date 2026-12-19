@@ -30,8 +30,9 @@ def pinned(item, new_start=NEW_START, new_end=NEW_END):
     return {"event_id": item["id"], "expected_title": item["title"],
             "expected_start_at": item["start_at"],
             "expected_end_at": item["end_at"],
+            "expected_timezone": item["timezone"],
             "new_start_at": new_start, "new_end_at": new_end,
-            "timezone": "Asia/Damascus"}
+            "timezone": item["timezone"]}
 
 
 def test_catalogued_write_everywhere():
@@ -48,11 +49,14 @@ def test_normalize_proposal_and_pinned_forms():
     _, args = normalize_tool_call("calendar.reschedule", {
         "title": "اجتماع", "new_start_at": NEW_START,
         "new_end_at": NEW_END}, NOW)
+    # Unstated timezone stays None so review preserves the event's own
+    # timezone instead of silently rewriting it to a default.
     assert args == {"title": "اجتماع", "new_start_at": NEW_START,
-                    "new_end_at": NEW_END, "timezone": "Asia/Damascus"}
+                    "new_end_at": NEW_END, "timezone": None}
     _, args = normalize_tool_call("calendar.reschedule", {
         "event_id": "e1", "expected_title": "اجتماع",
         "expected_start_at": NOW + 3600, "expected_end_at": NOW + 7200,
+        "expected_timezone": "Asia/Damascus",
         "new_start_at": NEW_START, "new_end_at": NEW_END,
         "timezone": "Asia/Damascus"}, NOW)
     assert args["new_start_at"] == NEW_START
@@ -74,8 +78,11 @@ def test_normalize_proposal_and_pinned_forms():
          "new_start_at": NEW_START, "new_end_at": NEW_END},
         {"event_id": "e", "expected_title": "x",
          "expected_start_at": float("inf"), "expected_end_at": NOW + 1,
+         "expected_timezone": "Asia/Damascus",
          "new_start_at": NEW_START, "new_end_at": NEW_END,
          "timezone": "Asia/Damascus"},
+        {"title": "x", "new_start_at": NEW_START, "new_end_at": NEW_END,
+         "timezone": "Not/AZone"},
     ):
         with pytest.raises(ToolError):
             normalize_tool_call("calendar.reschedule", bad, NOW)
@@ -240,3 +247,52 @@ def test_reschedule_is_atomic_with_approval_transaction():
         u1, approval["id"], payload, NOW, executor=executor)
     assert result["result"]["result"]["item"]["start_at"] == NEW_START
     assert store.get_calendar_event(u1, item["id"])["start_at"] == NEW_START
+
+
+def test_unstated_timezone_preserves_event_timezone():
+    # Regression: a proposal without timezone used to pin the default
+    # Asia/Damascus, silently rewriting a non-default event timezone
+    # (and same-times moves were not recognised as no-ops).
+    from types import SimpleNamespace
+
+    from rex.service import RexService
+
+    store = Store(":memory:")
+    u1 = store.create_user("cal-resched-tz", "synthetic-password",
+                           now=NOW)["id"]
+    item = store.create_calendar_event(
+        u1, "اجتماع نيويورك", NOW + 3600, NOW + 7200,
+        timezone_name="America/New_York", now=NOW)["item"]
+    service = RexService.__new__(RexService)
+    service.store = store
+
+    def review(args):
+        return service._review_model_proposal(
+            u1, SimpleNamespace(tool="calendar.reschedule", arguments=args,
+                                reason_ar="تأجيل"), NOW)
+
+    reviewed, card = review({"title": "اجتماع نيويورك",
+                             "new_start_at": NEW_START,
+                             "new_end_at": NEW_END})
+    assert reviewed["status"] == "pending_approval"
+    assert card["arguments"]["timezone"] == "America/New_York"
+    assert card["arguments"]["expected_timezone"] == "America/New_York"
+    # Same times with no stated timezone is a no-op, rejected visibly.
+    noop, no_card = review({"title": "اجتماع نيويورك",
+                            "new_start_at": item["start_at"],
+                            "new_end_at": item["end_at"]})
+    assert noop["status"] == "rejected_local_review"
+    assert no_card is None
+    # An explicitly stated timezone is honoured.
+    _, card = review({"title": "اجتماع نيويورك",
+                      "new_start_at": NEW_START, "new_end_at": NEW_END,
+                      "timezone": "Europe/London"})
+    assert card["arguments"]["timezone"] == "Europe/London"
+    # Execution fails closed if the event timezone changed after the card.
+    with pytest.raises(ToolError):
+        execute_local_tool(
+            store, u1, "calendar.reschedule",
+            {**pinned(item), "expected_timezone": "Europe/London"}, NOW)
+    result = execute_local_tool(
+        store, u1, "calendar.reschedule", pinned(item), NOW)["result"]
+    assert result["item"]["timezone"] == "America/New_York"
