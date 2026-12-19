@@ -1,8 +1,17 @@
-const CACHE = "rex-v1-static-v13";
+const CACHE = "rex-v1-static-v14";
+// Only these known old Rex-owned caches are cleaned up on activate.
+// Anything else on the origin (other apps, unknown/future names) is left alone.
+const OLD_CACHES = [
+  "rex-v1-static-v1", "rex-v1-static-v2", "rex-v1-static-v3",
+  "rex-v1-static-v4", "rex-v1-static-v5", "rex-v1-static-v6",
+  "rex-v1-static-v7", "rex-v1-static-v8", "rex-v1-static-v9",
+  "rex-v1-static-v10", "rex-v1-static-v11", "rex-v1-static-v12",
+  "rex-v1-static-v13",
+];
 const ASSETS = [
   "./",
   "./index.html",
-  "./styles.css",
+  "./styles.css?v=14",
   "./app.js",
   "./manifest.webmanifest",
   "./icon.svg",
@@ -15,7 +24,7 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key))))
+      .then((keys) => Promise.all(keys.filter((key) => OLD_CACHES.includes(key)).map((key) => caches.delete(key))))
       .then(() => self.clients.claim()),
   );
 });

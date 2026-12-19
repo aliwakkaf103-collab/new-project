@@ -63,6 +63,7 @@ input, textarea, select {
   color: var(--ink); background: #fff; transition: border-color .15s, box-shadow .15s;
 }
 input:focus, textarea:focus { border-color: var(--green); box-shadow: 0 0 0 3px rgba(23, 107, 82, .1); outline: 3px solid #7f5b00; outline-offset: 2px; }
+::placeholder { color: var(--muted); opacity: 1; }
 textarea { resize: vertical; }
 button, .button {
   min-height: 44px;

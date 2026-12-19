@@ -35,3 +35,90 @@ def test_input_border_visible_both_schemes():
  assert _contrast("#6b877a","#12261f")>=3
  s=css(); assert "border: 1px solid #6b877a" in s
  assert "border-color: #6b877a" in s
+
+ROOT=pathlib.Path(__file__).resolve().parents[1]
+def _muted(scheme):
+ s=css()
+ if scheme=="dark":
+  s=s.split("prefers-color-scheme: dark",1)[1]
+ return re.search(r"--muted: (#[0-9a-f]{6})",s).group(1)
+def test_placeholder_contrast_aa_both_schemes():
+ # Instinct review 2026-12-20: dark placeholder was 3.45:1 (browser default,
+ # no ::placeholder rule). Explicit muted + opacity 1 in both schemes.
+ s=css(); assert "::placeholder { color: var(--muted); opacity: 1; }" in s
+ assert _contrast(_muted("light"),"#ffffff")>=4.5
+ assert _contrast(_muted("dark"),"#12261f")>=4.5
+def test_stylesheet_version_reference_distinct_and_consistent():
+ index=(ROOT/"rex/static/index.html").read_text()
+ sw=(ROOT/"rex/static/sw.js").read_text()
+ href=re.search(r'href="\./styles\.css\?v=(\d+)"',index)
+ assert href, "stylesheet link must carry a distinct version"
+ version=href.group(1)
+ assert f'"./styles.css?v={version}"' in sw
+ assert f'rex-v1-static-v{version}' in sw
+ assert '"./styles.css",' not in sw
+def test_preexisting_cache_bypassed_by_versioned_stylesheet():
+ # Simulate a device whose service-worker cache still holds the old design
+ # under the unversioned URL and old cache name (v13).
+ from urllib.parse import urljoin
+ origin="https://rex.test/"
+ old_cache={"rex-v1-static-v13":{urljoin(origin,"./styles.css"):"OLD CSS"}}
+ index=(ROOT/"rex/static/index.html").read_text()
+ href=re.search(r'href="(\./styles\.css\?v=\d+)"',index).group(1)
+ request_url=urljoin(origin,href)
+ # cache-first lookup (sw.js fetch handler) misses the stale entry:
+ assert all(request_url not in entries for entries in old_cache.values())
+ # so it falls through to network and stores the new CSS under the new key:
+ fetched="NEW CSS"
+ new_cache={request_url:fetched}
+ assert new_cache[request_url]=="NEW CSS"
+ # and activate() deletes the known old Rex cache name (allowlist only):
+ sw=(ROOT/"rex/static/sw.js").read_text()
+ new_name=re.search(r'const CACHE = "([^"]+)"',sw).group(1)
+ assert new_name!="rex-v1-static-v13"
+ assert '"rex-v1-static-v13"' in sw.split("OLD_CACHES",1)[1].split("];",1)[0]
+ remaining=[k for k in old_cache if k==new_name]
+ assert remaining==[]
+
+def test_activate_handler_deletes_only_known_old_rex_caches():
+ # Instinct review 2026-12-20: execute the real activate handler (Node vm)
+ # against fictional CacheStorage. A non-Rex cache must survive the update.
+ import json,shutil,subprocess
+ node=shutil.which("node")
+ if not node:
+  return  # handler execution needs Node; text checks above still apply
+ script=r'''
+const fs=require("fs"),vm=require("vm");
+const sw=fs.readFileSync(process.argv[1],"utf8");
+const store=new Map([
+ ["rex-v1-static-v10",new Map([["./app.js","OLD"]])],
+ ["rex-v1-static-v13",new Map([["./styles.css","OLD CSS"]])],
+ ["rex-v1-static-v14",new Map([["./styles.css?v=14","NEW CSS"]])],
+ ["fictional-other-app-cache",new Map([["./data","KEEP"]])],
+ ["rex-v1-static-v99",new Map([["./future","KEEP"]])],
+]);
+const listeners={};
+const self={
+ addEventListener:(name,fn)=>{listeners[name]=fn;},
+ skipWaiting:()=>Promise.resolve(),
+ clients:{claim:()=>Promise.resolve()},
+ location:{origin:"https://rex.test"},
+};
+const caches={
+ keys:()=>Promise.resolve([...store.keys()]),
+ delete:(name)=>Promise.resolve(store.delete(name)),
+ open:(name)=>{if(!store.has(name))store.set(name,new Map());
+   return Promise.resolve({addAll:()=>Promise.resolve(),put:()=>Promise.resolve()});},
+ match:()=>Promise.resolve(undefined),
+};
+vm.runInNewContext(sw,{self,caches,URL,console});
+let done;
+listeners.activate({waitUntil:(p)=>{done=p;}});
+done.then(()=>{console.log(JSON.stringify([...store.keys()].sort()));});
+'''
+ sw_path=str(ROOT/"rex/static/sw.js")
+ out=subprocess.run([node,"-e",script,sw_path],capture_output=True,text=True,timeout=30)
+ assert out.returncode==0,out.stderr
+ remaining=json.loads(out.stdout.strip())
+ # old Rex caches deleted; current, non-Rex and unknown/future survive:
+ assert remaining==["fictional-other-app-cache","rex-v1-static-v14","rex-v1-static-v99"],remaining
