@@ -54,7 +54,7 @@ WRITE_TOOLS = {
     "conversation.preferences.set", "brief.outbox.clear",
     "conversation.clear", "task.delete", "goal.delete",
     "longtask.delete", "notification.read_all", "notification.unsnooze",
-    "notification.unread",
+    "notification.unread", "file.retention.set",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -358,6 +358,11 @@ TOOL_DEFINITIONS = {
         "title": "مسح تاريخ المحادثة المحفوظ محليًا",
         "kind": "write",
         "description": "مسح رسائل المحادثة المحفوظة محليًا باختيار المستخدم فقط بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت عدد الرسائل قبل البطاقة، فإذا انحفظت رسالة جديدة بعدها يفشل مغلقًا، وتفضيلات الحفظ نفسها لا تتغير ولا يُرسل شي خارجيًا.",
+    },
+    "file.retention.set": {
+        "title": "ضبط احتفاظ نص ملف محلي",
+        "kind": "write",
+        "description": "تفعيل أو إيقاف الاحتفاظ بالنص المستخرج من ملف مملوك واحد لمدة محدودة بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت حالة الاحتفاظ الحالية قبل البطاقة، فإذا تغيّرت بعدها يفشل مغلقًا، والملف الأصلي لا يُحذف ولا يُرسل شي خارجيًا.",
     },
     "task.delete": {
         "title": "حذف مهمة محلية نهائيًا", "kind": "write",
@@ -1481,6 +1486,61 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         if arguments:
             raise ToolError("notification.read_all needs no arguments")
         return {}
+    if tool == "file.retention.set":
+        # Proposal: one owned-file selector + the user's explicit
+        # retain choice (+ optional bounded days when enabling).
+        # The model never supplies confirm or the current state;
+        # local review pins file_id + expected state into the
+        # approval payload, and that pinned form is re-validated
+        # here at execution.
+        keys = set(arguments)
+        if keys == {"file_id", "retain", "retention_seconds",
+                    "expected_retain", "expected_expires_at"}:
+            retain = arguments.get("retain")
+            expected = arguments.get("expected_retain")
+            if not isinstance(retain, bool) \
+                    or not isinstance(expected, bool):
+                raise ToolError("invalid file.retention.set arguments")
+            seconds = arguments.get("retention_seconds")
+            if retain:
+                seconds = _integer(seconds, "retention_seconds",
+                                   1, 365 * 24 * 60 * 60)
+            elif seconds is not None:
+                raise ToolError("invalid file.retention.set arguments")
+            expires = arguments.get("expected_expires_at")
+            if expected:
+                if isinstance(expires, bool) or not isinstance(
+                        expires, (int, float)):
+                    raise ToolError("invalid file.retention.set arguments")
+                expires = float(expires)
+            elif expires is not None:
+                raise ToolError("invalid file.retention.set arguments")
+            return {
+                "file_id": _string(arguments.get("file_id"),
+                                   "file_id", 180),
+                "retain": retain, "retention_seconds": seconds,
+                "expected_retain": expected,
+                "expected_expires_at": expires,
+            }
+        if not keys <= {"file_id", "name", "query", "retain",
+                        "retention_days"} or "retain" not in keys:
+            raise ToolError("invalid file.retention.set arguments")
+        retain = arguments.get("retain")
+        if not isinstance(retain, bool):
+            raise ToolError("invalid file.retention.set arguments")
+        selector = _file_selector(tool, {
+            k: v for k, v in arguments.items()
+            if k not in {"retain", "retention_days"}})
+        if retain:
+            days = _integer(arguments.get("retention_days", 7),
+                            "retention_days", 1, 365)
+            seconds = days * 24 * 60 * 60
+        elif "retention_days" in arguments:
+            raise ToolError("invalid file.retention.set arguments")
+        else:
+            seconds = None
+        return {**selector, "retain": retain,
+                "retention_seconds": seconds}
     if tool == "conversation.clear":
         # Proposal form is empty: the model never names a count.
         # Local review pins the exact stored-turn count into the
@@ -1964,6 +2024,27 @@ def _resolve_file(store: Store, user_id: str,
             "ambiguous_file" if matches else "not_found",
         )
     return matches[0]
+
+
+def resolve_file_retention_target(
+        store: Store, user_id: str,
+        selector: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one owned file with its current retention state.
+
+    Returns the pinned expectation review puts on the card; the
+    retained text itself never leaves through this resolver.
+    """
+    row = _resolve_file(store, user_id, selector)
+    full = store.get_file(user_id, row["id"])
+    if full is None:
+        raise ToolError("file not found for this user", "not_found")
+    retained = bool(full.get("retain_extracted_text"))
+    return {
+        "file_id": full["id"], "name": full.get("name"),
+        "expected_retain": retained,
+        "expected_expires_at": (full.get("retention_expires_at")
+                                if retained else None),
+    }
 
 
 def _resolve_approval(store: Store, user_id: str,
@@ -3119,6 +3200,47 @@ def execute_local_tool(
             _manage_transaction=manage_transaction)
         result = {
             "marked_read": marked, "unread_remaining": 0,
+            "live": False, "external_delivery": False,
+        }
+    elif tool == "file.retention.set":
+        # Execution requires the review-pinned expectation: a bare
+        # proposal never changes retention, and a state change
+        # after the card fails closed instead of overwriting a
+        # newer choice. The approval card itself is the explicit
+        # confirmation the store requires; the source file is
+        # never deleted and nothing is sent anywhere.
+        if "expected_retain" not in args:
+            raise ToolError(
+                "file.retention.set needs review-pinned arguments",
+                "not_reviewed")
+        current = resolve_file_retention_target(
+            store, user_id, {"file_id": args["file_id"]})
+        if current["expected_retain"] != args["expected_retain"] or (
+                args["expected_retain"] and current[
+                    "expected_expires_at"]
+                != args["expected_expires_at"]):
+            raise ToolError(
+                "file retention changed after review", "stale")
+        if not args["retain"] and not args["expected_retain"]:
+            raise ToolError(
+                "file.retention.set changes nothing", "invalid_state")
+        try:
+            updated = store.set_file_retention(
+                user_id, args["file_id"], args["retain"],
+                args["retention_seconds"], now=now, confirm=True,
+                _manage_transaction=manage_transaction)
+        except Exception as exc:
+            raise ToolError(
+                f"file.retention.set failed: {exc}",
+                getattr(exc, "code", "invalid_state")) from exc
+        if updated is None:
+            raise ToolError("file not found for this user", "not_found")
+        result = {
+            "id": updated["id"], "name": updated.get("name"),
+            "retain_extracted_text": bool(
+                updated.get("retain_extracted_text")),
+            "retention_expires_at": updated.get("retention_expires_at"),
+            "source_file_deleted": False,
             "live": False, "external_delivery": False,
         }
     elif tool == "conversation.clear":

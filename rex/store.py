@@ -5337,7 +5337,12 @@ class Store(
         self, user_id: str, file_id: str, retain_extracted_text: bool,
         retention_seconds: int | None = DEFAULT_FILE_RETENTION_SECONDS,
         now: float | None = None, *, confirm: bool = False,
+        _manage_transaction: bool = True,
     ) -> dict[str, Any] | None:
+        # ``_manage_transaction=False`` lets an approval executor
+        # change retention inside the approval-consumption
+        # transaction, so the card and the change commit or roll
+        # back together; the caller then owns commit/rollback."""
         if confirm is not True:
             raise StoreError("confirmed file retention change required")
         if not isinstance(retain_extracted_text, bool):
@@ -5359,7 +5364,7 @@ class Store(
         else:
             retained_json = None
             expires_at = None
-        with self.lock, self.db:
+        def _write() -> None:
             self.db.execute(
                 """
                 UPDATE file_metadata
@@ -5373,7 +5378,17 @@ class Store(
                 {"file_id": file_id, "retain_extracted_text": retain_extracted_text,
                  "retention_expires_at": expires_at}, now,
             )
-        return self.get_file(user_id, file_id, now=now)
+
+        if _manage_transaction:
+            with self.lock, self.db:
+                _write()
+        else:
+            with self.lock:
+                _write()
+        # No ``now`` here: get_file(now=...) purges expired
+        # retention in its own transaction, which would commit an
+        # approval transaction the caller still owns.
+        return self.get_file(user_id, file_id)
 
     def add_file(
         self, user_id: str, name: str, mime: str, content: str, now: float | None = None,

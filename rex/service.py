@@ -489,6 +489,39 @@ class RexService:
             findings = findings + [
                 f"notification.read_all unread={count}"]
             normalized = {"expected_count": count}
+        if tool == "file.retention.set":
+            # Resolve exactly one owned file and pin its current
+            # retention state into the approval payload, so the
+            # card names the file and the change, a no-op disable
+            # is rejected visibly, and a state change after the
+            # card fails closed at execution. Store read failures
+            # reject instead of issuing a blind card.
+            try:
+                from .tools import resolve_file_retention_target
+
+                target = resolve_file_retention_target(
+                    self.store, user_id, normalized)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            if not normalized["retain"] \
+                    and not target["expected_retain"]:
+                item["review"]["findings"] = findings + [
+                    "file.retention.set retention is already off"]
+                return item, None
+            findings = findings + [
+                "file.retention.set file="
+                + str(target.get("name") or "")[:120]
+                + " retain=" + str(normalized["retain"]).lower()
+                + " currently_retained="
+                + str(target["expected_retain"]).lower()]
+            normalized = {
+                "file_id": target["file_id"],
+                "retain": normalized["retain"],
+                "retention_seconds": normalized["retention_seconds"],
+                "expected_retain": target["expected_retain"],
+                "expected_expires_at": target["expected_expires_at"],
+            }
         if tool == "conversation.clear":
             # Pin the exact stored-turn count now, so the approval
             # payload names how many turns will be wiped and an
