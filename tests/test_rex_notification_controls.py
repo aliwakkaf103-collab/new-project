@@ -3,7 +3,7 @@ from fastapi.testclient import TestClient
 
 from rex.app import create_app
 from rex.notifications import NotificationControlError
-from rex.store import Store
+from rex.store import MAX_BRIEF_OUTBOX, Store
 
 NOW = 1_800_000_000.0
 
@@ -177,3 +177,113 @@ def test_brief_frequency_cap_holds_until_window_ages_out(tmp_path):
     claimed = store.claim_due_briefs(auth["id"], NOW + 2 + 3600)
     assert len(claimed["items"]) == 1
     assert store.claim_due_briefs(auth["id"], NOW + 3 + 3600)["items"] == []
+
+
+def test_brief_long_digest_coalesces_instead_of_filling_outbox(tmp_path):
+    store = Store(tmp_path / "brief-long-digest.db")
+    auth = make_user(store, "brief-long-digest")
+    other = make_user(store, "brief-long-digest-other")
+    store.update_notification_type_preference(
+        auth["id"], "brief", True, digest_after_minutes=7 * 24 * 60, now=NOW
+    )
+    store.set_brief_schedule(
+        auth["id"], True, interval_minutes=1, next_at=NOW - 1, now=NOW
+    )
+    # A due slot every minute for longer than the whole ledger bound: each
+    # one coalesces into the earliest deferred slot instead of allocating a
+    # row, so the pending work is preserved without filling the outbox.
+    for step in range(MAX_BRIEF_OUTBOX + 50):
+        result = store.claim_due_briefs(auth["id"], NOW + step * 60)
+        assert result["items"] == []
+        assert result["deferred"][0]["reason"] == "digest"
+        assert result["deferred"][0]["deliver_at"] == NOW - 1 + 7 * 24 * 3600
+    outbox = store.list_brief_outbox(auth["id"], MAX_BRIEF_OUTBOX)
+    assert len(outbox) == 1 and outbox[0]["status"] == "pending"
+    # Another owner is unaffected and claims on its own schedule/controls.
+    store.set_brief_schedule(
+        other["id"], True, interval_minutes=60, next_at=NOW - 1, now=NOW
+    )
+    assert len(store.claim_due_briefs(other["id"], NOW + 2)["items"]) == 1
+    assert len(store.list_brief_outbox(auth["id"], MAX_BRIEF_OUTBOX)) == 1
+    # At the digest instant the coalesced slot drains before the then-due
+    # schedule slot is allocated; that new slot starts its own digest hold.
+    claimed = store.claim_due_briefs(auth["id"], NOW - 1 + 7 * 24 * 3600)
+    assert len(claimed["items"]) == 1
+    assert claimed["deferred"][0]["reason"] == "digest"
+    statuses = [
+        row["status"]
+        for row in store.list_brief_outbox(auth["id"], MAX_BRIEF_OUTBOX)
+    ]
+    assert sorted(statuses) == ["claimed", "pending"]
+
+
+def test_brief_full_outbox_drains_ready_and_retains_capped_slot(tmp_path):
+    store = Store(tmp_path / "brief-full-outbox.db")
+    auth = make_user(store, "brief-full-outbox")
+    other = make_user(store, "brief-full-outbox-other")
+    # Seed a full ledger of ready pending work (synthetic rows, real SQLite).
+    with store.lock, store.db:
+        store.db.executemany(
+            """
+            INSERT INTO brief_outbox(id,user_id,due_at,status,created_at,claimed_at)
+            VALUES(?,?,?,'pending',?,NULL)
+            """,
+            [
+                (f"synthetic-pending-{index}", auth["id"], NOW - 1000 + index, NOW)
+                for index in range(MAX_BRIEF_OUTBOX)
+            ],
+        )
+    store.set_brief_schedule(
+        auth["id"], True, interval_minutes=60, next_at=NOW - 1, now=NOW
+    )
+    # Ready work drains first; allocating the due slot must not raise or
+    # leave the ready briefs stuck behind a full ledger.
+    drained = store.claim_due_briefs(auth["id"], NOW + 2)
+    assert len(drained["items"]) == 20
+    assert store.count_brief_outbox(auth["id"]) == MAX_BRIEF_OUTBOX
+    pending = [
+        row for row in store.list_brief_outbox(auth["id"], MAX_BRIEF_OUTBOX)
+        if row["status"] == "pending"
+    ]
+    assert len(pending) == MAX_BRIEF_OUTBOX - 20
+    # The other owner's ledger and claim are untouched by the full outbox.
+    store.set_brief_schedule(
+        other["id"], True, interval_minutes=60, next_at=NOW - 1, now=NOW
+    )
+    assert len(store.claim_due_briefs(other["id"], NOW + 2)["items"]) == 1
+    assert store.count_brief_outbox(auth["id"]) == MAX_BRIEF_OUTBOX
+
+    # A ledger full of claims still inside the frequency window retains the
+    # due slot in the schedule instead of dropping or raising; once the
+    # oldest claim ages out, retention prunes it and the slot claims once.
+    capped = make_user(store, "brief-full-capped")
+    store.update_notification_type_preference(
+        capped["id"], "brief", True, frequency_cap=1, window_minutes=60, now=NOW
+    )
+    with store.lock, store.db:
+        store.db.executemany(
+            """
+            INSERT INTO brief_outbox(id,user_id,due_at,status,created_at,claimed_at)
+            VALUES(?,?,?,'claimed',?,?)
+            """,
+            [
+                (
+                    f"synthetic-claimed-{index}", capped["id"],
+                    NOW - 1000 + index, NOW, NOW,
+                )
+                for index in range(MAX_BRIEF_OUTBOX)
+            ],
+        )
+    store.set_brief_schedule(
+        capped["id"], True, interval_minutes=60, next_at=NOW - 1, now=NOW
+    )
+    retained = store.claim_due_briefs(capped["id"], NOW + 2)
+    assert retained["items"] == []
+    assert retained["deferred"][0]["reason"] == "frequency_cap"
+    assert retained["deferred"][0]["deliver_at"] == NOW + 3600
+    assert store.get_brief_schedule(capped["id"])["next_at"] == NOW - 1
+    assert store.count_brief_outbox(capped["id"]) == MAX_BRIEF_OUTBOX
+    claimed = store.claim_due_briefs(capped["id"], NOW + 3600)
+    assert len(claimed["items"]) == 1
+    assert store.count_brief_outbox(capped["id"]) == MAX_BRIEF_OUTBOX
+    assert store.claim_due_briefs(capped["id"], NOW + 3601)["items"] == []

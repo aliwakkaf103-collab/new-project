@@ -5273,6 +5273,18 @@ class Store(
         digest delay holds a due slot in the outbox until ``due_at`` plus the
         delay, and a frequency cap holds further slots until the oldest claim
         inside the window ages out. Deferred slots stay pending, never drop.
+
+        Ready pending work is drained before any new slot is allocated, so a
+        full ledger can never block claims that are already deliverable. While
+        a pending slot is deferred, later due slots coalesce into the earliest
+        pending row instead of allocating a row per interval: the brief is a
+        fresh snapshot at claim time, so no content is lost, the digest clock
+        stays anchored at the first slot (no starvation under a long delay),
+        and the ledger stays bounded. Only when no pending row remains and the
+        ledger is full is the oldest claimed row pruned, and never one still
+        inside the frequency window; if every claimed row is inside the
+        window the due slot is retained in the schedule itself and reported
+        deferred until the oldest claim ages out.
         """
         from .personal import build_local_brief
 
@@ -5330,51 +5342,6 @@ class Store(
                         "external_delivery": False, "live": False,
                     }
 
-                if schedule["next_at"] <= now:
-                    due_at = float(schedule["next_at"])
-                    existing = self.db.execute(
-                        "SELECT id FROM brief_outbox WHERE user_id=? AND due_at=?",
-                        (user_id, due_at),
-                    ).fetchone()
-                    count = self.db.execute(
-                        "SELECT count(*) AS count FROM brief_outbox WHERE user_id=?", (user_id,)
-                    ).fetchone()["count"]
-                    if existing is None and count >= MAX_BRIEF_OUTBOX:
-                        raise StoreError("brief outbox storage limit reached")
-                    if existing is None:
-                        outbox_id = _new_id()
-                        self.db.execute(
-                            """
-                            INSERT INTO brief_outbox(id,user_id,due_at,status,created_at,claimed_at)
-                            VALUES(?,? ,?,'pending',?,NULL)
-                            """,
-                            (outbox_id, user_id, due_at, now),
-                        )
-                        self._audit_locked(
-                            user_id, "brief.scheduled",
-                            {"outbox_id": outbox_id, "due_at": due_at}, now,
-                        )
-                    interval = int(schedule["interval_minutes"]) * 60
-                    next_due = due_at + interval
-                    # Coalesce missed intervals rather than creating a burst of briefs.
-                    for _ in range(10_000):
-                        if next_due > now:
-                            break
-                        next_due += interval
-                    else:
-                        raise StoreError("cannot advance brief schedule")
-                    self.db.execute(
-                        "UPDATE brief_schedules SET next_at=?,updated_at=? WHERE user_id=?",
-                        (next_due, now, user_id),
-                    )
-
-                rows = self.db.execute(
-                    """
-                    SELECT * FROM brief_outbox WHERE user_id=? AND status='pending'
-                    ORDER BY due_at,created_at LIMIT 20
-                    """,
-                    (user_id,),
-                ).fetchall()
                 control = self.get_notification_type_preference(user_id, "brief")
                 digest_after = int(control["digest_after_minutes"])
                 frequency_cap = int(control["frequency_cap"])
@@ -5394,48 +5361,193 @@ class Store(
                     ]
                 items: list[dict[str, Any]] = []
                 deferred: list[dict[str, Any]] = []
-                for row in rows:
-                    digest_at = float(row["due_at"]) + digest_after * 60
-                    if digest_after > 0 and now < digest_at:
-                        deferred.append({
-                            "kind": "brief", "id": row["id"], "due_at": row["due_at"],
-                            "deliver_at": digest_at, "reason": "digest",
+
+                def drain(rows: list[Any]) -> None:
+                    for row in rows:
+                        digest_at = float(row["due_at"]) + digest_after * 60
+                        if digest_after > 0 and now < digest_at:
+                            deferred.append({
+                                "kind": "brief", "id": row["id"], "due_at": row["due_at"],
+                                "deliver_at": digest_at, "reason": "digest",
+                            })
+                            continue
+                        if frequency_cap > 0 and len(claimed_times) >= frequency_cap:
+                            deferred.append({
+                                "kind": "brief", "id": row["id"], "due_at": row["due_at"],
+                                "deliver_at": min(claimed_times) + window_minutes * 60,
+                                "reason": "frequency_cap",
+                            })
+                            continue
+                        brief = build_local_brief(self, user_id, now)
+                        if len(canonical_json(brief).encode("utf-8")) > MAX_TOOL_RESULT_BYTES:
+                            raise StoreError("local brief exceeds the safety bound")
+                        claimed = self.db.execute(
+                            """
+                            UPDATE brief_outbox SET status='claimed',claimed_at=?
+                            WHERE id=? AND user_id=? AND status='pending'
+                            """,
+                            (now, row["id"], user_id),
+                        )
+                        if claimed.rowcount != 1:
+                            continue
+                        self._audit_locked(
+                            user_id, "brief.claimed",
+                            {"outbox_id": row["id"], "due_at": row["due_at"]}, now,
+                        )
+                        claimed_times.append(now)
+                        items.append({
+                            "id": row["id"], "due_at": row["due_at"],
+                            "claimed_at": now, "brief": brief,
                         })
-                        continue
-                    if frequency_cap > 0 and len(claimed_times) >= frequency_cap:
-                        deferred.append({
-                            "kind": "brief", "id": row["id"], "due_at": row["due_at"],
-                            "deliver_at": min(claimed_times) + window_minutes * 60,
-                            "reason": "frequency_cap",
-                        })
-                        continue
-                    brief = build_local_brief(self, user_id, now)
-                    if len(canonical_json(brief).encode("utf-8")) > MAX_TOOL_RESULT_BYTES:
-                        raise StoreError("local brief exceeds the safety bound")
-                    claimed = self.db.execute(
-                        """
-                        UPDATE brief_outbox SET status='claimed',claimed_at=?
-                        WHERE id=? AND user_id=? AND status='pending'
-                        """,
-                        (now, row["id"], user_id),
-                    )
-                    if claimed.rowcount != 1:
-                        continue
-                    self._audit_locked(
-                        user_id, "brief.claimed",
-                        {"outbox_id": row["id"], "due_at": row["due_at"]}, now,
-                    )
-                    claimed_times.append(now)
-                    items.append({
-                        "id": row["id"], "due_at": row["due_at"],
-                        "claimed_at": now, "brief": brief,
-                    })
+
+                # Drain ready pending work before allocating a new slot, so a
+                # full ledger never leaves deliverable briefs stuck behind an
+                # allocation failure.
+                drain(pending)
+
+                if schedule["next_at"] <= now:
+                    due_at = float(schedule["next_at"])
+                    existing = self.db.execute(
+                        "SELECT id FROM brief_outbox WHERE user_id=? AND due_at=?",
+                        (user_id, due_at),
+                    ).fetchone()
+                    retained = False
+                    if existing is None:
+                        earliest_pending = self.db.execute(
+                            """
+                            SELECT * FROM brief_outbox
+                            WHERE user_id=? AND status='pending'
+                            ORDER BY due_at,created_at LIMIT 1
+                            """,
+                            (user_id,),
+                        ).fetchone()
+                        if earliest_pending is not None:
+                            # A deferred slot already represents this brief;
+                            # coalesce into it rather than filling the ledger
+                            # with one row per interval during a long delay.
+                            self._audit_locked(
+                                user_id, "brief.coalesced",
+                                {
+                                    "outbox_id": earliest_pending["id"],
+                                    "due_at": due_at,
+                                },
+                                now,
+                            )
+                            if all(
+                                entry.get("id") != earliest_pending["id"]
+                                for entry in deferred
+                            ):
+                                digest_at = (
+                                    float(earliest_pending["due_at"])
+                                    + digest_after * 60
+                                )
+                                if digest_after > 0 and now < digest_at:
+                                    deferred.append({
+                                        "kind": "brief",
+                                        "id": earliest_pending["id"],
+                                        "due_at": earliest_pending["due_at"],
+                                        "deliver_at": digest_at,
+                                        "reason": "digest",
+                                    })
+                                elif frequency_cap > 0 and claimed_times:
+                                    deferred.append({
+                                        "kind": "brief",
+                                        "id": earliest_pending["id"],
+                                        "due_at": earliest_pending["due_at"],
+                                        "deliver_at": (
+                                            min(claimed_times)
+                                            + window_minutes * 60
+                                        ),
+                                        "reason": "frequency_cap",
+                                    })
+                        else:
+                            count = self.db.execute(
+                                "SELECT count(*) AS count FROM brief_outbox WHERE user_id=?",
+                                (user_id,),
+                            ).fetchone()["count"]
+                            if count >= MAX_BRIEF_OUTBOX:
+                                # Retention: prune only the oldest claimed
+                                # row, and never one still inside the
+                                # frequency window, so the cap stays honest.
+                                prunable = self.db.execute(
+                                    """
+                                    SELECT id FROM brief_outbox
+                                    WHERE user_id=? AND status='claimed'
+                                        AND (?=0 OR claimed_at<=?)
+                                    ORDER BY claimed_at,created_at LIMIT 1
+                                    """,
+                                    (
+                                        user_id, frequency_cap,
+                                        now - window_minutes * 60,
+                                    ),
+                                ).fetchone()
+                                if prunable is None:
+                                    # Every ledger row is a claim inside the
+                                    # window. Retain the due slot in the
+                                    # schedule (do not advance it) and report
+                                    # it deferred; nothing is dropped.
+                                    retained = True
+                                    deferred.append({
+                                        "kind": "brief", "due_at": due_at,
+                                        "deliver_at": (
+                                            min(claimed_times)
+                                            + window_minutes * 60
+                                        ),
+                                        "reason": "frequency_cap",
+                                    })
+                                else:
+                                    self.db.execute(
+                                        "DELETE FROM brief_outbox WHERE id=? AND user_id=?",
+                                        (prunable["id"], user_id),
+                                    )
+                                    self._audit_locked(
+                                        user_id, "brief.outbox_pruned",
+                                        {"pruned": 1}, now,
+                                    )
+                            if not retained:
+                                outbox_id = _new_id()
+                                self.db.execute(
+                                    """
+                                    INSERT INTO brief_outbox(id,user_id,due_at,status,created_at,claimed_at)
+                                    VALUES(?,? ,?,'pending',?,NULL)
+                                    """,
+                                    (outbox_id, user_id, due_at, now),
+                                )
+                                self._audit_locked(
+                                    user_id, "brief.scheduled",
+                                    {"outbox_id": outbox_id, "due_at": due_at}, now,
+                                )
+                                drain(self.db.execute(
+                                    "SELECT * FROM brief_outbox WHERE id=? AND user_id=?",
+                                    (outbox_id, user_id),
+                                ).fetchall())
+                    if not retained:
+                        interval = int(schedule["interval_minutes"]) * 60
+                        next_due = due_at + interval
+                        # Coalesce missed intervals rather than creating a burst of briefs.
+                        for _ in range(10_000):
+                            if next_due > now:
+                                break
+                            next_due += interval
+                        else:
+                            raise StoreError("cannot advance brief schedule")
+                        self.db.execute(
+                            "UPDATE brief_schedules SET next_at=?,updated_at=? WHERE user_id=?",
+                            (next_due, now, user_id),
+                        )
                 next_at = self.db.execute(
                     "SELECT next_at FROM brief_schedules WHERE user_id=?", (user_id,)
                 ).fetchone()["next_at"]
+                wake = [
+                    float(entry["deliver_at"]) for entry in deferred
+                    if entry.get("deliver_at") is not None
+                ]
+                if next_at is not None and float(next_at) > now:
+                    wake.append(float(next_at))
                 self.db.commit()
                 return {
-                    "items": items, "deferred": deferred, "next_at": next_at,
+                    "items": items, "deferred": deferred,
+                    "next_at": min(wake) if wake else next_at,
                     "quiet_hours": False, "delivery": "local_outbox",
                     "external_delivery": False, "live": False,
                 }
