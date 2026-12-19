@@ -29,6 +29,7 @@ def pinned(item, new_title="اجتماع التخطيط", new_location="الكا
             "expected_location": item["location"],
             "expected_start_at": item["start_at"],
             "expected_end_at": item["end_at"],
+            "expected_timezone": item["timezone"],
             "new_title": new_title, "new_location": new_location}
 
 
@@ -54,6 +55,7 @@ def test_normalize_proposal_and_pinned_forms():
         "event_id": "e1", "expected_title": "اجتماع",
         "expected_location": "المكتب",
         "expected_start_at": NOW + 3600, "expected_end_at": NOW + 7200,
+        "expected_timezone": "Asia/Damascus",
         "new_title": "اجتماع جديد", "new_location": ""}, NOW)
     assert args["new_title"] == "اجتماع جديد"
     assert args["new_location"] == ""
@@ -74,6 +76,18 @@ def test_normalize_proposal_and_pinned_forms():
         {"event_id": "e", "expected_title": "x",
          "expected_location": "y",
          "expected_start_at": float("inf"), "expected_end_at": NOW + 1,
+         "expected_timezone": "Asia/Damascus",
+         "new_title": "z", "new_location": "y"},
+        # Pinned form without / with an invalid timezone is rejected:
+        # the card shows local labels, so timezone is pinned state.
+        {"event_id": "e", "expected_title": "x",
+         "expected_location": "y",
+         "expected_start_at": NOW, "expected_end_at": NOW + 1,
+         "new_title": "z", "new_location": "y"},
+        {"event_id": "e", "expected_title": "x",
+         "expected_location": "y",
+         "expected_start_at": NOW, "expected_end_at": NOW + 1,
+         "expected_timezone": "Not/AZone",
          "new_title": "z", "new_location": "y"},
     ):
         with pytest.raises(ToolError):
@@ -101,7 +115,8 @@ def test_real_sqlite_update_pinned_only_stale_noop_foreign():
     # Stale pin (renamed/relocated/moved after the card) fails closed.
     for stale in ({"expected_title": "غيره"},
                   {"expected_location": "غيره"},
-                  {"expected_start_at": item["start_at"] + 60}):
+                  {"expected_start_at": item["start_at"] + 60},
+                  {"expected_timezone": "America/New_York"}):
         with pytest.raises(ToolError):
             execute_local_tool(store, u1, "calendar.update",
                                {**pinned(item), **stale}, NOW)
@@ -209,6 +224,8 @@ def test_service_review_pins_event_and_rejects_noop_and_missing():
     assert card["arguments"] == pinned(
         item, new_title=item["title"], new_location="الكافيه")
     assert any("calendar.update" in f and "deleted=false" in f
+               and "new_location=الكافيه" in f
+               and "timezone=Asia/Damascus" in f
                for f in reviewed["review"]["findings"])
     noop, no_card = review({"title": "اجتماع الفريق",
                             "new_title": item["title"],
@@ -219,6 +236,17 @@ def test_service_review_pins_event_and_rejects_noop_and_missing():
                                "new_title": "جديد"})
     assert missing["status"] == "rejected_local_review"
     assert no_card is None
+    # An event overlapping another confirmed event can never execute
+    # (conflict confirmation is never carried), so review rejects it
+    # visibly instead of issuing a dead approval card.
+    make_event(store, u1, title="موعد متداخل", start=NOW + 5400,
+               end=NOW + 9000, confirm_conflicts=True)
+    overlap, no_card = review({"title": "اجتماع الفريق",
+                               "new_title": "اجتماع جديد"})
+    assert overlap["status"] == "rejected_local_review"
+    assert no_card is None
+    assert any("overlaps" in f
+               for f in overlap["review"]["findings"])
 
 
 def test_update_is_atomic_with_approval_transaction():

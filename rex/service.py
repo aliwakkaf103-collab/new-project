@@ -562,10 +562,32 @@ class RexService:
                 item["review"]["findings"] = findings + [
                     "calendar.update would not change the event"]
                 return item, None
+            # The store update contract needs explicit conflict
+            # confirmation for an event overlapping another confirmed
+            # event, and this tool never carries it, so such an edit
+            # can never execute: reject visibly now instead of issuing
+            # a dead approval card. A conflict appearing after the
+            # card still fails closed at execution.
+            try:
+                preview = self.store.preview_calendar_event(
+                    user_id,
+                    {"title": new_title, "location": new_location},
+                    row["id"])
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            if preview.get("has_conflicts"):
+                item["review"]["findings"] = findings + [
+                    "calendar.update event overlaps another confirmed "
+                    "event; resolve the overlap first"]
+                return item, None
             findings = findings + [
                 f"calendar.update title={str(row.get('title'))[:200]} "
+                f"new_title={str(new_title)[:200]} "
                 f"location={str(row.get('location'))[:200]} "
+                f"new_location={str(new_location)[:200]} "
                 f"start_local={row.get('start_local')} "
+                f"timezone={row.get('timezone')} "
                 f"status={row.get('status')} deleted=false"]
             normalized = {
                 "event_id": row["id"],
@@ -573,6 +595,7 @@ class RexService:
                 "expected_location": row["location"],
                 "expected_start_at": row["start_at"],
                 "expected_end_at": row["end_at"],
+                "expected_timezone": row["timezone"],
                 "new_title": new_title,
                 "new_location": new_location,
             }

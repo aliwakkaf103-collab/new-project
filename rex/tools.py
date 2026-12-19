@@ -561,6 +561,15 @@ def _calendar_location(value: Any, key: str) -> str:
     return value.strip()
 
 
+def _calendar_timezone(value: Any) -> str:
+    timezone_name = _string(value, "expected_timezone", 100)
+    try:
+        get_zone(timezone_name)
+    except ScheduleError as exc:
+        raise ToolError("invalid tool field: expected_timezone") from exc
+    return timezone_name
+
+
 def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
     if not isinstance(arguments, dict):
         raise ToolError("tool arguments must be an object")
@@ -1083,7 +1092,7 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         selectors = keys & {"event_id", "title", "query"}
         if keys == {"event_id", "expected_title", "expected_location",
                     "expected_start_at", "expected_end_at",
-                    "new_title", "new_location"}:
+                    "expected_timezone", "new_title", "new_location"}:
             pinned = {}
             for key in ("expected_start_at", "expected_end_at"):
                 value = arguments.get(key)
@@ -1099,6 +1108,8 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
                 "expected_location": _calendar_location(
                     arguments.get("expected_location"), "expected_location"),
                 **pinned,
+                "expected_timezone": _calendar_timezone(
+                    arguments.get("expected_timezone")),
                 "new_title": _string(
                     arguments.get("new_title"), "new_title", 200),
                 "new_location": _calendar_location(
@@ -3230,7 +3241,9 @@ def execute_local_tool(
         # never edits an event. The event is re-resolved and its
         # title/location/times must still match what the card showed,
         # so a rename, relocation, move, or cancellation after the
-        # card fails closed; a no-op edit also fails closed. Times,
+        # card fails closed (timezone included: the card shows local
+        # labels, so a timezone-only change is still a state change);
+        # a no-op edit also fails closed. Times,
         # timezone, description, status, and buffers are untouched,
         # and nothing is sent externally.
         if "expected_title" not in args or "expected_start_at" not in args:
@@ -3241,7 +3254,8 @@ def execute_local_tool(
         if (row.get("title") != args["expected_title"]
                 or row.get("location") != args["expected_location"]
                 or row.get("start_at") != args["expected_start_at"]
-                or row.get("end_at") != args["expected_end_at"]):
+                or row.get("end_at") != args["expected_end_at"]
+                or row.get("timezone") != args["expected_timezone"]):
             raise ToolError(
                 "calendar.update target changed since approval",
                 "stale_update")
