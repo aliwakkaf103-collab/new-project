@@ -9,10 +9,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from .provenance import MAX_ALIASES_PER_PERSON, ProvenanceError, identity
-from .provenance import ProvenanceError, identity
-from .calendar import CalendarError
 from .calendar import MAX_CALENDAR_EVENT_SECONDS, CalendarError
+from .provenance import MAX_ALIASES_PER_PERSON, ProvenanceError, identity
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, get_zone
 from .service import RexService, normalise_text, parse_datetime, parse_reminder
 from .store import (
@@ -2349,7 +2347,6 @@ def resolve_deletable_person(store: Store, user_id: str,
     if len(matches) > 1:
         raise ToolError("person selector is ambiguous", "ambiguous")
     return matches[0]
-
 
 
 def _person_selector(value: Any, key: str = "person") -> str:
