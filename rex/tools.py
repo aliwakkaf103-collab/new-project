@@ -175,7 +175,7 @@ TOOL_DEFINITIONS = {
     },
     "followup.local": {
         "title": "عرض متابعة محلية فائتة", "kind": "read",
-        "description": "عرض المهام والتذكيرات المحلية المملوكة التي فات موعدها ضمن نافذة أيام محدودة (عنوان وحالة وموعد) دون معرّفات داخلية؛ قراءة فقط لا تنفّذ ولا ترسل شيئًا.",
+        "description": "عرض المهام والتذكيرات والوعود الفائتة المحلية المملوكة التي فات موعدها ضمن نافذة أيام محدودة (عنوان وحالة وموعد) دون معرّفات داخلية؛ قراءة فقط لا تنفّذ ولا ترسل شيئًا.",
     },
     "upcoming.local": {
         "title": "عرض القادم المحلي", "kind": "read",
@@ -2699,9 +2699,10 @@ def execute_local_tool(
         }
     elif tool == "followup.local":
         # Owner-scoped missed window from the store; project title/
-        # status/due only -- raw rows carry ids, user_id and
-        # idempotency keys that never leave through this read.
-        # Promises are not tracked locally yet, reported honestly.
+        # status/due only -- raw rows carry ids, user_id, occurrence
+        # keys and idempotency keys that never leave through this
+        # read. Missed promises are the store's visible overdue
+        # occurrence prompts (acknowledged/snoozed ones stay hidden).
         data = store.follow_up(user_id, days=args["days"], now=now)
         def _missed(rows):
             return [
@@ -2716,17 +2717,22 @@ def execute_local_tool(
             ]
         tasks = data.get("tasks") or []
         reminders = data.get("reminders") or []
+        promises = data.get("promises") or []
         result = {
             "window": data.get("window"),
             "tasks": _missed(tasks),
             "reminders": _missed(reminders),
-            "promises": [],
+            "promises": _missed(promises),
             "counts": {"tasks": len(tasks),
                        "reminders": len(reminders),
-                       "promises": 0},
+                       "promises": len(promises)},
+            # The store caps missed promises at 1000, so a full page
+            # may hide more even when it fits the display limit.
             "truncated": (len(tasks) > args["limit"]
-                          or len(reminders) > args["limit"]),
-            "promises_tracked": False,
+                          or len(reminders) > args["limit"]
+                          or len(promises) > args["limit"]
+                          or len(promises) >= 1000),
+            "promises_tracked": True,
             "live": False,
             "external_delivery": False,
             "citation_scope": "owner_only",
