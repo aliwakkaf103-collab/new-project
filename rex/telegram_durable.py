@@ -11,6 +11,7 @@ consent write.
 from __future__ import annotations
 
 import math
+import unicodedata
 from typing import Any
 
 from .telegram import TelegramPreparationError
@@ -66,24 +67,35 @@ _CONSENT_NON_ACTIONS = (
 )
 
 
+# Assigned characters that render invisibly or as blank filler but are not
+# in a Unicode "C" category: combining grapheme joiner, Hangul fillers,
+# Khmer inherent vowels, and braille blank.  Variation selectors are handled
+# by range below.
+_INVISIBLE_ID_CODEPOINTS = frozenset(
+    {0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0}
+)
+
+
 def _is_forbidden_id_character(ch: str) -> bool:
     """Whitespace, controls, and invisible/format characters are not ids.
 
-    Beyond C0/DEL this rejects C1 controls, any Unicode whitespace anywhere
-    (including NBSP and other space separators), zero-width characters,
-    bidi controls/marks, word joiners, soft hyphen, and BOM — variants
-    that render like a clean id but would key a distinct consent/dedup row.
+    Any Unicode "C" category character is rejected: C0/C1 controls (Cc),
+    format characters (Cf — zero-width, bidi controls/marks, word joiners,
+    soft hyphen, BOM, interlinear annotation, and tag characters), lone
+    surrogates (Cs, which cannot even encode as UTF-8 in a durable row),
+    private-use (Co), and unassigned code points (Cn).  An enumerated list
+    would silently miss the next confusable variant; the category rule
+    cannot.  Invisible assigned characters outside category C are listed
+    explicitly, plus the variation-selector ranges.  Variants that render
+    like a clean id must never key a distinct consent/dedup row.
     """
+    if ch.isspace() or unicodedata.category(ch).startswith("C"):
+        return True
     code = ord(ch)
-    if ch.isspace() or code < 32 or 127 <= code <= 159:
-        return True
-    if code in {0x00AD, 0x061C, 0x180E, 0xFEFF}:
-        return True
     return (
-        0x200B <= code <= 0x200F
-        or 0x202A <= code <= 0x202E
-        or 0x2060 <= code <= 0x2064
-        or 0x2066 <= code <= 0x206F
+        code in _INVISIBLE_ID_CODEPOINTS
+        or 0xFE00 <= code <= 0xFE0F
+        or 0xE0100 <= code <= 0xE01EF
     )
 
 

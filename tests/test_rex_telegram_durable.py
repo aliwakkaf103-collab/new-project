@@ -98,6 +98,14 @@ def test_consent_row_validates_owner_binding_and_state():
         "synthetic\u202echat",   # bidi override
         "synthetic\u2060chat",   # word joiner
         "\ufeffsynthetic-chat",  # BOM
+        "synthetic\u034fchat",   # combining grapheme joiner
+        "synthetic\u115fchat",   # Hangul filler
+        "synthetic\u2800chat",   # braille blank
+        "synthetic\ufe0fchat",   # variation selector
+        "synthetic\U000e0020chat",  # tag space (Cf, not enumerated before)
+        "synthetic\ufff9chat",   # interlinear annotation anchor (Cf)
+        "synthetic\ud800chat",   # lone surrogate (cannot encode as UTF-8)
+        "synthetic\u2065chat",   # unassigned code point
     ):
         with pytest.raises(TelegramPreparationError):
             telegram_consent_row(bad_id, "owner-1", "opted_in", now=NOW)
