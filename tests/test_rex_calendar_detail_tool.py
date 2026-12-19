@@ -88,3 +88,23 @@ def test_detail_ambiguous_title_fails_closed(tmp_path):
             f"{day}T11:00:00", timezone_name=ZONE, now=NOW + 1)
     with pytest.raises(ToolError):
         run(store, user["id"], {"title": "اجتماع الفريق"})
+
+
+def test_detail_over_cap_title_scan_fails_closed(tmp_path):
+    # Legacy over-cap data: a duplicate title beyond the scan cap must
+    # not make the in-cap copy look unique; title reads fail closed
+    # while exact-id reads stay available.
+    store = Store(tmp_path / "overcap.db")
+    user = store.create_user("detail-overcap", "synthetic-password", now=NOW)
+    with store.lock, store.db:
+        for i in range(501):
+            title = "اجتماع مكرر" if i in (0, 500) else f"حدث {i}"
+            store.db.execute(
+                "INSERT INTO calendar_events(id,user_id,title,start_at,"
+                "end_at,timezone,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (f"ev{i}", user["id"], title, NOW + i * 3600,
+                 NOW + i * 3600 + 60, ZONE, NOW, NOW))
+    with pytest.raises(ToolError):
+        run(store, user["id"], {"title": "اجتماع مكرر"})
+    assert run(store, user["id"], {"event_id": "ev500"})["id"] == "ev500"

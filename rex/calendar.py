@@ -362,8 +362,10 @@ class CalendarMixin:
     def owned_calendar_events(self, user_id: str) -> list[dict[str, Any]]:
         """All owned events, any status, bounded by the per-owner cap.
 
-        One extra row beyond the cap is never materialized into a
-        response; legacy over-cap data is truncated to the cap.
+        Legacy over-cap data fails closed instead of truncating: a
+        truncated scan could make a duplicated title look unique (or
+        hide the only match), so title resolution must never guess
+        from a partial list. Exact-id reads do not use this scan.
         """
         with self.lock:
             rows = self.db.execute(
@@ -371,8 +373,13 @@ class CalendarMixin:
                 SELECT * FROM calendar_events
                 WHERE user_id=? ORDER BY start_at,id LIMIT ?
                 """,
-                (user_id, MAX_CALENDAR_EVENTS_PER_USER),
+                (user_id, MAX_CALENDAR_EVENTS_PER_USER + 1),
             ).fetchall()
+            if len(rows) > MAX_CALENDAR_EVENTS_PER_USER:
+                raise CalendarError(
+                    "owned calendar event scan exceeds the per-owner cap",
+                    "calendar_scan_truncated",
+                )
             return [self._event_dict(row) for row in rows]
 
     def calendar_conflict_report(

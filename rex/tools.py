@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from .calendar import CalendarError
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, get_zone
 from .service import RexService, normalise_text, parse_datetime, parse_reminder
 from .store import (
@@ -2092,7 +2093,16 @@ def _resolve_calendar_event(store: Store, user_id: str,
                             or selector.get("query") or "")
     if not wanted:
         raise ToolError("calendar selector is empty")
-    rows = store.owned_calendar_events(user_id)
+    try:
+        rows = store.owned_calendar_events(user_id)
+    except CalendarError as exc:
+        # A truncated owner scan cannot prove a title unique; fail
+        # closed instead of guessing. Exact-id reads stay available.
+        raise ToolError(
+            "calendar title cannot be resolved safely for this user; "
+            "name the event by its exact id",
+            "ambiguous_event",
+        ) from exc
     exact = [r for r in rows
              if normalise_text(r.get("title", "")) == wanted]
     matches = exact or [
