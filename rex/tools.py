@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from .provenance import MAX_ALIASES_PER_PERSON, ProvenanceError, identity
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, get_zone
 from .service import RexService, normalise_text, parse_datetime, parse_reminder
 from .store import (
@@ -54,7 +55,7 @@ WRITE_TOOLS = {
     "conversation.preferences.set", "brief.outbox.clear",
     "conversation.clear", "task.delete", "goal.delete",
     "longtask.delete", "notification.read_all", "notification.unsnooze",
-    "notification.unread",
+    "notification.unread", "people.delete",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -370,6 +371,10 @@ TOOL_DEFINITIONS = {
     "longtask.delete": {
         "title": "حذف مهمة طويلة محلية نهائيًا", "kind": "write",
         "description": "حذف مهمة طويلة مملوكة واحدة نهائيًا مع خطواتها وروابط أدواتها بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت العنوان والحالة قبل البطاقة، فإذا تغيّرت بعدها يفشل مغلقًا، والحذف لا يُسترجع بالتراجع ولا يوقف مهمة جارية تلقائيًا.",
+    },
+    "people.delete": {
+        "title": "حذف شخص من السجل المحلي نهائيًا", "kind": "write",
+        "description": "حذف سجل شخص مملوك واحد مع أسمائه البديلة نهائيًا بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت الاسم والأسماء البديلة قبل البطاقة، فإذا تغيّر السجل بعدها يفشل مغلقًا، والذكريات التي تذكره لا تُمسّ ولا يُتواصل مع أحد.",
     },
     "notification.read_all": {
         "title": "تعليم كل الإشعارات غير المقروءة مقروءة",
@@ -1158,6 +1163,27 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
                 raise ToolError("recurrence and repeat_minutes disagree")
         return {**selector, "recurrence": recurrence,
                 "repeat_minutes": repeat}
+    if tool == "people.delete":
+        # Proposal: one selector as the user named them (exact
+        # name/alias or known id); review pins id+name+aliases.
+        if set(arguments) == {"person_id", "expected_name",
+                              "expected_aliases"}:
+            aliases = arguments.get("expected_aliases")
+            if (not isinstance(aliases, list)
+                    or len(aliases) > MAX_ALIASES_PER_PERSON):
+                raise ToolError("invalid people.delete expected_aliases")
+            clean = [_person_selector(a) for a in aliases]
+            if len({identity(a) for a in clean}) != len(clean):
+                raise ToolError("invalid people.delete expected_aliases")
+            return {
+                "person_id": _person_selector(arguments.get("person_id")),
+                "expected_name": _person_selector(
+                    arguments.get("expected_name")),
+                "expected_aliases": clean,
+            }
+        if set(arguments) != {"person"}:
+            raise ToolError("invalid people.delete arguments")
+        return {"person": _person_selector(arguments.get("person"))}
     if tool == "goal.create":
         allowed = {"title", "description", "target_at"}
         if not set(arguments) <= allowed or "title" not in arguments:
@@ -1494,6 +1520,31 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             raise ToolError("conversation.clear needs no arguments")
         return {}
     raise ToolError("unknown local tool", "unknown_tool")
+
+
+def _person_selector(value: Any) -> str:
+    selector = _string(value, "person", 180)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in selector):
+        raise ToolError("invalid tool field: person")
+    return selector
+
+
+def resolve_deletable_person(store: Store, user_id: str,
+                             selector: str) -> dict[str, Any]:
+    """Exactly one owned person by exact name/alias/id, fail closed."""
+    matches = [
+        row for row in store.list_people(user_id)
+        if isinstance(row, dict) and (
+            row.get("id") == selector
+            or identity(str(row.get("name") or "")) == identity(selector)
+            or any(identity(str(a)) == identity(selector)
+                   for a in (row.get("aliases") or [])))
+    ]
+    if not matches:
+        raise ToolError("person not found for this user", "not_found")
+    if len(matches) > 1:
+        raise ToolError("person selector is ambiguous", "ambiguous")
+    return matches[0]
 
 
 def normalize_tool_call(tool: Any, arguments: Any, now: float) -> tuple[str, dict[str, Any]]:
@@ -3104,6 +3155,30 @@ def execute_local_tool(
             "status": row["status"], "undoable": False,
             "live": False, "external_delivery": False,
         }
+    elif tool == "people.delete":
+        if "expected_name" not in args:
+            raise ToolError(
+                "people.delete needs review-pinned arguments",
+                "not_reviewed")
+        row = resolve_deletable_person(store, user_id, args["person_id"])
+        if (row.get("name") != args["expected_name"] or sorted(
+                row.get("aliases") or []) != sorted(
+                args["expected_aliases"])):
+            raise ToolError(
+                "people.delete target changed since approval",
+                "stale_delete")
+        try:
+            deleted = store.delete_person(
+                user_id, row["id"], now=now, confirm=True,
+                _manage_transaction=manage_transaction)
+        except ProvenanceError as exc:
+            raise ToolError(str(exc), exc.code) from exc
+        result = {
+            "deleted": True, "name": row["name"],
+            "alias_count": deleted.get("alias_count"),
+            "undoable": False, "memories_touched": False,
+            "live": False, "external_delivery": False,
+        }
     elif tool == "notification.read_all":
         # Execution requires the review-pinned unread count: a bare
         # proposal never marks an inbox whose size the user did not
@@ -3580,7 +3655,7 @@ __all__ = [
     "resolve_active_goal", "resolve_advanceable_longtask",
     "resolve_attachable_longtask", "validate_attach_step",
     "resolve_archivable_goal", "resolve_deletable_goal",
-    "resolve_deletable_task",
+    "resolve_deletable_person", "resolve_deletable_task",
     "resolve_any_longtask", "resolve_cancellable_longtask",
     "resolve_open_task",
     "resolve_pausable_longtask", "resolve_reopenable_goal",

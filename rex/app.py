@@ -1083,6 +1083,17 @@ def create_app(
             "mode": "local_mock", "live": False, "external_action": False,
         }
 
+    @router.delete("/api/people/{person_id}")
+    def delete_person(
+        person_id: str, confirm: bool = False,
+        context: AuthContext = Depends(write_user),
+    ) -> dict[str, Any]:
+        return {
+            **store.delete_person(
+                context.user_id, person_id, clock(), confirm=confirm),
+            "mode": "local_mock", "live": False, "external_action": False,
+        }
+
     @router.get("/api/personalization/corrections")
     def personalization_corrections(
         context: AuthContext = Depends(current_user)
@@ -2447,6 +2458,13 @@ def create_app(
         approval_id: str, context: AuthContext = Depends(write_user)
     ) -> dict[str, Any]:
         return {"item": store.approve(context.user_id, approval_id, clock())}
+
+    @router.post("/api/approvals/{approval_id}/reject")
+    def reject_approval(
+        approval_id: str, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        return {"item": store.reject_approval(
+            context.user_id, approval_id, clock())}
 
     @router.post("/api/approvals/{approval_id}/execute")
     def execute_approval(

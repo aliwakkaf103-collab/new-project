@@ -10,6 +10,7 @@ import math
 import secrets
 import time
 import unicodedata
+from contextlib import nullcontext
 from typing import Any
 
 MAX_PEOPLE_PER_USER = 200
@@ -323,6 +324,40 @@ class ProvenanceMixin:
                 "merged_count": len(sources),
                 "updated_memory_count": len(matching_keys),
             }
+
+    def delete_person(
+        self, user_id: str, person_id: str, now: float | None = None,
+        *, confirm: bool = False, _manage_transaction: bool = True,
+    ) -> dict[str, Any]:
+        """Delete one registry record + aliases after confirmation.
+
+        Memories that mention the person are the owner's own records
+        and are deliberately untouched; only the registry identity
+        (name + aliases) is removed, freeing those identities.
+        """
+        if confirm is not True:
+            raise ProvenanceError(
+                "confirmed delete required", "confirmation_required")
+        now = float(time.time() if now is None else now)
+        transaction = self.db if _manage_transaction else nullcontext()
+        with self.lock, transaction:
+            row = self._person_row_locked(user_id, person_id)
+            if row is None:
+                raise ProvenanceError("person not found", "not_found")
+            alias_count = self.db.execute(
+                "SELECT COUNT(*) FROM person_aliases "
+                "WHERE user_id=? AND person_id=?", (user_id, person_id),
+            ).fetchone()[0]
+            self.db.execute(
+                "DELETE FROM person_aliases WHERE user_id=? AND person_id=?",
+                (user_id, person_id))
+            self.db.execute(
+                "DELETE FROM person_registry WHERE user_id=? AND id=?",
+                (user_id, person_id))
+            self._audit_locked(
+                user_id, "person.deleted",
+                {"person_id": person_id, "alias_count": alias_count}, now)
+            return {"deleted": True, "alias_count": alias_count}
 
     def set_personal_preference(
         self, user_id: str, category: str, key: str, value: str,

@@ -539,6 +539,24 @@ class RexService:
                 "expected_title": row["title"],
                 "expected_status": row["status"],
             }
+        if tool == "people.delete":
+            try:
+                from .tools import resolve_deletable_person
+
+                row = resolve_deletable_person(
+                    self.store, user_id, normalized["person"])
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            findings = findings + [
+                "people.delete name=" + str(row.get("name"))[:120]
+                + f" aliases={len(row.get('aliases') or [])}"
+                + " permanent=true memories_touched=false"]
+            normalized = {
+                "person_id": row["id"],
+                "expected_name": row["name"],
+                "expected_aliases": sorted(row.get("aliases") or []),
+            }
         if tool == "memory.correct":
             # A correction for a key the user does not have can never
             # execute; reject visibly instead of a dead approval card.
