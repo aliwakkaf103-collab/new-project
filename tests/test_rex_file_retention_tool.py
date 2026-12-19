@@ -13,13 +13,13 @@ from rex.model_brain import SYRIAN_SYSTEM_PROMPT, WRITE_TOOLS
 from rex.store import Store
 from rex.tools import (
     READ_ONLY_TOOLS,
-    WRITE_TOOLS as CATALOG_WRITE_TOOLS,
     ToolError,
     execute_local_tool,
     normalize_tool_call,
     resolve_file_retention_target,
     tool_catalog,
 )
+from rex.tools import WRITE_TOOLS as CATALOG_WRITE_TOOLS
 
 NOW = 1_800_000_000.0
 BODY = "عقد الشغل بيبدأ بشهر آذار. الراتب 5000 دولار."
