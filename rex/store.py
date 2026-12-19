@@ -3240,10 +3240,16 @@ class Store(
             # stays snoozed until the chosen time rather than turning
             # unread immediately with a future due time, and
             # deliver_due fires the occurrence when it delivers that
-            # notification.  The current-pointer occurrence keeps the
+            # notification.  The same deferral applies to an
+            # already-fired one-time occurrence: its notification
+            # already exists, so leaving it unread would show it
+            # early and suppress delivery at the new time (the
+            # scheduler only delivers a notification it creates).
+            # A not-yet-fired current-pointer occurrence keeps the
             # existing behaviour because the task row itself moves
             # and the scheduler claims it at the new time.
             detached = float(old_due) != float(task["due_at"])
+            defer = detached or occurrence["status"] == "fired"
             notes = self.db.execute(
                 """
                 SELECT * FROM notifications
@@ -3251,13 +3257,13 @@ class Store(
                 """,
                 (user_id, task_id, occurrence_key),
             ).fetchall()
-            # Detached delivery reuses any existing notification row
+            # Deferred delivery reuses any existing notification row
             # (the table is unique per occurrence); only a missing
             # row is created.
-            live_notes = list(notes) if detached else [
+            live_notes = list(notes) if defer else [
                 note for note in notes if note["status"] != "cancelled"
             ]
-            if detached and not live_notes:
+            if defer and not live_notes:
                 notification_id = _new_id()
                 self.db.execute(
                     """
@@ -3282,7 +3288,7 @@ class Store(
                     "SELECT * FROM notifications WHERE id=?", (notification_id,)
                 ).fetchall()
             for note in live_notes:
-                if detached:
+                if defer:
                     self.db.execute(
                         """
                         UPDATE notifications
