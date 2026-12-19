@@ -539,6 +539,43 @@ class RexService:
                 "expected_title": row["title"],
                 "expected_status": row["status"],
             }
+        if tool == "calendar.update":
+            # Resolve the selector to exactly one owned confirmed
+            # event that has not ended and pin its title/location/
+            # times into the approval payload, so the card names
+            # exactly what will change and a later rename/relocation/
+            # move fails closed at execution. Unstated fields pin the
+            # current value, so an edit can never clear a field by
+            # omission. Missing/ambiguous/foreign selectors and no-op
+            # edits are rejected visibly, never a dead card.
+            try:
+                from .tools import resolve_updatable_calendar_event
+
+                row = resolve_updatable_calendar_event(
+                    self.store, user_id, normalized, now)
+            except Exception as exc:
+                item["review"]["findings"] = findings + [str(exc)[:200]]
+                return item, None
+            new_title = normalized.get("new_title", row["title"])
+            new_location = normalized.get("new_location", row["location"])
+            if new_title == row["title"] and new_location == row["location"]:
+                item["review"]["findings"] = findings + [
+                    "calendar.update would not change the event"]
+                return item, None
+            findings = findings + [
+                f"calendar.update title={str(row.get('title'))[:200]} "
+                f"location={str(row.get('location'))[:200]} "
+                f"start_local={row.get('start_local')} "
+                f"status={row.get('status')} deleted=false"]
+            normalized = {
+                "event_id": row["id"],
+                "expected_title": row["title"],
+                "expected_location": row["location"],
+                "expected_start_at": row["start_at"],
+                "expected_end_at": row["end_at"],
+                "new_title": new_title,
+                "new_location": new_location,
+            }
         if tool == "memory.correct":
             # A correction for a key the user does not have can never
             # execute; reject visibly instead of a dead approval card.
