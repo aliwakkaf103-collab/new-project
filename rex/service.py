@@ -435,6 +435,31 @@ class RexService:
                     item["review"]["findings"] = findings + [
                         "memory.forget preview failed"]
                     return item, None
+        if tool == "promise.add":
+            # Reject a duplicate pending promise or a full store
+            # visibly instead of a dead approval card; a store-read
+            # failure fails closed. The approval itself is the
+            # explicit consent to record the promise.
+            try:
+                rows = self.store.list_promises(user_id)
+            except Exception:
+                item["review"]["findings"] = findings + [
+                    "promise.add preview failed"]
+                return item, None
+            wanted = (normalise_text(normalized["category"]),
+                      normalise_text(normalized["title"]))
+            if any(isinstance(row, dict)
+                   and row.get("status") == "pending"
+                   and (normalise_text(str(row.get("category", ""))),
+                        normalise_text(str(row.get("title", ""))))
+                   == wanted for row in rows):
+                item["review"]["findings"] = findings + [
+                    "promise.add duplicates a pending promise"]
+                return item, None
+            if len(rows) >= 500:
+                item["review"]["findings"] = findings + [
+                    "promise.add storage limit reached"]
+                return item, None
         if tool == "memory.review.resolve":
             # Resolve key+kind+title to exactly one needs_review link
             # now, so the approval payload pins its derivative_id and

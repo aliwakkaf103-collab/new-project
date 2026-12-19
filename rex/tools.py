@@ -54,7 +54,7 @@ WRITE_TOOLS = {
     "conversation.preferences.set", "brief.outbox.clear",
     "conversation.clear", "task.delete", "goal.delete",
     "longtask.delete", "notification.read_all", "notification.unsnooze",
-    "notification.unread",
+    "notification.unread", "promise.add",
 }
 TOOL_DEFINITIONS = {
     "memory.search": {
@@ -196,6 +196,10 @@ TOOL_DEFINITIONS = {
     "memory.review": {
         "title": "عرض قائمة مراجعة الذاكرة المحلية", "kind": "read",
         "description": "عرض الروابط المحلية المملوكة التي تحتاج مراجعة بعد تصحيح ذاكرة (مفتاح/نوع/عنوان مقصوص/وقت) بحد أقصى محدود ودون معرّفات داخلية؛ قراءة فقط لا تحلّ المراجعة ولا تحذف ولا تلغي شيئًا.",
+    },
+    "promise.add": {
+        "title": "تسجيل وعد شخصي محلي", "kind": "write",
+        "description": "تسجيل وعد شخصي محلي واحد (تصنيف/عنوان كما ذكرهما المستخدم) بموافقة صريحة هي الموافقة على التسجيل؛ وعد معلّق مكرر بنفس التصنيف والعنوان يُرفض ظاهرًا، ولا معرّفات مستخدم ولا إرسال خارجي ولا إكمال أو إلغاء لأي وعد.",
     },
     "task.create": {
         "title": "إنشاء مهمة محلية", "kind": "write",
@@ -1284,6 +1288,21 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             "key": _string(arguments.get("key"), "key", 120),
             "value": _string(arguments.get("value"), "value", 5000),
         }
+    if tool == "promise.add":
+        # Only category/title as the user stated them: the model must
+        # never set consent/confirmed_at/status/id metadata -- the
+        # approval card itself is the explicit consent to record.
+        if set(arguments) != {"category", "title"}:
+            raise ToolError("promise.add needs only category and title")
+        result = {
+            "category": _string(arguments.get("category"), "category", 80),
+            "title": _string(arguments.get("title"), "title", 500),
+        }
+        if any(any(ord(c) < 32 for c in result[field])
+               for field in ("category", "title")):
+            raise ToolError(
+                "promise.add fields must not contain control characters")
+        return result
     if tool == "memory.forget":
         # Only the exact key: no query/fuzzy deletion, no confirm flag
         # from the model -- the approval card is the confirmation.
@@ -3014,6 +3033,37 @@ def execute_local_tool(
             source="user_approved_proposal", confidence=1.0, now=now,
             _manage_transaction=manage_transaction,
         )
+    elif tool == "promise.add":
+        # Consent-gated personal promise: execution only happens
+        # after exact-payload approval, and that approval is the
+        # explicit consent recorded with the row. An identical
+        # pending promise (normalised category+title) fails closed
+        # here too, not only in review, so a replayed card cannot
+        # record the same promise twice. A completed/cancelled twin
+        # does not block recording it again.
+        wanted = (normalise_text(args["category"]),
+                  normalise_text(args["title"]))
+        for row in store.list_promises(user_id, status="pending"):
+            if (normalise_text(str(row.get("category", ""))),
+                    normalise_text(str(row.get("title", "")))) == wanted:
+                raise ToolError(
+                    "promise.add duplicates a pending promise",
+                    "already_exists")
+        saved = store.create_promise(
+            user_id, args["category"], args["title"],
+            consent=True, confirmed_at=now, now=now,
+            _manage_transaction=manage_transaction,
+        )
+        result = {
+            "id": saved.get("id"),
+            "category": saved.get("category"),
+            "title": str(saved.get("title", ""))[:500],
+            "status": saved.get("status"),
+            "consent": bool(saved.get("consent")),
+            "confirmed_at": saved.get("confirmed_at"),
+            "created_at": saved.get("created_at"),
+            "live": False, "external_delivery": False,
+        }
     elif tool == "memory.forget":
         # Preview first: missing/foreign key fails closed, and the
         # derivative count is reported. confirm=True is safe here
