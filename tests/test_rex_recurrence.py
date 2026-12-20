@@ -22,7 +22,7 @@ def test_v4_task_schema_migrates_without_losing_interval_defaults(tmp_path):
     store = Store(path)
     columns = {row["name"] for row in store.db.execute("PRAGMA table_info(tasks)")}
     assert {"recurrence", "timezone", "recurrence_anchor"} <= columns
-    assert store.db.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert store.db.execute("PRAGMA user_version").fetchone()[0] == 8
     assert store.db.execute("SELECT COUNT(*) FROM task_occurrences").fetchone()[0] == 2
     assert store.db.execute("SELECT recurrence FROM tasks WHERE id='once'").fetchone()[0] == "none"
     assert store.db.execute("SELECT recurrence FROM tasks WHERE id='interval'").fetchone()[0] == "interval"

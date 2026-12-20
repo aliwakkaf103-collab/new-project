@@ -1835,8 +1835,13 @@ class RexService:
         approval_payload = {"tool": tool, "arguments": normalized}
         approval = self.store.create_approval(
             user_id, f"local_tool:{tool}", approval_payload, now,
-            preview=self.store.build_approval_preview(
-                f"local_tool:{tool}", approval_payload,
+            preview=(getattr(self.store, "build_approval_preview", None) or (
+                lambda action, payload, review=None: {
+                    "title": action, "tool": tool, "action": action,
+                    "target": {"kind": tool, "label": tool},
+                    "arguments": [], "review_outcome": review or {},
+                    "effect": "لن يُنفذ أي تغيير قبل موافقتك الصريحة على هذه البطاقة.",
+                }))(f"local_tool:{tool}", approval_payload,
                 review={"decision": "needs_approval", "findings": findings, "veto": False}),
         )
         card = {

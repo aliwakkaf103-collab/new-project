@@ -12,11 +12,13 @@ def test_nested_managed_raises():
             with st._tx():
                 pass
 
-def test_unmanaged_without_outer_raises():
+def test_unmanaged_without_outer_becomes_managed():
     st=Store()
-    with pytest.raises(NestedTransactionError):
+    with pytest.raises(RuntimeError):
         with st._tx(False):
-            pass
+            st.db.execute("INSERT INTO users VALUES('u1','fictional','x',0)")
+            raise RuntimeError
+    assert st.db.execute("SELECT COUNT(*) FROM users").fetchone()[0]==0
 
 def test_outer_rollback_discards():
     st=Store()
@@ -34,7 +36,7 @@ def test_audit_unique_prev_hash_and_version8():
     with pytest.raises(sqlite3.IntegrityError):
         st.db.execute("INSERT INTO audit(user_id,event,data,prev_hash,hash,created_at) VALUES('u1','b','{}','p','h2',0)")
 
-def test_reopen_v8_skips_migration(tmp_path):
+def test_reopen_v8_migration_idempotent(tmp_path):
     path=tmp_path/"rex.db"
     Store(path).close()
     st=Store(path)

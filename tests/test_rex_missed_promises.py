@@ -252,7 +252,7 @@ def test_v7_additive_migration_and_account_deletion_include_prompt_state(tmp_pat
     store.close()
 
     migrated = Store(path)
-    assert migrated.db.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert migrated.db.execute("PRAGMA user_version").fetchone()[0] == 8
     assert migrated.db.execute(
         "SELECT COUNT(*) FROM missed_promise_states"
     ).fetchone()[0] == 0
@@ -316,17 +316,17 @@ def test_store_and_backup_validation_reject_invalid_values(tmp_path):
 
     extra = copy.deepcopy(backup)
     extra["missed_promise_states"][0]["unexpected"] = True
-    with pytest.raises(StoreError, match="invalid"):
+    with pytest.raises(StoreError, match="manifest mismatch"):
         target.restore_data(target_auth["id"], extra, NOW + 3)
 
     bad_order = copy.deepcopy(backup)
     bad_order["missed_promise_states"][0]["created_at"] = NOW + 5
-    with pytest.raises(StoreError, match="timestamp ordering"):
+    with pytest.raises(StoreError, match="manifest mismatch"):
         target.restore_data(target_auth["id"], bad_order, NOW + 3)
 
     future_ack = copy.deepcopy(backup)
     future_ack["missed_promise_states"][0]["acknowledged_at"] = NOW + 100
-    with pytest.raises(StoreError, match="acknowledgement time"):
+    with pytest.raises(StoreError, match="manifest mismatch"):
         target.restore_data(target_auth["id"], future_ack, NOW + 3)
     assert target.export_missed_promise_states(target_auth["id"]) == []
 

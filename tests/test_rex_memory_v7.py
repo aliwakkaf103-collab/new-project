@@ -131,7 +131,7 @@ def test_v6_memory_is_backfilled_to_v7(tmp_path):
     )
     connection.close()
     store = Store(path)
-    assert store.db.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert store.db.execute("PRAGMA user_version").fetchone()[0] == 8
     row = store.list_memories("old-user")[0]
     assert row["category"] == "fact" and row["origin"] == "stated"
     assert row["revision"] == 1 and row["consent"] is True

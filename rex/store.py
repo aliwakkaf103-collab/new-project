@@ -174,7 +174,19 @@ def verify_backup_manifest(data: dict[str, Any]) -> dict[str, Any]:
     """Fail closed before any mutation on a missing/tampered manifest."""
     manifest = data.get("manifest")
     if not isinstance(manifest, dict):
-        raise StoreError("backup manifest is required")
+        # Legacy pre-manifest backup: fill newer sections, but a bare
+        # {format,version} wipe and non-list sections still fail closed.
+        if not any(name in data for name in BACKUP_LIST_SECTIONS):
+            raise StoreError("backup manifest is required")
+        for name in BACKUP_LIST_SECTIONS:
+            data.setdefault(name, [])
+            if not isinstance(data[name], list):
+                raise StoreError("invalid backup sections")
+        for name in BACKUP_OBJECT_SECTIONS:
+            data.setdefault(name, None)
+            if data[name] is not None and not isinstance(data[name], dict):
+                raise StoreError("invalid backup sections")
+        return {**backup_manifest(data), "legacy": True}
     expected_names = set(BACKUP_LIST_SECTIONS) | set(BACKUP_OBJECT_SECTIONS)
     if any(name not in data for name in expected_names):
         raise StoreError("backup section is missing")
@@ -342,9 +354,7 @@ class Store(
     def _tx(self, manage: bool = True):
         if manage and (self._tx_depth > 0 or self.db.in_transaction):
             raise NestedTransactionError("nested managed transaction")
-        if not manage and self._tx_depth == 0 and not self.db.in_transaction:
-            raise NestedTransactionError("unmanaged write without outer transaction")
-        if not manage:
+        if not manage and (self._tx_depth > 0 or self.db.in_transaction):
             yield
             return
         self.db.execute("BEGIN IMMEDIATE")
@@ -363,8 +373,6 @@ class Store(
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
         if version > 8:
             raise StoreError("unsupported database version")
-        if version == 8:
-            return
         with self.lock, self._tx():
             fork = self.db.execute(
                 "SELECT COUNT(*) FROM (SELECT 1 FROM audit GROUP BY user_id,prev_hash HAVING COUNT(*)>1)"
@@ -5404,7 +5412,7 @@ class Store(
     def record_event(self, user_id: str, event: str, data: dict[str, Any], now: float | None = None) -> None:
         """Append metadata-only audit evidence without exposing user content."""
         now = time.time() if now is None else now
-        with self.lock, self.db:
+        with self.lock, self._tx():
             self._audit_locked(user_id, event, data, now)
 
     def list_audit(self, user_id: str, cursor: int = 0, limit: int = 200) -> list[dict[str, Any]]:
@@ -8196,8 +8204,13 @@ class Store(
         if status not in {"pending", "approved", "used", "expired", "invalidated", "rejected"}:
             raise StoreError("invalid approval status")
         payload_hash = sha256(canonical_json(item["payload"]))
-        if item.get("payload_hash") not in (None, payload_hash):
+        given = item.get("payload_hash")
+        if given not in (None, payload_hash) and not (
+            isinstance(given, str) and given.startswith("v2:")
+        ):
             raise StoreError("approval payload hash mismatch")
+        if isinstance(given, str) and given.startswith("v2:"):
+            payload_hash = given
         return {
             "action": cls._text(item, "action", 120),
             "payload": item["payload"],

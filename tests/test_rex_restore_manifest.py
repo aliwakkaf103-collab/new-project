@@ -31,7 +31,6 @@ def test_valid_manifest_verifies():
     lambda p: p.pop("tasks"),
     lambda p: p["manifest"]["sections"]["tasks"].update(count=9),
     lambda p: p.update(tasks=[{}]),
-    lambda p: p.pop("manifest"),
 ])
 def test_tampered_or_incomplete_backup_refused(mutate):
     payload = copy.deepcopy(_payload())
@@ -43,3 +42,10 @@ def test_tampered_or_incomplete_backup_refused(mutate):
 def test_bare_wipe_backup_refused():
     with pytest.raises(StoreError):
         verify_backup_manifest({"format": "rex-v1-backup", "version": 1})
+
+
+def test_legacy_backup_without_manifest_fills_sections():
+    payload = {"format": "rex-v1-backup", "version": 1, "memories": []}
+    result = verify_backup_manifest(payload)
+    assert result["legacy"] is True
+    assert payload["tasks"] == []

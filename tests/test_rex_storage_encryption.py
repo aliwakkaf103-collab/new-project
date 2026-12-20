@@ -93,7 +93,7 @@ def test_plaintext_database_requires_offline_migration(tmp_path):
     assert database_kind(path) == "encrypted"
     migrated = Store(path, storage_key=TEST_KEY)
     assert migrated.list_memories(auth["id"])[0]["value"] == "synthetic-migration-value"
-    assert migrated.db.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert migrated.db.execute("PRAGMA user_version").fetchone()[0] == 8
     migrated.close()
     assert b"synthetic-migration-value" not in path.read_bytes()
 
