@@ -162,7 +162,13 @@ async function loadConversation() {
   const version = state.sessionVersion;
   const conversationVersion = state.conversationVersion;
   const request = ++state.conversationRequest;
-  const data = await api("/api/conversation");
+  let data;
+  try {
+    data = await api("/api/conversation");
+  } catch (error) {
+    if (error instanceof StaleSessionError) return;
+    throw error;
+  }
   // Paint only the newest restore request from the current session and
   // history generation: a response started before a history clear (or
   // before a newer restore) must never repaint cleared/stale rows or
@@ -686,7 +692,12 @@ async function loadBriefSchedule() {
 }
 
 async function loadAll() {
-  await Promise.all([loadMemories(), loadConversation(), loadGoals(), loadTasks(), loadNotifications(), loadNotificationPreferences(), loadLongTasks(), loadApprovals(), loadAudit(), loadFiles(), loadFollowUp(), loadBriefSchedule()]);
+  try {
+    await Promise.all([loadMemories(), loadConversation(), loadGoals(), loadTasks(), loadNotifications(), loadNotificationPreferences(), loadLongTasks(), loadApprovals(), loadAudit(), loadFiles(), loadFollowUp(), loadBriefSchedule()]);
+  } catch (error) {
+    if (error instanceof StaleSessionError) return;
+    throw error;
+  }
 }
 
 function appendMessage(text, role, restored = false) {
