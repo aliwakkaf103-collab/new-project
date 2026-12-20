@@ -1,6 +1,7 @@
 """Fictional-data tests: pure file reads + long-task attach allowlist."""
 import ast
 import pathlib
+
 TOOLS = pathlib.Path("rex/tools.py").read_text()
 STORE = pathlib.Path("rex/store.py").read_text()
 
