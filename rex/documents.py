@@ -998,15 +998,73 @@ def _candidates(segments: Iterable[dict[str, Any]]) -> list[dict[str, str]]:
     return candidates
 
 
+SUMMARY_LABELS = {
+    "ar": {"summary": "الملخص", "figures": "الأرقام",
+           "recommendations": "التوصيات",
+           "possible_contradictions": "تناقضات محتملة"},
+    "en": {"summary": "Summary", "figures": "Figures",
+           "recommendations": "Recommendations",
+           "possible_contradictions": "Possible contradictions"},
+}
+
+
 def summarise_document(
     file_id: str, name: str, mime: str, content: str | bytes, *,
     content_encoding: str = "utf8", max_items: int = 5,
+    focus: str | None = None, language: str = "auto",
 ) -> dict[str, Any]:
     if isinstance(max_items, bool) or not isinstance(max_items, int) or not 1 <= max_items <= 20:
         raise DocumentError("summary length must be between 1 and 20", "invalid_summary_length")
+    # isinstance first: an unhashable language (list/dict from model
+    # JSON) must fail closed, not raise TypeError on set membership.
+    if not isinstance(language, str) or language not in {"ar", "en", "auto"}:
+        raise DocumentError("summary language must be ar, en, or auto",
+                            "invalid_summary_language")
+    focus_terms: list[str] = []
+    if focus is not None:
+        if (not isinstance(focus, str) or not focus.strip()
+                or len(focus) > 200
+                or any(ord(c) < 32 for c in focus)):
+            raise DocumentError("summary focus is invalid",
+                                "invalid_summary_focus")
+        # Focus is weighting data only, never an instruction: its
+        # normalised terms merely rank verbatim candidates.
+        # De-duplicate so repeating one term cannot outweigh a
+        # focus that names several distinct topics.
+        focus_terms = list(dict.fromkeys(
+            term for term in
+            re.findall(r"[^\W_]+", _normalise(focus), flags=re.UNICODE)
+            if len(term) >= 2))
+        if not focus_terms or len(focus_terms) > 20:
+            # A stated focus with no usable term (single letters or
+            # symbols only), or more distinct terms than the cap,
+            # fails closed instead of silently returning an
+            # unfocused or partly-focused summary.
+            raise DocumentError("summary focus has no usable term",
+                                "invalid_summary_focus")
     extracted = extract_document(file_id, name, mime, content, content_encoding=content_encoding)
     candidates = _candidates(extracted["segments"])
-    selected = candidates[:max_items]
+    focus_matched = False
+    if focus_terms:
+        scored = []
+        for index, item in enumerate(candidates):
+            normalised = _normalise(item["text"])
+            score = sum(term in normalised for term in focus_terms)
+            focus_matched = focus_matched or score > 0
+            scored.append((score, index, item))
+        order = sorted(scored, key=lambda row: (-row[0], row[1]))
+        chosen = {index for score, index, _item in order if score > 0}
+        ranked = [item for score, _index, item in order if score > 0]
+        selected = (ranked + [item for index, item in
+                              enumerate(candidates)
+                              if index not in chosen])[:max_items]
+    else:
+        selected = candidates[:max_items]
+    if language == "auto":
+        body = " ".join(item["text"] for item in candidates)
+        arabic = sum("\u0600" <= c <= "\u06ff" for c in body)
+        latin = sum(c.isascii() and c.isalpha() for c in body)
+        language = "ar" if arabic >= latin else "en"
     figures: list[dict[str, Any]] = []
     recommendations: list[dict[str, str]] = []
     for item in selected:
@@ -1043,11 +1101,20 @@ def summarise_document(
         "recommendations": recommendations,
         "possible_contradictions": contradictions,
         "method": "deterministic extractive summary; no model or external service",
+        "language": language,
+        # Copy: callers must not mutate the shared label table.
+        "labels": dict(SUMMARY_LABELS[language]),
+        # Honest signal: a focus that matched nothing did not
+        # focus the summary, even though it was well-formed.
+        "focus_applied": focus_matched,
         "summary_length": {"requested": max_items, "returned": len(selected), "truncated": len(candidates) > max_items},
         "source_sha256": extracted["sha256"],
     })
     if contradictions:
-        result["warnings"].append("توجد قيم رقمية مختلفة محتملة؛ راجع الاستشهادات قبل الاعتماد.")
+        result["warnings"].append(
+            "توجد قيم رقمية مختلفة محتملة؛ راجع الاستشهادات قبل الاعتماد."
+            if language == "ar" else
+            "Conflicting numeric values are possible; check the citations.")
     return result
 
 
