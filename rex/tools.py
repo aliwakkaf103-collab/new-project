@@ -1868,14 +1868,16 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
             result["target_at"] = target_at
         return result
     if tool in {"memory.correct", "memory.remember"}:
-        # Only the key and the value: the model must never set
-        # provenance/consent/confidence metadata for a memory write.
-        if set(arguments) != {"key", "value"}:
+        keys=set(arguments)
+        if tool=="memory.correct" and keys=={"key","value","expected_version"}:
+            version=_string(arguments.get("expected_version"),"expected_version",80)
+            if not version.startswith("mfv1:"):
+                raise ToolError("invalid expected_version")
+            return {"key":_string(arguments.get("key"),"key",120),"value":_string(arguments.get("value"),"value",5000),"expected_version":version}
+        if keys != {"key", "value"}:
             raise ToolError(f"{tool} needs only key and value")
-        return {
-            "key": _string(arguments.get("key"), "key", 120),
-            "value": _string(arguments.get("value"), "value", 5000),
-        }
+        return {"key": _string(arguments.get("key"), "key", 120),
+            "value": _string(arguments.get("value"), "value", 5000)}
     if tool == "followup.unsnooze":
         # Proposal form: query as the user stated it only; the model
         # must never set promise/occurrence ids or expected_*
@@ -2181,6 +2183,12 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
     if tool == "memory.forget":
         # Only the exact key: no query/fuzzy deletion, no confirm flag
         # from the model -- the approval card is the confirmation.
+        if set(arguments)=={"key","expected_version","derivatives_count","history_count"}:
+            version=_string(arguments.get("expected_version"),"expected_version",80)
+            if not version.startswith("mfv1:"):
+                raise ToolError("invalid expected_version")
+            return {"key":_string(arguments.get("key"),"key",120),"expected_version":version,
+              "derivatives_count":int(arguments["derivatives_count"]),"history_count":int(arguments["history_count"])}
         if set(arguments) != {"key"}:
             raise ToolError("memory.forget needs only key")
         return {"key": _string(arguments.get("key"), "key", 120)}
@@ -5127,15 +5135,20 @@ def execute_local_tool(
         except StoreError as exc:
             raise ToolError(
                 "memory not found for this user", "not_found") from exc
-        deleted = store.delete_memory(
-            user_id, args["key"], now, confirm=True,
-            _manage_transaction=manage_transaction,
-        )
+        if "expected_version" not in args:
+            raise ToolError("memory_changed_since_card: approval payload is not pinned", "stale")
+        try:
+            deleted = store.delete_memory(user_id, args["key"], now, confirm=True,
+                _manage_transaction=manage_transaction, _expected_version=args["expected_version"])
+        except StoreError as exc:
+            raise ToolError("تغيّرت الذاكرة بعد إنشاء البطاقة، أعد الطلب", "stale") from exc
         if not deleted:
             raise ToolError("memory not found for this user", "not_found")
         result = {
             "memory_key": args["key"], "deleted": True,
-            "derivative_count": preview.get("derivative_count", 0),
+            "derivatives_invalidated": preview.get("derivative_count", 0),
+            "history_retained": preview.get("history_count", 0) + 1,
+            "erasure": False, "forgotten": True,
         }
     elif tool == "memory.review.resolve":
         # Execution requires the review-pinned form: a bare proposal
@@ -6022,10 +6035,13 @@ def execute_local_tool(
         # patch_memory fails closed when the key does not exist, so a
         # correction can never silently create a new memory; prior value
         # stays in memory_history and derivatives are flagged for review.
-        result = store.patch_memory(
-            user_id, args["key"], {"value": args["value"]}, now,
-            _manage_transaction=manage_transaction,
-        )
+        if "expected_version" not in args:
+            raise ToolError("memory_changed_since_card: approval payload is not pinned", "stale")
+        try:
+            result = store.patch_memory(user_id, args["key"], {"value": args["value"]}, now,
+                _manage_transaction=manage_transaction, _expected_version=args["expected_version"])
+        except StoreError as exc:
+            raise ToolError("تغيّرت الذاكرة بعد إنشاء البطاقة، أعد الطلب", "stale") from exc
     else:  # pragma: no cover - normalized catalog prevents this branch
         raise ToolError("unknown local tool", "unknown_tool")
     envelope = {

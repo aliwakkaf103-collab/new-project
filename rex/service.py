@@ -19,6 +19,14 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .model_brain import PrivacyClass, RexModelBrain
+from .model_privacy import (
+    DISCLOSURE_AR,
+    DISCLOSURE_VERSION,
+    ModelPrivacyPrefs,
+    live_allowed,
+    scan_sensitive,
+    sensitive_decision,
+)
 from .notifications import MAX_BRIEF_FREQUENCY_CAP
 from .scheduling import (
     ScheduleError,
@@ -334,6 +342,10 @@ class RexService:
                 credential=credential,
                 retention_confirmed=_env_flag(
                     env, "REX_GROQ_ZERO_RETENTION_CONFIRMED"),
+                load_cooldown=getattr(store, "get_provider_cooldown", None),
+                save_cooldown=(lambda provider, until: store.set_provider_cooldown(
+                    provider, until, time.time()))
+                if hasattr(store, "set_provider_cooldown") else None,
             )
 
     def _review_model_proposal(
@@ -465,7 +477,14 @@ class RexService:
                 try:
                     preview = self.store.preview_memory_deletion(
                         user_id, normalized["key"])
-                    findings = findings + [
+                    if preview.get("expected_version"):
+                        normalized = {**normalized,
+                            "expected_version": preview["expected_version"],
+                            "derivatives_count": preview.get("derivative_count", 0),
+                            "history_count": preview.get("history_count", 0)}
+                    findings = findings + (
+                        [preview["disclosure"]] if preview.get("disclosure")
+                        else []) + [
                         "memory.forget derivative_count="
                         + str(preview.get("derivative_count", 0))]
                 except Exception:
@@ -1251,6 +1270,17 @@ class RexService:
                 item["review"]["findings"] = findings + [
                     "memory.correct key not found for this user"]
                 return item, None
+            _preview = getattr(self.store, "preview_memory_deletion", None)
+            if _preview is not None:
+                try:
+                    preview = _preview(user_id, normalized["key"])
+                    if preview.get("expected_version"):
+                        normalized = {**normalized,
+                            "expected_version": preview["expected_version"]}
+                except Exception:
+                    item["review"]["findings"] = findings + [
+                        "memory.correct preview failed"]
+                    return item, None
         if tool in {"task.complete", "task.reschedule", "reminder.cancel",
                     "task.reopen", "task.rename", "task.update",
                     "task.repeat"}:
@@ -1858,11 +1888,44 @@ class RexService:
             "أنا في وضع محلي تجريبي، وما في نموذج حي موصول. "
             "جرّب «تذكر المفتاح: القيمة»، «شو بتذكر عني»، أو «ذكّرني بعد ساعتين …»."
         )
+        # Per-user opt-in gate: env flag is an operator ceiling, not consent.
+        # Held first message is never sent or replayed; disclosure returned.
+        _get_prefs = getattr(self.store, "get_model_privacy_prefs", None)
+        # Legacy/stub stores without the prefs table keep the old
+        # operator-ceiling behaviour; the real Store always has it.
+        prefs_row = _get_prefs(user_id) if _get_prefs else {
+            "opt_in": True, "disclosure_version": DISCLOSURE_VERSION,
+            "sensitive_mode": "block", "allow_fallback_resend": True,
+            "opted_at": None}
+        prefs = ModelPrivacyPrefs(
+            user_id=user_id, opt_in=prefs_row["opt_in"],
+            disclosure_version=prefs_row["disclosure_version"],
+            sensitive_mode=prefs_row["sensitive_mode"],
+            allow_fallback_resend=prefs_row["allow_fallback_resend"],
+            opted_at=prefs_row["opted_at"])
+        allowed, reason = live_allowed(
+            self._model_private_opt_in, True, True, prefs)
+        if not allowed and reason != "operator_ceiling_off":
+            return self._response(
+                local_text, degradation_reason=reason,
+                disclosure_ar=DISCLOSURE_AR,
+                disclosure_version=DISCLOSURE_VERSION)
+        scan = scan_sensitive(text)
+        action, send_text = sensitive_decision(scan, prefs)
+        if action in ("block", "ask"):
+            return self._response(
+                "وقفت الإرسال للنموذج الحي لأن رسالتك فيها محتوى حساس "
+                f"({', '.join(scan.categories)}). ما انبعت شي.",
+                degradation_reason="sensitive_blocked",
+                sensitive_categories=scan.categories)
+        if action == "send":
+            send_text = text
         try:
             result = self.brain.chat(
-                text,
+                send_text,
                 privacy=PrivacyClass.PRIVATE,
-                caller_opt_in_private=self._model_private_opt_in,
+                caller_opt_in_private=self._model_private_opt_in and prefs.opt_in,
+                allow_fallback_resend=prefs.allow_fallback_resend,
             )
         except Exception:  # provider/config errors degrade, never crash chat
             return self._response(local_text, degradation_reason="model_error")
@@ -1887,6 +1950,8 @@ class RexService:
             "model": getattr(result, "model", None),
             "proposals": proposals,
             "approval_cards": approval_cards,
+            "resent_to_fallback": bool(getattr(result, "resent_to_fallback", False)),
+            "sensitive_categories": scan.categories,
         }
 
     def _now(self) -> float:
@@ -2610,11 +2675,18 @@ class RexService:
         response = self._resolve_conversation_followup(user_id, text, turns, now)
         if response is None:
             response = self._chat(user_id, text, now)
-        self.store.append_conversation_turn(user_id, "user", text, now)
-        self.store.append_conversation_turn(
-            user_id, "assistant", response["text"], now,
-            context=self._conversation_context(response),
-        )
+        try:
+            saved = self.store.append_conversation_pair(
+                user_id, text, response["text"], now,
+                context=self._conversation_context(response),
+            )
+        except Exception:
+            saved = {"history_saved": False, "secret_redacted": False, "redacted_count": 0}
+        response = dict(response)
+        response["history_saved"] = saved.get("history_saved", False)
+        response["secret_redacted"] = saved.get("secret_redacted", False)
+        if saved.get("secret_redacted"):
+            response["secret_notice"] = "لاحظت سراً محتملاً فحذفته من السياق المحفوظ؛ راجع تدويره إن كان حقيقياً"
         return response
 
     def _chat(self, user_id: str, text: str, now: float | None = None) -> dict[str, Any]:

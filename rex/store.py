@@ -48,6 +48,7 @@ from .scheduling import (
     parse_recurrence_anchor,
     quiet_info,
 )
+from .secret_screen import screen_context, screen_text
 from .security import SecurityMixin, normalize_account_name
 from .storage_crypto import (
     StorageError,
@@ -89,6 +90,8 @@ MAX_GOALS_PER_USER = 1000
 MAX_TOOL_RESULT_BYTES = 100_000
 MAX_CONVERSATION_TURNS = 100
 MAX_CONVERSATION_HISTORY = 1000
+CONVERSATION_TURN_TTL_DAYS = 30
+CONVERSATION_TURN_TTL_SECONDS = CONVERSATION_TURN_TTL_DAYS * 24 * 60 * 60
 MAX_BRIEF_OUTBOX = 200
 # Every list section a backup must carry explicitly; a missing section
 # refuses the whole restore instead of silently wiping that domain.
@@ -388,6 +391,19 @@ class Store(
                     name TEXT NOT NULL UNIQUE,
                     password TEXT NOT NULL,
                     created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS model_privacy_prefs(
+                    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    opt_in INTEGER NOT NULL DEFAULT 0,
+                    disclosure_version INTEGER NOT NULL DEFAULT 0,
+                    sensitive_mode TEXT NOT NULL DEFAULT 'block',
+                    allow_fallback_resend INTEGER NOT NULL DEFAULT 1,
+                    opted_at REAL
+                );
+                CREATE TABLE IF NOT EXISTS provider_cooldown(
+                    provider TEXT PRIMARY KEY,
+                    until_epoch REAL NOT NULL,
+                    updated_at REAL NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS sessions(
                     token_hash TEXT PRIMARY KEY,
@@ -1118,11 +1134,12 @@ class Store(
             "updated_at": row["updated_at"],
         }
 
-    def count_conversation_turns(self, user_id: str) -> int:
+    def count_conversation_turns(self, user_id: str, now: float | None = None) -> int:
+        now = time.time() if now is None else now
         with self.lock:
             row = self.db.execute(
-                "SELECT COUNT(*) AS n FROM conversation_turns WHERE user_id=?",
-                (user_id,),
+                "SELECT COUNT(*) AS n FROM conversation_turns WHERE user_id=? AND created_at>?",
+                (user_id, now - CONVERSATION_TURN_TTL_SECONDS),
             ).fetchone()
         return int(row["n"])
 
@@ -1179,6 +1196,9 @@ class Store(
         context = context or {}
         if not isinstance(context, dict) or len(canonical_json(context)) > 10000:
             raise StoreError("invalid conversation context")
+        content, redacted = screen_text(content)
+        context, context_redacted = screen_context(context)
+        redacted += context_redacted
         with self.lock, self.db:
             preferences = self.db.execute(
                 "SELECT enabled,max_turns FROM conversation_preferences WHERE user_id=?", (user_id,)
@@ -1186,6 +1206,12 @@ class Store(
             if preferences is None or not preferences["enabled"]:
                 return None
             max_turns = int(preferences["max_turns"])
+            expired = self.db.execute(
+                "DELETE FROM conversation_turns WHERE user_id=? AND created_at<=?",
+                (user_id, now - CONVERSATION_TURN_TTL_SECONDS),
+            ).rowcount
+            if expired:
+                self._audit_locked(user_id, "conversation.turns_expired", {"expired_count": expired}, now)
             self.db.execute(
                 """
                 DELETE FROM conversation_turns WHERE user_id=? AND id NOT IN (
@@ -1207,20 +1233,73 @@ class Store(
             ).fetchone()
             self._audit_locked(
                 user_id, "conversation.turn_saved",
-                {"turn_id": cursor.lastrowid, "role": role}, now,
+                {"turn_id": cursor.lastrowid, "role": role, "redacted": bool(redacted), "redacted_count": redacted}, now,
             )
-        return self._conversation_turn_dict(row)
+        result = self._conversation_turn_dict(row)
+        result["secret_redacted"] = bool(redacted)
+        result["redacted_count"] = redacted
+        return result
 
-    def list_conversation(self, user_id: str, limit: int = 50) -> list[dict[str, Any]]:
+    def append_conversation_pair(
+        self, user_id: str, user_text: str, assistant_text: str,
+        now: float | None = None, context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically append a user/assistant pair; neither lands on failure."""
+        now = time.time() if now is None else now
+        # Validate both before any insert (screening included).
+        for role, content, maximum in (("user", user_text, 4000), ("assistant", assistant_text, 10000)):
+            if not isinstance(content, str) or not content.strip() or len(content) > maximum:
+                raise StoreError("invalid conversation content")
+        context = context or {}
+        if not isinstance(context, dict) or len(canonical_json(context)) > 10000:
+            raise StoreError("invalid conversation context")
+        user_text, r1 = screen_text(user_text)
+        assistant_text, r2 = screen_text(assistant_text)
+        context, r3 = screen_context(context)
+        redacted = r1 + r2 + r3
+        with self.lock, self.db:
+            preferences = self.db.execute(
+                "SELECT enabled,max_turns FROM conversation_preferences WHERE user_id=?", (user_id,)
+            ).fetchone()
+            if preferences is None or not preferences["enabled"]:
+                return {"history_saved": False, "secret_redacted": bool(redacted), "redacted_count": redacted}
+            max_turns = int(preferences["max_turns"])
+            expired = self.db.execute(
+                "DELETE FROM conversation_turns WHERE user_id=? AND created_at<=?",
+                (user_id, now - CONVERSATION_TURN_TTL_SECONDS),
+            ).rowcount
+            if expired:
+                self._audit_locked(user_id, "conversation.turns_expired", {"expired_count": expired}, now)
+            self.db.execute(
+                """
+                DELETE FROM conversation_turns WHERE user_id=? AND id NOT IN (
+                    SELECT id FROM conversation_turns WHERE user_id=? ORDER BY id DESC LIMIT ?
+                )
+                """,
+                (user_id, user_id, max(0, max_turns - 2)),
+            )
+            for role, content, ctx in (("user", user_text, {}), ("assistant", assistant_text, context)):
+                cursor = self.db.execute(
+                    "INSERT INTO conversation_turns(user_id,role,content,context_json,created_at) VALUES(?,?,?,?,?)",
+                    (user_id, role, content, canonical_json(ctx), now),
+                )
+                self._audit_locked(
+                    user_id, "conversation.turn_saved",
+                    {"turn_id": cursor.lastrowid, "role": role, "redacted": bool(redacted), "redacted_count": redacted}, now,
+                )
+        return {"history_saved": True, "secret_redacted": bool(redacted), "redacted_count": redacted}
+
+    def list_conversation(self, user_id: str, limit: int = 50, now: float | None = None) -> list[dict[str, Any]]:
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_CONVERSATION_HISTORY:
             raise StoreError("invalid conversation limit")
+        now = time.time() if now is None else now
         with self.lock:
             rows = self.db.execute(
                 """
-                SELECT * FROM conversation_turns WHERE user_id=?
+                SELECT * FROM conversation_turns WHERE user_id=? AND created_at>?
                 ORDER BY id DESC LIMIT ?
                 """,
-                (user_id, limit),
+                (user_id, now - CONVERSATION_TURN_TTL_SECONDS, limit),
             ).fetchall()
         return [self._conversation_turn_dict(row) for row in reversed(rows)]
 
@@ -1333,13 +1412,27 @@ class Store(
         )
         return history_id
 
+    def _memory_version_locked(self, user_id, key):
+        row=self._memory_row_locked(user_id,key)
+        if row is None:
+            return None
+        snap=self._memory_snapshot(row)
+        derivs=self.db.execute("SELECT kind,reference_id,status FROM memory_derivatives WHERE user_id=? AND memory_key=? AND status IN ('active','needs_review') ORDER BY kind,reference_id",(user_id,key)).fetchall()
+        history=self.db.execute("SELECT COUNT(*) c FROM memory_history WHERE user_id=? AND memory_key=?",(user_id,key)).fetchone()["c"]
+        payload={"owner":user_id,"key":key,"value_hash":hashlib.sha256(snap["value"].encode()).hexdigest(),"person":snap.get("person"),"revision":int(snap["revision"]),"derivatives":[dict(d) for d in derivs],"history_count":int(history)}
+        return {"expected_version":"mfv1:"+hashlib.sha256(canonical_json(payload).encode()).hexdigest(),"derivative_count":len(derivs),"history_count":int(history)}
+    def _flag_derivatives_locked(self,user_id,key,now):
+        cur=self.db.execute("UPDATE memory_derivatives SET status='needs_review',updated_at=? WHERE user_id=? AND memory_key=? AND status='active'",(now,user_id,key))
+        if cur.rowcount:
+            self._audit_locked(user_id,"memory.derivatives.needs_review",{"derivative_count":cur.rowcount},now)
+        return cur.rowcount
     def save_memory(
         self, user_id: str, key: str, value: str, source: str = "user",
         confidence: float = 1.0, now: float | None = None, *,
         category: Any = _UNSET, person: Any = _UNSET, source_turn: Any = _UNSET,
         origin: Any = _UNSET, consent: Any = _UNSET, confirmed_at: Any = _UNSET,
         reason: Any = _UNSET, _audit_event: str = "memory.saved",
-        _manage_transaction: bool = True,
+        _manage_transaction: bool = True, _expected_version: str | None = None,
     ) -> dict[str, Any]:
         """Save a value and retain an immutable snapshot of every prior state."""
         now = float(time.time() if now is None else now)
@@ -1353,6 +1446,10 @@ class Store(
         transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             before = self._memory_row_locked(user_id, key)
+            if _expected_version is not None:
+                current = self._memory_version_locked(user_id, key)
+                if current is None or current["expected_version"] != _expected_version:
+                    raise StoreError("memory_changed_since_card")
             prior = self._memory_snapshot(before) if before is not None else None
             category = (prior["category"] if prior else "fact") if category is _UNSET else category
             person = prior["person"] if prior and person is _UNSET else (None if person is _UNSET else person)
@@ -1416,18 +1513,7 @@ class Store(
             )
             after = self._memory_row_locked(user_id, key)
             if prior is not None:
-                review = self.db.execute(
-                    """
-                    UPDATE memory_derivatives SET status='needs_review',updated_at=?
-                    WHERE user_id=? AND memory_key=? AND status='active'
-                    """,
-                    (now, user_id, key),
-                )
-                if review.rowcount:
-                    self._audit_locked(
-                        user_id, "memory.derivatives.needs_review",
-                        {"derivative_count": review.rowcount}, now,
-                    )
+                self._flag_derivatives_locked(user_id, key, now)
             history_id = self._memory_event_locked(
                 user_id, key, "created" if prior is None else "corrected", before, after, now,
                 _audit_event,
@@ -1451,7 +1537,7 @@ class Store(
 
     def patch_memory(
         self, user_id: str, key: str, changes: dict[str, Any], now: float | None = None,
-        _manage_transaction: bool = True,
+        _manage_transaction: bool = True, _expected_version: str | None = None,
     ) -> dict[str, Any]:
         allowed = {
             "value", "source", "confidence", "category", "person", "source_turn",
@@ -1471,7 +1557,7 @@ class Store(
             source_turn=changes.get("source_turn", _UNSET), origin=changes.get("origin", _UNSET),
             consent=changes.get("consent", _UNSET), confirmed_at=changes.get("confirmed_at", _UNSET),
             reason=changes.get("reason", _UNSET), _audit_event="memory.corrected",
-            _manage_transaction=_manage_transaction,
+            _manage_transaction=_manage_transaction, _expected_version=_expected_version,
         )
 
     def list_memories(
@@ -1789,11 +1875,12 @@ class Store(
                 user_id, row["memory_key"], "undone", self._memory_snapshot(current),
                 self._memory_snapshot(restored), now,
             )
+            flagged=self._flag_derivatives_locked(user_id,row["memory_key"],now)
             self._audit_locked(
                 user_id, "memory.undone",
                 {"history_id": history_id, "revision": revision}, now,
             )
-            return {"undone": True, "memory": dict(restored)}
+            return {"undone": True, "memory": dict(restored), "derivatives_flagged": flagged}
 
     def link_memory_derivative(
         self, user_id: str, key: str, kind: str, reference_id: str, title: str,
@@ -1935,15 +2022,14 @@ class Store(
 
     def preview_memory_deletion(self, user_id: str, key: str) -> dict[str, Any]:
         with self.lock:
-            if self._memory_row_locked(user_id, key) is None:
+            version=self._memory_version_locked(user_id,key)
+            if version is None:
                 raise StoreError("memory not found")
         derivatives = self.memory_derivatives(user_id, key)
-        return {
-            "memory_key": key,
-            "derivative_count": len(derivatives),
-            "derivatives": derivatives,
-            "purge": "Preview only: no external service is contacted or changed.",
-        }
+        return {"memory_key":key,"derivative_count":len(derivatives),
+          "derivatives":derivatives,**version,"erasure":False,
+          "disclosure":f"النسيان يزيل الذاكرة الحية ومشتقاتها النشطة ({len(derivatives)})، لكن سجل التاريخ ({version['history_count']} نسخة) يبقى محفوظاً محلياً ويظهر في النسخة الاحتياطية، ولا يُمحى بهذا الإجراء.",
+          "purge":"Preview only: no external service is contacted or changed."}
 
     def _cancel_memory_task_locked(self, user_id: str, task_id: str, now: float) -> None:
         task = self.get_task(user_id, task_id)
@@ -1991,7 +2077,7 @@ class Store(
 
     def delete_memory(
         self, user_id: str, key: str, now: float | None = None, *,
-        confirm: bool = False, _manage_transaction: bool = True,
+        confirm: bool = False, _manage_transaction: bool = True, _expected_version: str | None = None,
     ) -> bool:
         now = float(time.time() if now is None else now)
         # _manage_transaction=False lets an approval executor delete
@@ -2002,6 +2088,8 @@ class Store(
             row = self._memory_row_locked(user_id, key)
             if row is None:
                 return False
+            if _expected_version is not None and self._memory_version_locked(user_id,key)["expected_version"] != _expected_version:
+                raise StoreError("memory_changed_since_card")
             derivatives = self.db.execute(
                 """
                 SELECT * FROM memory_derivatives
@@ -5409,6 +5497,56 @@ class Store(
             (user_id, event, data_text, prev_hash, event_hash, now),
         )
 
+    def get_model_privacy_prefs(self, user_id: str) -> dict[str, Any]:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT opt_in,disclosure_version,sensitive_mode,"
+                "allow_fallback_resend,opted_at FROM model_privacy_prefs "
+                "WHERE user_id=?", (user_id,)).fetchone()
+        if row is None:
+            return {"opt_in": False, "disclosure_version": 0,
+                    "sensitive_mode": "block", "allow_fallback_resend": True,
+                    "opted_at": None}
+        return {"opt_in": bool(row[0]), "disclosure_version": int(row[1]),
+                "sensitive_mode": str(row[2]),
+                "allow_fallback_resend": bool(row[3]), "opted_at": row[4]}
+
+    def set_model_privacy_prefs(self, user_id: str, *, opt_in: bool,
+                                disclosure_version: int, sensitive_mode: str,
+                                allow_fallback_resend: bool,
+                                now: float) -> None:
+        if sensitive_mode not in ("block", "redact", "ask"):
+            raise StoreError("invalid sensitive_mode")
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT INTO model_privacy_prefs(user_id,opt_in,"
+                "disclosure_version,sensitive_mode,allow_fallback_resend,"
+                "opted_at) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id) DO "
+                "UPDATE SET opt_in=excluded.opt_in,"
+                "disclosure_version=excluded.disclosure_version,"
+                "sensitive_mode=excluded.sensitive_mode,"
+                "allow_fallback_resend=excluded.allow_fallback_resend,"
+                "opted_at=excluded.opted_at",
+                (user_id, int(opt_in), int(disclosure_version), sensitive_mode,
+                 int(allow_fallback_resend), now if opt_in else None))
+
+    def get_provider_cooldown(self, provider: str) -> float:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT until_epoch FROM provider_cooldown WHERE provider=?",
+                (provider,)).fetchone()
+        return float(row[0]) if row else 0.0
+
+    def set_provider_cooldown(self, provider: str, until_epoch: float,
+                              now: float) -> None:
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT INTO provider_cooldown(provider,until_epoch,updated_at) "
+                "VALUES(?,?,?) ON CONFLICT(provider) DO UPDATE SET "
+                "until_epoch=MAX(until_epoch,excluded.until_epoch),"
+                "updated_at=excluded.updated_at",
+                (provider, float(until_epoch), float(now)))
+
     def record_event(self, user_id: str, event: str, data: dict[str, Any], now: float | None = None) -> None:
         """Append metadata-only audit evidence without exposing user content."""
         now = time.time() if now is None else now
@@ -6867,6 +7005,14 @@ class Store(
         ]
         conversation_turns = [
             self._validate_backup_conversation_turn(item) for item in sections["conversation_turns"]
+        ]
+        restore_now = time.time() if now is None else now
+        conversation_turns = [
+            {**item, "created_at": min(item["created_at"], restore_now),
+             "content": screen_text(item["content"])[0],
+             "context": screen_context(item["context"])[0]}
+            for item in conversation_turns
+            if item["created_at"] > restore_now - CONVERSATION_TURN_TTL_SECONDS
         ]
         conversation_preferences = (
             self._validate_backup_conversation_preferences(data["conversation_preferences"])

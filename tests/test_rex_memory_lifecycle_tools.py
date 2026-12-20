@@ -50,14 +50,17 @@ class RecordingStore:
         if not any(r["memory_key"] == key and r["user_id"] == user_id
                    for r in self.rows):
             raise StoreError("memory not found")
-        return {"memory_key": key, "derivative_count": self.derivatives}
+        return {"memory_key": key, "derivative_count": self.derivatives,
+                "expected_version": "mfv1:fictional", "history_count": 1,
+                "disclosure": "سجل التاريخ يبقى محفوظاً محلياً"}
 
     def delete_memory(self, user_id, key, now=None, confirm=False,
-                      _manage_transaction=True):
+                      _manage_transaction=True, _expected_version=None):
         self.calls.append({
             "op": "delete", "user_id": user_id, "key": key, "now": now,
             "confirm": confirm,
             "_manage_transaction": _manage_transaction,
+            "_expected_version": _expected_version,
         })
         return True
 
@@ -127,13 +130,18 @@ def test_remember_existing_key_fails_closed_without_mutating():
 def test_forget_existing_key_reports_derivatives():
     store = RecordingStore(derivatives=2)
     out = execute_local_tool(
-        store, "u1", "memory.forget", {"key": "المشروب"}, NOW,
+        store, "u1", "memory.forget",
+        {"key": "المشروب", "expected_version": "mfv1:fictional",
+         "derivatives_count": 2, "history_count": 1}, NOW,
         manage_transaction=False)
     assert out["result"] == {
-        "memory_key": "المشروب", "deleted": True, "derivative_count": 2}
+        "memory_key": "المشروب", "deleted": True,
+        "derivatives_invalidated": 2, "history_retained": 2,
+        "erasure": False, "forgotten": True}
     assert store.calls == [{
         "op": "delete", "user_id": "u1", "key": "المشروب", "now": NOW,
         "confirm": True, "_manage_transaction": False,
+        "_expected_version": "mfv1:fictional",
     }]
 
 

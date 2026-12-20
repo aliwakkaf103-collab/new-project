@@ -55,6 +55,7 @@ function toastError(error) {
 // never paint into the next account's page. Pending/composer state is
 // reset here too, not left for the stale request's finally-block.
 function invalidateUiSession() {
+  const ml=$("#memory-list"); if(ml) ml.replaceChildren();
   state.sessionVersion += 1;
   state.conversationVersion += 1;
   state.conversationRequest += 1;
@@ -181,8 +182,8 @@ async function loadConversation() {
       request !== state.conversationRequest) return;
   $("#conversation-enabled").checked = data.enabled;
   $("#conversation-status").textContent = data.enabled
-    ? `سياق المحادثة محفوظ محلياً · ${data.items.length} رسائل محفوظة (الحد ${data.max_turns}).`
-    : `سياق المحادثة غير محفوظ افتراضياً · ${data.items.length} رسائل محفوظة.`;
+    ? `سياق المحادثة محفوظ محلياً · ${data.items.length} رسائل محفوظة (الحد ${data.max_turns}). يُحذف السياق المحفوظ تلقائياً بعد 30 يوماً.`
+    : `سياق المحادثة غير محفوظ افتراضياً · ${data.items.length} رسائل محفوظة. يُحذف السياق المحفوظ تلقائياً بعد 30 يوماً.`;
   $("#clear-conversation").disabled = data.items.length === 0;
   if (!state.conversationRendered) {
     // Saved turns render once per sign-in. Later refreshes must not
@@ -191,6 +192,35 @@ async function loadConversation() {
     data.items.forEach((item) =>
       appendMessage(item.content, item.role === "user" ? "user" : "assistant", true));
   }
+}
+
+function memorySourceLabel(source) {
+  return { user: "قلتها إنت", chat: "من المحادثة", import: "من استيراد", system: "من النظام" }[source] || source || "غير معروف";
+}
+function memoryConfidenceLabel(confidence) {
+  const value = Number(confidence);
+  if (!Number.isFinite(value)) return "غير معروفة";
+  if (value >= 0.8) return "عالية";
+  if (value >= 0.5) return "متوسطة";
+  return "منخفضة";
+}
+function memoryDateLabel(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "" : date.toLocaleDateString("ar-SY", { day: "numeric", month: "long", year: "numeric" });
+}
+function memoryProvenance(row) {
+  const details = element("details", "occurrence-details");
+  details.append(element("summary", "", "ليش بتعرف هالشي؟"));
+  const lines = [
+    `المصدر: ${memorySourceLabel(row.source)} · الثقة: ${memoryConfidenceLabel(row.confidence)}`,
+    `التصنيف: ${row.category || "—"} · الأصل: ${row.origin || "—"} · عدد التصحيحات: ${row.revision ?? 0}`,
+    `الموافقة على الاستخدام المحلي: ${row.consent === false ? "مسحوبة" : "موجودة"}`,
+  ];
+  const when = memoryDateLabel(row.updated_at || row.created_at);
+  if (when) lines.push(`آخر تحديث: ${when}`);
+  if (row.person) lines.push(`الشخص المرتبط: ${row.person}`);
+  lines.forEach((line) => details.append(element("div", "item-meta", line)));
+  return details;
 }
 
 async function loadMemories() {
@@ -208,7 +238,11 @@ async function loadMemories() {
     actions.append(
       actionButton("تصحيح", async () => {
         const value = window.prompt("القيمة الجديدة", row.value);
-        if (value === null) return;
+        if (value === null || value === row.value) return;
+        const derivatives = await api(`${path}/derivatives`).catch(() => ({ items: [] }));
+        const active = (derivatives.items || []).filter((item) => item.status !== "needs_review").length;
+        const diff = `قبل: «${row.value}»\nبعد: «${value}»\nرح يصير ${active} عنصر مرتبط «بحاجة مراجعة». فيك تتراجع بعد الحفظ إذا ما تغيّر شي بعدها. تأكيد التصحيح؟`;
+        if (!window.confirm(diff)) return;
         await api(path, { method: "PATCH", body: { value } });
         await Promise.all([loadMemories(), loadAudit()]);
         toast("تم تصحيح الذاكرة وحفظ النسخة السابقة");
@@ -237,16 +271,17 @@ async function loadMemories() {
       actionButton("حذف", async () => {
         const version = state.sessionVersion;
         const preview = await api(`${path}/deletion-preview`, {}, version);
-        if (preview.derivative_count && !window.confirm(`سيتم إلغاء ${preview.derivative_count} عنصر مرتبط محلياً. متابعة؟`)) return;
-        await api(`${path}${preview.derivative_count ? "?confirm=true" : ""}`, { method: "DELETE" }, version);
+        const disclosure = preview.disclosure || `رح تنحذف الذاكرة «${row.value}» و${preview.derivative_count || 0} عنصر مرتبط رح يتعطّل. بيبقى سجل تدقيق بلا نص الذاكرة، وما في استرجاع.`;
+        if (!window.confirm(`${disclosure} حذف نهائي؟`)) return;
+        await api(`${path}?confirm=true&expected_version=${encodeURIComponent(preview.expected_version)}`, { method: "DELETE" }, version);
         await Promise.all([loadMemories(), loadAudit(), loadTasks(), loadNotifications()]);
-        toast("تم حذف الذاكرة وإلغاء الروابط المحلية");
+        toast("أُزيلت الذاكرة الحية؛ سجل التاريخ محفوظ محلياً");
       }, "text-button danger-text"),
     );
     top.append(actions);
     card.append(top, element("div", "item-meta", row.value));
-    card.append(element("div", "item-meta", `المصدر: ${row.source} · الثقة: ${Math.round(row.confidence * 100)}%`));
-    card.append(element("div", "item-meta", `التصنيف: ${row.category} · الأصل: ${row.origin} · المراجعة: ${row.revision}${row.person ? ` · الشخص: ${row.person}` : ""}`));
+    card.append(element("div", "item-meta", `المصدر: ${memorySourceLabel(row.source)} · الثقة: ${memoryConfidenceLabel(row.confidence)}`));
+    card.append(memoryProvenance(row));
     return card;
   }));
 }
