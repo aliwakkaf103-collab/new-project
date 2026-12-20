@@ -12,11 +12,12 @@ def test_nested_managed_raises():
             with st._tx():
                 pass
 
-def test_unmanaged_without_outer_becomes_managed():
+def test_unmanaged_joins_outer_implicit_transaction():
     st=Store()
     with pytest.raises(RuntimeError):
-        with st._tx(False):
-            st.db.execute("INSERT INTO users VALUES('u1','fictional','x',0)")
+        with st.db:
+            with st._tx(False):
+                st.db.execute("INSERT INTO users VALUES('u1','fictional','x',0)")
             raise RuntimeError
     assert st.db.execute("SELECT COUNT(*) FROM users").fetchone()[0]==0
 

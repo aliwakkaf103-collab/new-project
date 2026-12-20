@@ -354,7 +354,7 @@ class Store(
     def _tx(self, manage: bool = True):
         if manage and (self._tx_depth > 0 or self.db.in_transaction):
             raise NestedTransactionError("nested managed transaction")
-        if not manage and (self._tx_depth > 0 or self.db.in_transaction):
+        if not manage:
             yield
             return
         self.db.execute("BEGIN IMMEDIATE")

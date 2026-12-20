@@ -1833,16 +1833,14 @@ class RexService:
         if not requires_approval:
             return item, None
         approval_payload = {"tool": tool, "arguments": normalized}
+        preview_builder = getattr(self.store, "build_approval_preview", None)
+        approval_kwargs = {}
+        if preview_builder is not None:
+            approval_kwargs["preview"] = preview_builder(
+                f"local_tool:{tool}", approval_payload,
+                review={"decision": "needs_approval", "findings": findings, "veto": False})
         approval = self.store.create_approval(
-            user_id, f"local_tool:{tool}", approval_payload, now,
-            preview=(getattr(self.store, "build_approval_preview", None) or (
-                lambda action, payload, review=None: {
-                    "title": action, "tool": tool, "action": action,
-                    "target": {"kind": tool, "label": tool},
-                    "arguments": [], "review_outcome": review or {},
-                    "effect": "لن يُنفذ أي تغيير قبل موافقتك الصريحة على هذه البطاقة.",
-                }))(f"local_tool:{tool}", approval_payload,
-                review={"decision": "needs_approval", "findings": findings, "veto": False}),
+            user_id, f"local_tool:{tool}", approval_payload, now, **approval_kwargs,
         )
         card = {
             "tool": tool,

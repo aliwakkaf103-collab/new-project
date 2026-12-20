@@ -128,6 +128,7 @@ def test_bd_04_authenticated_but_invalid_plaintext_is_rejected_before_mutation(e
     # The envelope authenticates, but the decrypted domain backup is invalid.
     # Validation must finish before the restore transaction deletes old rows.
     plaintext["goals"] = [{"title": "incomplete synthetic goal"}]
+    plaintext.pop("manifest", None)
     envelope = encrypt_backup(plaintext, TEST_KEY)
     with pytest.raises(StoreError):
         store.restore_encrypted_data(auth["id"], envelope, NOW + 3)

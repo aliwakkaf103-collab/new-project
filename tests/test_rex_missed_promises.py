@@ -222,6 +222,7 @@ def test_missed_promise_backup_restore_and_legacy_backup(tmp_path):
 
     legacy = copy.deepcopy(backup)
     legacy.pop("missed_promise_states")
+    legacy.pop("manifest", None)
     legacy_target = Store(tmp_path / "missed-legacy-target.db")
     legacy_auth = make_user(legacy_target, "missed-legacy-target")
     legacy_counts = legacy_target.restore_data(legacy_auth["id"], legacy, NOW + 4)
@@ -419,7 +420,7 @@ def test_state_cap_is_enforced_at_and_above_backup_boundary(tmp_path):
         "acknowledged_at": NOW + 1, "snoozed_until": None,
         "created_at": NOW + 1, "updated_at": NOW + 1,
     })
-    with pytest.raises(StoreError, match="invalid backup sections"):
+    with pytest.raises(StoreError, match="manifest mismatch"):
         target.restore_data(target_auth["id"], overflow_backup, NOW + 5)
     assert len(target.export_missed_promise_states(target_auth["id"])) == MAX_MISSED_PROMISE_STATES
 

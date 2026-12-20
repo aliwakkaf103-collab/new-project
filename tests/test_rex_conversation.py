@@ -116,6 +116,7 @@ def test_conversation_api_export_clear_and_backup_round_trip(tmp_path):
             assert len(target.get("/api/conversation").json()["items"]) == 2
             legacy = dict(backup)
             legacy.pop("conversation_preferences")
+            legacy.pop("manifest", None)
             legacy["conversation_turns"] = []
             legacy_restored = target.post(
                 "/api/restore", headers=target_headers,

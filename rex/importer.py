@@ -332,7 +332,7 @@ class ImportMixin:
         if confirm is not True:
             raise _error("confirmed import apply required", "confirmation_required")
         now = float(time.time() if now is None else now)
-        with self.lock, self.db:
+        with self.lock, self._tx():
             batch = self.db.execute(
                 "SELECT * FROM import_batches WHERE id=? AND user_id=?", (batch_id, user_id)
             ).fetchone()
