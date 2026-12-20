@@ -196,7 +196,7 @@ def test_long_task_read_tool_is_durable_and_backup_validated(tmp_path):
             auth["id"], task["id"], 0, "task.create",
             {"title": "not allowed", "due_at": NOW + 1}, NOW + 1,
         )
-    assert write_tool.value.code == "approval_required"
+    assert write_tool.value.code == "attach_not_allowed"
     attached = store.attach_long_task_tool(
         auth["id"], task["id"], 0, "memory.search", {"query": "language"}, NOW + 1
     )

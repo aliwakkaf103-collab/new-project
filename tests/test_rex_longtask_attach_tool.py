@@ -87,9 +87,10 @@ def test_tool_is_write_and_catalogued_everywhere():
 
 def test_normalize_proposal_and_pinned_forms():
     assert normalize_tool_call("longtask.attach", {
-        "title": "بحث السوق", "attach_tool": "task.list"}, NOW)[1] == {
-        "title": "بحث السوق", "attach_tool": "task.list",
-        "attach_arguments": {"status": "open", "query": None, "limit": 20}}
+        "title": "بحث السوق", "attach_tool": "memory.search",
+        "attach_arguments": {"query": "سوق"}}, NOW)[1] == {
+        "title": "بحث السوق", "attach_tool": "memory.search",
+        "attach_arguments": {"query": "سوق"}}
     assert normalize_tool_call("longtask.attach", PINNED, NOW)[1] == PINNED
 
 
@@ -189,8 +190,8 @@ def test_review_pins_stated_future_step_on_pending_task():
     store = RecordingStore()
     service = RexService(store, clock=lambda: NOW, environ={})
     item, card = service._review_model_proposal("u1", _proposal({
-        "title": "بحث سفر", "attach_tool": "task.list",
-        "step_index": 1}), NOW)
+        "title": "بحث سفر", "attach_tool": "memory.search",
+        "attach_arguments": {"query": "سفر"}, "step_index": 1}), NOW)
     assert item["status"] == "pending_approval"
     assert item["arguments"]["longtask_id"] == "lt2"
     assert item["arguments"]["step_index"] == 1
@@ -201,11 +202,16 @@ def test_review_rejects_dead_cards_without_approval():
     store = RecordingStore()
     run(store, PINNED)  # step 1 now carries a tool
     service = RexService(store, clock=lambda: NOW, environ={})
-    for args in ({"title": "بحث السوق", "attach_tool": "task.list"},
-                 {"title": "بحث قديم", "attach_tool": "task.list"},
-                 {"title": "بحث", "attach_tool": "task.list"},
-                 {"longtask_id": "nope", "attach_tool": "task.list"},
-                 {"title": "بحث السوق", "attach_tool": "task.list",
+    for args in ({"title": "بحث السوق", "attach_tool": "memory.search",
+                  "attach_arguments": {"query": "سوق"}},
+                 {"title": "بحث قديم", "attach_tool": "memory.search",
+                  "attach_arguments": {"query": "قديم"}},
+                 {"title": "بحث", "attach_tool": "memory.search",
+                  "attach_arguments": {"query": "بحث"}},
+                 {"longtask_id": "nope", "attach_tool": "memory.search",
+                  "attach_arguments": {"query": "x"}},
+                 {"title": "بحث السوق", "attach_tool": "memory.search",
+                  "attach_arguments": {"query": "سوق"},
                   "step_index": 0}):
         item, card = service._review_model_proposal(
             "u1", _proposal(args), NOW)
