@@ -597,7 +597,22 @@ async function loadAll() {
 
 function appendMessage(text, role) {
   const log = $("#chat-log");
-  const node = element("div", `message ${role}`, text);
+  const node = element("div", `message ${role}`);
+  node.append(element("span", "message-text", text));
+  if (role === "assistant") {
+    // Copy only the reply text (never the button label). Clipboard API
+    // needs a secure context; failure is reported, never silent.
+    const copy = element("button", "text-button message-copy", "نسخ");
+    copy.type = "button";
+    copy.setAttribute("aria-label", "نسخ الرد");
+    copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+        toast("تم نسخ الرد");
+      } catch { toast("تعذّر النسخ في هذا المتصفح", true); }
+    });
+    node.append(copy);
+  }
   log.append(node);
   log.scrollTop = log.scrollHeight;
   return node;
