@@ -1,7 +1,7 @@
 const state = {
   csrf: "", user: null, lastDeletedTask: null, conversationRendered: false,
   chatSending: false, sessionVersion: 0, conversationVersion: 0,
-  conversationRequest: 0,
+  conversationRequest: 0, authAttempt: 0,
 };
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -15,7 +15,21 @@ function toast(message, error = false) {
   toast.timer = setTimeout(() => { box.hidden = true; }, 4500);
 }
 
-async function api(path, { method = "GET", body, headers = {} } = {}) {
+class StaleSessionError extends Error {
+  constructor() { super("stale UI session"); this.name = "StaleSessionError"; }
+}
+
+// Central session guard: version defaults to the session current at
+// call time, so a response landing after sign-out/account switch
+// throws before the handler can paint/toast/reset/write state.
+// Multi-step handlers pass their captured version to every call, so
+// step 2 is refused pre-send instead of going out under the new
+// account's cookie+CSRF. version=null is the auth bypass only:
+// login/signup//api/me establish the session and are guarded by the
+// auth-attempt sequence instead.
+async function api(path, { method = "GET", body, headers = {} } = {},
+                   version = state.sessionVersion) {
+  if (version !== null && version !== state.sessionVersion) throw new StaleSessionError();
   const options = { method, credentials: "same-origin", headers: { ...headers } };
   if (body !== undefined) {
     options.headers["Content-Type"] = "application/json";
@@ -23,10 +37,16 @@ async function api(path, { method = "GET", body, headers = {} } = {}) {
   }
   if (method !== "GET" && state.csrf) options.headers["X-Rex-CSRF"] = state.csrf;
   const response = await fetch(path, options);
+  if (version !== null && version !== state.sessionVersion) throw new StaleSessionError();
   let data = {};
   try { data = await response.json(); } catch { /* static/download responses are not API calls */ }
   if (!response.ok) throw new Error(data.detail || `Request failed (${response.status})`);
   return data;
+}
+
+function toastError(error) {
+  if (error instanceof StaleSessionError) return;
+  toast(error.message, true);
 }
 
 // Every sign-out / account switch bumps the UI session version. Async
@@ -47,6 +67,31 @@ function invalidateUiSession() {
   const form = $("#chat-form");
   form.removeAttribute("aria-busy");
   $("button[type=submit]", form).disabled = false;
+  clearOwnerUi();
+}
+
+// Defense in depth: the previous account's lists/outputs/forms must
+// not sit in the hidden dashboard for the next account to see while
+// its loadAll() is still in flight.
+const OWNER_LISTS = ["#memory-list", "#goal-list", "#task-list",
+  "#notification-list", "#approval-list", "#file-list",
+  "#long-task-list", "#audit-list", "#brief-outbox-list"];
+const OWNER_OUTPUTS = ["#follow-up-output", "#briefing-output",
+  "#tool-output", "#file-search-results", "#quiet-status",
+  "#brief-schedule-status", "#notification-count",
+  "#conversation-status", "#user-name"];
+const OWNER_FORMS = ["#memory-form", "#goal-form", "#task-form",
+  "#brief-schedule-form", "#notification-preferences-form",
+  "#long-task-form", "#tool-form", "#approval-form", "#file-form",
+  "#file-search-form", "#restore-form"];
+function clearOwnerUi() {
+  OWNER_LISTS.forEach((selector) => $(selector)?.replaceChildren());
+  OWNER_OUTPUTS.forEach((selector) => { const node = $(selector); if (node) node.textContent = ""; });
+  OWNER_FORMS.forEach((selector) => $(selector)?.reset());
+  const approvalId = $("#tool-approval-id"); if (approvalId) approvalId.value = "";
+  state.lastDeletedTask = null;
+  $("#undo-deleted-button").hidden = true;
+  const box = $("#toast"); box.hidden = true; clearTimeout(toast.timer);
 }
 
 function showAuth() {
@@ -93,8 +138,10 @@ function actionButton(label, handler, className = "text-button") {
   const button = element("button", className, label);
   button.type = "button";
   button.addEventListener("click", async () => {
+    const version = state.sessionVersion;
     button.disabled = true;
-    try { await handler(); } catch (error) { toast(error.message, true); } finally { button.disabled = false; }
+    try { await handler(); } catch (error) { toastError(error); }
+    finally { if (version === state.sessionVersion) button.disabled = false; }
   });
   return button;
 }
@@ -179,9 +226,10 @@ async function loadMemories() {
         card.append(details);
       }),
       actionButton("حذف", async () => {
-        const preview = await api(`${path}/deletion-preview`);
+        const version = state.sessionVersion;
+        const preview = await api(`${path}/deletion-preview`, {}, version);
         if (preview.derivative_count && !window.confirm(`سيتم إلغاء ${preview.derivative_count} عنصر مرتبط محلياً. متابعة؟`)) return;
-        await api(`${path}${preview.derivative_count ? "?confirm=true" : ""}`, { method: "DELETE" });
+        await api(`${path}${preview.derivative_count ? "?confirm=true" : ""}`, { method: "DELETE" }, version);
         await Promise.all([loadMemories(), loadAudit(), loadTasks(), loadNotifications()]);
         toast("تم حذف الذاكرة وإلغاء الروابط المحلية");
       }, "text-button danger-text"),
@@ -235,7 +283,7 @@ function occurrenceDetails(row) {
       });
       details.append(list);
       details.dataset.loaded = "true";
-    } catch (error) { toast(error.message, true); }
+    } catch (error) { toastError(error); }
   });
   return details;
 }
@@ -290,12 +338,13 @@ async function loadTasks() {
     const actions = element("div", "item-actions");
     if (["pending", "fired"].includes(row.status)) {
       actions.append(actionButton("إنجاز", async () => {
-        const occurrenceData = await api(`/api/tasks/${encodeURIComponent(row.id)}/occurrences`);
+        const version = state.sessionVersion;
+        const occurrenceData = await api(`/api/tasks/${encodeURIComponent(row.id)}/occurrences`, {}, version);
         const occurrence = occurrenceData.items.find((item) => ["pending", "fired"].includes(item.status));
         if (!occurrence) throw new Error("لا توجد وقعة قابلة للإنجاز");
         await api(`/api/tasks/${encodeURIComponent(row.id)}/occurrences/${encodeURIComponent(occurrence.occurrence_key)}/complete`, {
           method: "POST", body: {},
-        });
+        }, version);
         await refreshTaskViews();
       }));
     }
@@ -652,11 +701,16 @@ function appendMessage(text, role, restored = false) {
 }
 
 async function initAuth() {
+  const attempt = ++state.authAttempt;
   try {
-    const data = await api("/api/me");
+    const data = await api("/api/me", {}, null);
+    if (attempt !== state.authAttempt) return;
     showDashboard(data);
     await loadAll();
-  } catch { showAuth(); }
+  } catch {
+    if (attempt !== state.authAttempt) return;
+    showAuth();
+  }
 }
 
 function bindAuth(formId, path) {
@@ -664,14 +718,20 @@ function bindAuth(formId, path) {
     event.preventDefault();
     const form = event.currentTarget;
     const button = $("button[type=submit]", form);
+    const attempt = ++state.authAttempt;
     button.disabled = true;
     try {
-      const data = await api(path, { method: "POST", body: formValues(form) });
+      const data = await api(path, { method: "POST", body: formValues(form) }, null);
+      if (attempt !== state.authAttempt) return;
       showDashboard(data);
       form.reset();
       await loadAll();
       toast("مرحباً بك في Rex V1");
-    } catch (error) { toast(error.message, true); } finally { button.disabled = false; }
+    } catch (error) {
+      if (attempt === state.authAttempt) toastError(error);
+    } finally {
+      if (attempt === state.authAttempt) button.disabled = false;
+    }
   });
 }
 
@@ -680,15 +740,17 @@ function bindForms() {
   bindAuth("#signup-form", "/api/auth/signup");
 
   $("#logout-button").addEventListener("click", async () => {
-    try { await api("/api/auth/logout", { method: "POST", body: {} }); } catch { /* local logout still clears UI */ }
-    showAuth();
+    const version = state.sessionVersion;
+    try { await api("/api/auth/logout", { method: "POST", body: {} }, version); }
+    catch (error) { if (error instanceof StaleSessionError) return; /* local logout still clears UI */ }
+    if (version === state.sessionVersion) showAuth();
   });
-  $("#refresh-button").addEventListener("click", () => loadAll().catch((error) => toast(error.message, true)));
+  $("#refresh-button").addEventListener("click", () => loadAll().catch((error) => toastError(error)));
   ["#task-list-filter", "#task-sort", "#task-overdue"].forEach((selector) => {
-    $(selector).addEventListener("change", () => loadTasks().catch((error) => toast(error.message, true)));
+    $(selector).addEventListener("change", () => loadTasks().catch((error) => toastError(error)));
   });
-  $("#task-list-filter").addEventListener("input", () => loadTasks().catch((error) => toast(error.message, true)));
-  $("#follow-up-button").addEventListener("click", () => loadFollowUp().catch((error) => toast(error.message, true)));
+  $("#task-list-filter").addEventListener("input", () => loadTasks().catch((error) => toastError(error)));
+  $("#follow-up-button").addEventListener("click", () => loadFollowUp().catch((error) => toastError(error)));
   $("#undo-deleted-button").addEventListener("click", async () => {
     if (!state.lastDeletedTask) return;
     try {
@@ -697,7 +759,7 @@ function bindForms() {
       $("#undo-deleted-button").hidden = true;
       await loadAll();
       toast("تمت استعادة المهمة المحذوفة");
-    } catch (error) { toast(error.message, true); }
+    } catch (error) { toastError(error); }
   });
 
   $("#conversation-enabled").addEventListener("change", async (event) => {
@@ -713,7 +775,7 @@ function bindForms() {
     } catch (error) {
       if (version !== state.sessionVersion) return;
       checkbox.checked = !enabled;
-      toast(error.message, true);
+      toastError(error);
     }
   });
   $("#clear-conversation").addEventListener("click", async () => {
@@ -739,7 +801,7 @@ function bindForms() {
       if (version !== state.sessionVersion ||
           (clearVersion !== undefined &&
            clearVersion !== state.conversationVersion)) return;
-      toast(error.message, true);
+      toastError(error);
     }
   });
 
@@ -786,7 +848,7 @@ function bindForms() {
         // already typed something new while waiting.
         if (!input.value) { input.value = text; resizeChatInput(); }
         appendMessage(error.message, "assistant");
-        toast(error.message, true);
+        toastError(error);
         return;
       }
       if (version !== state.sessionVersion) return;
@@ -831,7 +893,7 @@ function bindForms() {
       $("#memory-form [name=consent]").checked = true;
       await Promise.all([loadMemories(), loadAudit()]);
       toast("تم حفظ الذاكرة");
-    } catch (error) { toast(error.message, true); }
+    } catch (error) { toastError(error); }
   });
 
   $("#goal-form").addEventListener("submit", async (event) => {
@@ -847,7 +909,7 @@ function bindForms() {
       form.reset();
       await Promise.all([loadGoals(), loadAudit()]);
       toast("تم حفظ الهدف");
-    } catch (error) { toast(error.message, true); }
+    } catch (error) { toastError(error); }
   });
 
   $("#task-form").addEventListener("submit", async (event) => {
@@ -874,7 +936,7 @@ function bindForms() {
       form.reset();
       await Promise.all([loadTasks(), loadFollowUp(), loadAudit()]);
       toast("تمت إضافة المهمة");
-    } catch (error) { toast(error.message, true); }
+    } catch (error) { toastError(error); }
   });
 
   $("#briefing-button").addEventListener("click", async () => {
@@ -886,7 +948,7 @@ function bindForms() {
       renderBriefing(data);
       await loadAudit();
       toast("تم إنشاء ملخص تجريبي مع تسمية الحدود");
-    } catch (error) { toast(error.message, true); } finally { button.disabled = false; }
+    } catch (error) { toastError(error); } finally { button.disabled = false; }
   });
 
   $("#proactive-brief-button").addEventListener("click", async () => {
@@ -897,7 +959,7 @@ function bindForms() {
       renderBriefing(data);
       await loadAudit();
       toast("تم إنشاء ملخصك الشخصي المحلي");
-    } catch (error) { toast(error.message, true); } finally { button.disabled = false; }
+    } catch (error) { toastError(error); } finally { button.disabled = false; }
   });
 
   $("#brief-schedule-form").addEventListener("submit", async (event) => {
@@ -911,7 +973,7 @@ function bindForms() {
       } });
       await loadBriefSchedule();
       toast("تم حفظ الجدولة المحلية");
-    } catch (error) { toast(error.message, true); }
+    } catch (error) { toastError(error); }
   });
   $("#claim-briefs-button").addEventListener("click", async () => {
     try {
@@ -925,7 +987,7 @@ function bindForms() {
         toast("لا توجد ملخصات مستحقة");
       }
       await Promise.all([loadBriefSchedule(), loadAudit()]);
-    } catch (error) { toast(error.message, true); }
+    } catch (error) { toastError(error); }
   });
   $("#clear-brief-outbox-button").addEventListener("click", async () => {
     if (!window.confirm("هل تريد حذف سجل الملخصات المحلية؟")) return;
@@ -933,7 +995,7 @@ function bindForms() {
       await api("/api/briefs/outbox", { method: "DELETE" });
       await loadBriefSchedule();
       toast("تم حذف سجل الملخصات");
-    } catch (error) { toast(error.message, true); }
+    } catch (error) { toastError(error); }
   });
 
   $("#claim-button").addEventListener("click", async () => {
@@ -946,7 +1008,7 @@ function bindForms() {
         toast(data.notifications.length ? `وصل ${data.notifications.length} إشعار محلي` : "لا توجد تذكيرات مستحقة");
       }
       await Promise.all([loadTasks(), loadNotifications(), loadNotificationPreferences(), loadAudit()]);
-    } catch (error) { toast(error.message, true); }
+    } catch (error) { toastError(error); }
   });
 
   $("#notification-preferences-form").addEventListener("submit", async (event) => {
@@ -965,7 +1027,7 @@ function bindForms() {
       });
       await Promise.all([loadNotificationPreferences(), loadNotifications(), loadAudit()]);
       toast("تم حفظ تفضيلات الإشعارات");
-    } catch (error) { toast(error.message, true); }
+    } catch (error) { toastError(error); }
   });
 
   $("#long-task-form").addEventListener("submit", async (event) => {
@@ -980,12 +1042,13 @@ function bindForms() {
       if (!toolArguments || Array.isArray(toolArguments) || typeof toolArguments !== "object") return toast("معاملات الأداة يجب أن تكون كائناً", true);
       if (!Number.isInteger(toolStep) || toolStep < 0 || toolStep >= steps.length) return toast("رقم خطوة الأداة غير صحيح", true);
     }
+    const version = state.sessionVersion;
     try {
-      const created = await api("/api/long-tasks", { method: "POST", body: { title: values.title, steps } });
+      const created = await api("/api/long-tasks", { method: "POST", body: { title: values.title, steps } }, version);
       if (values.tool_name) {
         await api(`/api/long-tasks/${encodeURIComponent(created.item.id)}/tools`, { method: "POST", body: {
           step_index: toolStep, tool: values.tool_name, arguments: toolArguments,
-        } });
+        } }, version);
       }
       form.reset();
       $("#long-task-form [name=steps]").value = "تحضير البيانات\nتنفيذ خطوة محاكاة\nمراجعة النتيجة";
@@ -994,7 +1057,7 @@ function bindForms() {
       $("#long-task-form [name=tool_arguments]").value = '{"query":"اللغة"}';
       await Promise.all([loadLongTasks(), loadAudit()]);
       toast("تمت إضافة المهمة الطويلة" + (values.tool_name ? " وأداة القراءة" : ""));
-    } catch (error) { toast(error.message, true); }
+    } catch (error) { toastError(error); }
   });
 
   $("#tool-form").addEventListener("submit", async (event) => {
@@ -1020,7 +1083,7 @@ function bindForms() {
         await Promise.all([loadTasks(), loadGoals(), loadApprovals(), loadAudit()]);
         toast("تم تنفيذ الأداة محلياً");
       }
-    } catch (error) { toast(error.message, true); }
+    } catch (error) { toastError(error); }
   });
 
   $("#approval-form").addEventListener("submit", async (event) => {
@@ -1034,12 +1097,13 @@ function bindForms() {
       await api("/api/approvals", { method: "POST", body: { action: values.action, payload } });
       await Promise.all([loadApprovals(), loadAudit()]);
       toast("تم إنشاء بطاقة الموافقة");
-    } catch (error) { toast(error.message, true); }
+    } catch (error) { toastError(error); }
   });
 
   $("#file-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.currentTarget;
+    const version = state.sessionVersion;
     try {
       const values = formValues(form);
       const selected = values.upload instanceof File && values.upload.name ? values.upload : null;
@@ -1052,7 +1116,7 @@ function bindForms() {
       } else {
         values.content_encoding = "utf8";
       }
-      const created = await api("/api/files", { method: "POST", body: values });
+      const created = await api("/api/files", { method: "POST", body: values }, version);
       const overview = created.overview || {};
       const counts = [overview.page_count, overview.sheet_count, overview.paragraph_count]
         .filter((value) => value !== undefined).join(" · ");
@@ -1060,7 +1124,7 @@ function bindForms() {
       $("#file-form [name=mime]").value = "text/plain";
       await Promise.all([loadFiles(), loadAudit()]);
       toast(`تمت إضافة الملف الآمن${counts ? ` · ${counts}` : ""}`);
-    } catch (error) { toast(error.message, true); }
+    } catch (error) { toastError(error); }
   });
 
   $("#file-search-form").addEventListener("submit", async (event) => {
@@ -1081,7 +1145,7 @@ function bindForms() {
         return card;
       }));
       if (!fileResults.length) emptyList(output, "لا توجد نتائج داخل ملفاتك.");
-    } catch (error) { toast(error.message, true); }
+    } catch (error) { toastError(error); }
   });
 
   $("#restore-form").addEventListener("submit", async (event) => {
@@ -1096,7 +1160,7 @@ function bindForms() {
       form.reset();
       await loadAll();
       toast("تمت استعادة البيانات لهذا المستخدم فقط");
-    } catch (error) { toast(error.message, true); }
+    } catch (error) { toastError(error); }
   });
 }
 
