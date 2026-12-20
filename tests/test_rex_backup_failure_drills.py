@@ -222,6 +222,7 @@ def test_bd_07_write_stage_fault_rolls_back_the_entire_restore(
             "value": "synthetic-must-roll-back",
         }
     ]
+    plaintext.pop("manifest", None)
     envelope = encrypt_backup(plaintext, TEST_KEY)
 
     def fail_local_extraction(*_args, **_kwargs):

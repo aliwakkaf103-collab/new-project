@@ -232,7 +232,7 @@ def test_missed_promise_backup_restore_and_legacy_backup(tmp_path):
     invalid = copy.deepcopy(backup)
     invalid["missed_promise_states"][0]["acknowledged_at"] = NOW + 2
     invalid["missed_promise_states"][0]["updated_at"] = NOW + 3
-    with pytest.raises(StoreError, match="conflicting"):
+    with pytest.raises(StoreError, match="manifest mismatch"):
         target.restore_data(target_auth["id"], invalid, NOW + 5)
     assert len(target.export_missed_promise_states(target_auth["id"])) == 1
 
