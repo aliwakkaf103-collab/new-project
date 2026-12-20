@@ -1871,16 +1871,9 @@ def create_app(
             return JSONResponse(result)
         if payload.approval_id is None:
             action = f"local_tool:{tool}"
-            approval = next(
-                (
-                    row for row in store.list_approvals(context.user_id)
-                    if row["action"] == action and row["payload"] == approval_payload
-                    and row["status"] == "pending" and row["expires_at"] > now
-                ),
-                None,
-            )
-            if approval is None:
-                approval = store.create_approval(context.user_id, action, approval_payload, now)
+            approval = store.create_approval(
+                context.user_id, action, approval_payload, now,
+                preview=store.build_approval_preview(action, approval_payload))
             return JSONResponse(
                 status_code=202,
                 content={
@@ -2395,9 +2388,12 @@ def create_app(
     def create_approval(
         payload: ApprovalIn, context: AuthContext = Depends(write_user)
     ) -> dict[str, Any]:
+        action = payload.action.strip()
+        if action.startswith("local_tool:"):
+            raise HTTPException(status_code=422, detail="local_tool approvals require tool review")
         row = store.create_approval(
-            context.user_id, payload.action.strip(), payload.payload, clock()
-        )
+            context.user_id, action, payload.payload, clock(),
+            preview=store.build_approval_preview(action, payload.payload))
         return {"item": row, "ttl_seconds": APPROVAL_TTL}
 
     @router.post("/api/approvals/{approval_id}/approve")
@@ -2429,8 +2425,11 @@ def create_app(
         )
 
     @router.get("/api/audit")
-    def audit(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
-        return {"items": store.list_audit(context.user_id), "verified": store.verify_audit(context.user_id)}
+    def audit(cursor: int = 0, limit: int = 200, context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        items = store.list_audit(context.user_id, cursor=cursor, limit=limit)
+        status = store.verify_audit_status(context.user_id)
+        return {"items": items, "next_cursor": items[-1]["id"] if items else cursor,
+                "status": status, "verified": status == "unanchored"}
 
     @router.get("/api/export")
     def export(context: AuthContext = Depends(current_user)) -> JSONResponse:
@@ -2455,12 +2454,28 @@ def create_app(
             },
         )
 
+    @router.post("/api/restore/preview")
+    def restore_preview(
+        payload: RestoreIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        # Counts only, zero mutation. A keyed instance never previews (or
+        # restores) a plaintext backup: that is the encryption downgrade.
+        if payload.data.get("format") == ENCRYPTED_BACKUP_FORMAT:
+            preview = store.preview_restore_encrypted_data(context.user_id, payload.data)
+            return {"ok": True, "preview": preview, "encrypted": True, "live": False}
+        if store.storage_key is not None:
+            raise HTTPException(status_code=400, detail="encryption_required")
+        preview = store.preview_restore_data(context.user_id, payload.data)
+        return {"ok": True, "preview": preview, "encrypted": False, "live": False}
+
     @router.post("/api/restore")
     def restore(payload: RestoreIn, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
         if not payload.confirm:
             raise HTTPException(status_code=400, detail="explicit confirmation is required")
         if payload.data.get("format") == ENCRYPTED_BACKUP_FORMAT:
             counts = store.restore_encrypted_data(context.user_id, payload.data, clock())
+        elif store.storage_key is not None:
+            raise HTTPException(status_code=400, detail="encryption_required")
         else:
             counts = store.restore_data(context.user_id, payload.data, clock())
         return {"ok": True, "restored": counts, "live": False}

@@ -1832,11 +1832,12 @@ class RexService:
         })
         if not requires_approval:
             return item, None
+        approval_payload = {"tool": tool, "arguments": normalized}
         approval = self.store.create_approval(
-            user_id,
-            f"local_tool:{tool}",
-            {"tool": tool, "arguments": normalized},
-            now,
+            user_id, f"local_tool:{tool}", approval_payload, now,
+            preview=self.store.build_approval_preview(
+                f"local_tool:{tool}", approval_payload,
+                review={"decision": "needs_approval", "findings": findings, "veto": False}),
         )
         card = {
             "tool": tool,
