@@ -119,19 +119,63 @@ def test_manifest_and_shell_are_local_arabic_and_keyboard_reachable(tmp_path):
 
 def test_warning_and_focus_colors_meet_accessible_contrast():
     css = (STATIC / "styles.css").read_text(encoding="utf-8")
-    variables = dict(re.findall(r"--([\w-]+):\s*(#[0-9a-fA-F]{6})", css))
-    focus = re.search(r"outline:\s*3px solid\s*(#[0-9a-fA-F]{6})", css).group(1)
-    for foreground, background in (
-        (variables["muted"], variables["paper"]),
-        (variables["muted"], variables["card"]),
-        (variables["gold"], variables["paper"]),
-        (variables["gold"], variables["card"]),
-    ):
-        assert contrast(foreground, background) >= 4.5
-    for background in (variables["paper"], variables["card"]):
-        assert contrast(focus, background) >= 3
-    assert contrast("#ffffff", variables["green"]) >= 4.5
-    assert contrast("#ffffff", variables["danger"]) >= 4.5
+    # Each mode's colors are compared only against that mode's own
+    # backgrounds: merging both :root blocks into one dict let the dark
+    # values overwrite the light ones and paired the light focus color
+    # with dark paper, which never occurs on screen.
+    light_css, _, dark_css = css.partition("@media (prefers-color-scheme: dark)")
+    modes = (
+        # (variables, focus outline color) per mode
+        (
+            dict(re.findall(r"--([\w-]+):\s*(#[0-9a-fA-F]{6})", light_css)),
+            re.search(r"outline:\s*3px solid\s*(#[0-9a-fA-F]{6})", light_css).group(1),
+        ),
+        (
+            dict(re.findall(r"--([\w-]+):\s*(#[0-9a-fA-F]{6})", dark_css)),
+            re.search(r"outline-color:\s*(#[0-9a-fA-F]{6})", dark_css).group(1),
+        ),
+    )
+    for variables, focus in modes:
+        for foreground, background in (
+            (variables["muted"], variables["paper"]),
+            (variables["muted"], variables["card"]),
+            (variables["gold"], variables["paper"]),
+            (variables["gold"], variables["card"]),
+        ):
+            assert contrast(foreground, background) >= 4.5
+        for background in (variables["paper"], variables["card"]):
+            assert contrast(focus, background) >= 3
+    # Primary and warning/delete button text against its own background,
+    # in each mode. Colors are read from the actual button rules (dark
+    # overrides replace the light text color; backgrounds stay variable
+    # driven), so a future palette change is checked, not assumed.
+    def rule_color(css_part, selector, prop):
+        match = re.search(
+            re.escape(selector) + r"[^}]*\b" + prop + r":\s*([^;}]+)", css_part
+        )
+        return match.group(1).strip() if match else None
+
+    def resolve(value, variables):
+        var = re.fullmatch(r"var\(--([\w-]+)\)", value)
+        if var:
+            return variables[var.group(1)]
+        return "#ffffff" if value == "#fff" else value
+
+    for css_part, (variables, _focus) in zip((light_css, dark_css), modes):
+        for selector in (".primary", ".danger"):
+            background = resolve(
+                rule_color(light_css, selector, "background"), variables
+            )
+            text = rule_color(css_part, selector, "color") or rule_color(
+                light_css, selector, "color"
+            )
+            assert contrast(resolve(text, variables), background) >= 4.5
+        hover = rule_color(css_part, ".primary:hover", "background")
+        if hover:
+            text = rule_color(css_part, ".primary", "color") or rule_color(
+                light_css, ".primary", "color"
+            )
+            assert contrast(resolve(text, variables), resolve(hover, variables)) >= 4.5
     input_focus = re.search(r"input:focus, textarea:focus \{([^}]+)\}", css).group(1)
     assert "outline: 3px solid #7f5b00" in input_focus
     assert "outline: none" not in input_focus
@@ -153,6 +197,7 @@ const stored = new Map();
 const cache = {
   addAll: async (assets) => assets.forEach((asset) => stored.set(keyOf(asset), {text: async () => 'cached shell', ok: true})),
   put: async (key, value) => stored.set(keyOf(key), value),
+  match: async (key) => stored.get(keyOf(key)),
 };
 global.self = {
   location: {origin},

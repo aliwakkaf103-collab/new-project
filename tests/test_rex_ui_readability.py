@@ -1,39 +1,49 @@
-import re,pathlib
+import pathlib
+import re
+
 CSS=pathlib.Path(__file__).resolve().parents[1]/"rex/static/styles.css"
-def css(): return CSS.read_text()
+def css():
+ return CSS.read_text()
 def test_no_font_below_0875rem():
  sizes=[float(x) for x in re.findall(r"font-size: (0?\.\d+)rem",css())]
  assert sizes and min(sizes)>=0.875
 def test_touch_targets_44px():
- s=css(); assert s.count("min-height: 44px")>=4
+ s=css()
+ assert s.count("min-height: 44px")>=4
 def test_inputs_1rem_no_ios_zoom():
  assert "min-height: 44px; font-size: 1rem" in css()
 def test_dark_scheme_present():
  assert "prefers-color-scheme: dark" in css()
 def test_rtl_logical_properties_kept():
- s=css(); assert "inset-inline" in s and "margin-inline" in s
+ s=css()
+ assert "inset-inline" in s and "margin-inline" in s
 
 def _lum(h):
- h=h.lstrip("#"); c=[int(h[i:i+2],16)/255 for i in (0,2,4)]
+ h=h.lstrip("#")
+ c=[int(h[i:i+2],16)/255 for i in (0,2,4)]
  c=[x/12.92 if x<=0.03928 else ((x+0.055)/1.055)**2.4 for x in c]
  return .2126*c[0]+.7152*c[1]+.0722*c[2]
 def _contrast(a,b):
- hi,lo=sorted([_lum(a),_lum(b)],reverse=True); return (hi+.05)/(lo+.05)
+ hi,lo=sorted([_lum(a),_lum(b)],reverse=True)
+ return (hi+.05)/(lo+.05)
 def test_dark_text_contrast_at_least_aa():
  # dark overrides: primary/user text, danger text, pill/secondary text
  for fg,bg in [("#0d3529","#4cc39a"),("#2b0d0d","#e08a8a"),("#cdeede","#1e4536"),("#e8f2ec","#183028")]:
   assert _contrast(fg,bg)>=4.5,(fg,bg)
- s=css(); assert ".primary, .message.user { color: #0d3529; }" in s
+ s=css()
+ assert ".primary, .message.user { color: #0d3529; }" in s
  assert ".status-pill, .secondary, .checks { color: #cdeede; }" in s
 def test_checkbox_not_stretched_by_input_min_height():
- s=css(); assert ".checkbox input { width: 22px; height: 22px; min-height: 0;" in s
+ s=css()
+ assert ".checkbox input { width: 22px; height: 22px; min-height: 0;" in s
  assert ".checkbox { display: flex; align-items: center; gap: 8px; min-height: 44px; }" in s
 
 def test_input_border_visible_both_schemes():
  # Instinct baseline 2026-12-20: input border weak; >=3:1 non-text contrast
  assert _contrast("#6b877a","#ffffff")>=3
  assert _contrast("#6b877a","#12261f")>=3
- s=css(); assert "border: 1px solid #6b877a" in s
+ s=css()
+ assert "border: 1px solid #6b877a" in s
  assert "border-color: #6b877a" in s
 
 ROOT=pathlib.Path(__file__).resolve().parents[1]
@@ -45,7 +55,8 @@ def _muted(scheme):
 def test_placeholder_contrast_aa_both_schemes():
  # Instinct review 2026-12-20: dark placeholder was 3.45:1 (browser default,
  # no ::placeholder rule). Explicit muted + opacity 1 in both schemes.
- s=css(); assert "::placeholder { color: var(--muted); opacity: 1; }" in s
+ s=css()
+ assert "::placeholder { color: var(--muted); opacity: 1; }" in s
  assert _contrast(_muted("light"),"#ffffff")>=4.5
  assert _contrast(_muted("dark"),"#12261f")>=4.5
 def test_stylesheet_version_reference_distinct_and_consistent():
@@ -80,10 +91,12 @@ def test_preexisting_cache_bypassed_by_versioned_stylesheet():
  remaining=[k for k in old_cache if k==new_name]
  assert remaining==[]
 
-def test_activate_handler_deletes_only_known_old_rex_caches():
+def test_activate_handler_deletes_only_proven_old_rex_cache_v13():
  # Instinct review 2026-12-20: execute the real activate handler (Node vm)
  # against fictional CacheStorage. A non-Rex cache must survive the update.
- import json,shutil,subprocess
+ import json
+ import shutil
+ import subprocess
  node=shutil.which("node")
  if not node:
   return  # handler execution needs Node; text checks above still apply
@@ -120,5 +133,73 @@ done.then(()=>{console.log(JSON.stringify([...store.keys()].sort()));});
  out=subprocess.run([node,"-e",script,sw_path],capture_output=True,text=True,timeout=30)
  assert out.returncode==0,out.stderr
  remaining=json.loads(out.stdout.strip())
- # old Rex caches deleted; current, non-Rex and unknown/future survive:
- assert remaining==["fictional-other-app-cache","rex-v1-static-v14","rex-v1-static-v99"],remaining
+ # only proven old Rex cache v13 deleted; current, non-Rex,
+ # older-named (v10, not proven) and unknown/future survive:
+ assert remaining==["fictional-other-app-cache","rex-v1-static-v10","rex-v1-static-v14","rex-v1-static-v99"],remaining
+
+
+def test_fetch_handler_reads_only_current_rex_cache():
+ # Instinct review 2026-12-20: execute the real fetch handler (Node vm)
+ # on fictional storage where another cache holds the same URLs.
+ # Stylesheet/app page must come from current Rex cache only; a miss
+ # there goes to network, never to other caches.
+ import json
+ import shutil
+ import subprocess
+ node=shutil.which("node")
+ if not node:
+  return
+ script=r"""
+const fs=require("fs"),vm=require("vm");
+const sw=fs.readFileSync(process.argv[1],"utf8");
+const resp=(body)=>({ok:true,body,clone:()=>resp(body)});
+const store=new Map([
+ ["rex-v1-static-v14",new Map([
+   ["https://rex.test/styles.css?v=14",resp("NEW CSS")],
+   ["./index.html",resp("REX PAGE")],
+ ])],
+ ["fictional-other-app-cache",new Map([
+   ["https://rex.test/styles.css?v=14",resp("OTHER CSS")],
+   ["https://rex.test/app.js",resp("OTHER JS")],
+   ["./index.html",resp("OTHER PAGE")],
+ ])],
+]);
+const listeners={};
+const self={
+ addEventListener:(name,fn)=>{listeners[name]=fn;},
+ skipWaiting:()=>Promise.resolve(),
+ clients:{claim:()=>Promise.resolve()},
+ location:{origin:"https://rex.test"},
+};
+const caches={
+ keys:()=>Promise.resolve([...store.keys()]),
+ delete:(name)=>Promise.resolve(store.delete(name)),
+ open:(name)=>{if(!store.has(name))store.set(name,new Map());
+   const entries=store.get(name);
+   return Promise.resolve({
+     addAll:()=>Promise.resolve(),
+     put:(req,res)=>{entries.set(typeof req==="string"?req:req.url,res);return Promise.resolve();},
+     match:(req)=>Promise.resolve(entries.get(typeof req==="string"?req:req.url)),
+   });},
+ match:()=>Promise.resolve(resp("OTHER CSS")),
+};
+const fetch=(req)=>req.mode==="navigate"
+ ?Promise.reject(new Error("offline"))
+ :Promise.resolve(resp("NETWORK"));
+vm.runInNewContext(sw,{self,caches,fetch,URL,console});
+const run=(request)=>new Promise((resolve)=>{
+ listeners.fetch({request,respondWith:(p)=>p.then((r)=>resolve(r&&r.body))});
+});
+(async()=>{
+ const css=await run({url:"https://rex.test/styles.css?v=14",method:"GET",mode:"no-cors"});
+ const js=await run({url:"https://rex.test/app.js",method:"GET",mode:"no-cors"});
+ const page=await run({url:"https://rex.test/",method:"GET",mode:"navigate"});
+ console.log(JSON.stringify({css,js,page}));
+})();
+"""
+ sw_path=str(ROOT/"rex/static/sw.js")
+ out=subprocess.run([node,"-e",script,sw_path],capture_output=True,text=True,timeout=30)
+ assert out.returncode==0,out.stderr
+ result=json.loads(out.stdout.strip())
+ assert result=={"css":"NEW CSS","js":"NETWORK","page":"REX PAGE"},result
+ assert "caches.match(" not in (ROOT/"rex/static/sw.js").read_text()
