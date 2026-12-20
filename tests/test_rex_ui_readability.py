@@ -18,6 +18,20 @@ def test_rtl_logical_properties_kept():
  s=css()
  assert "inset-inline" in s and "margin-inline" in s
 
+def test_mixed_direction_text_uses_plaintext_bidi():
+ # Instinct baseline 2026-12-20: English/mixed user text was forced into
+ # the RTL page direction, isolating punctuation. Plaintext bidi makes
+ # each message/item/brief/input follow its first strong character while
+ # Arabic remains RTL and English/Arabizi reads LTR from the start edge.
+ s=css()
+ for selector in (".message {", ".item {", ".briefing-section {"):
+  rule=s.split(selector,1)[1].split("}",1)[0]
+  assert "unicode-bidi: plaintext" in rule, selector
+  assert "text-align: start" in rule, selector
+ input_rule=s.split("\ninput, textarea, select {",1)[1].split("}",1)[0]
+ assert "unicode-bidi: plaintext" in input_rule
+ assert "text-align: start" in input_rule
+
 def _lum(h):
  h=h.lstrip("#")
  c=[int(h[i:i+2],16)/255 for i in (0,2,4)]
@@ -87,11 +101,13 @@ def test_preexisting_cache_bypassed_by_versioned_stylesheet():
  sw=(ROOT/"rex/static/sw.js").read_text()
  new_name=re.search(r'const CACHE = "([^"]+)"',sw).group(1)
  assert new_name!="rex-v1-static-v13"
- assert '"rex-v1-static-v13"' in sw.split("OLD_CACHES",1)[1].split("];",1)[0]
+ old_caches=sw.split("OLD_CACHES",1)[1].split("];",1)[0]
+ assert '"rex-v1-static-v13"' in old_caches
+ assert '"rex-v1-static-v14"' in old_caches
  remaining=[k for k in old_cache if k==new_name]
  assert remaining==[]
 
-def test_activate_handler_deletes_only_proven_old_rex_cache_v13():
+def test_activate_handler_deletes_only_proven_old_rex_caches():
  # Instinct review 2026-12-20: execute the real activate handler (Node vm)
  # against fictional CacheStorage. A non-Rex cache must survive the update.
  import json
@@ -106,7 +122,8 @@ const sw=fs.readFileSync(process.argv[1],"utf8");
 const store=new Map([
  ["rex-v1-static-v10",new Map([["./app.js","OLD"]])],
  ["rex-v1-static-v13",new Map([["./styles.css","OLD CSS"]])],
- ["rex-v1-static-v14",new Map([["./styles.css?v=14","NEW CSS"]])],
+ ["rex-v1-static-v14",new Map([["./styles.css?v=14","OLD CSS"]])],
+ ["rex-v1-static-v15",new Map([["./styles.css?v=15","NEW CSS"]])],
  ["fictional-other-app-cache",new Map([["./data","KEEP"]])],
  ["rex-v1-static-v99",new Map([["./future","KEEP"]])],
 ]);
@@ -133,9 +150,9 @@ done.then(()=>{console.log(JSON.stringify([...store.keys()].sort()));});
  out=subprocess.run([node,"-e",script,sw_path],capture_output=True,text=True,timeout=30)
  assert out.returncode==0,out.stderr
  remaining=json.loads(out.stdout.strip())
- # only proven old Rex cache v13 deleted; current, non-Rex,
+ # only proven old Rex caches v13/v14 deleted; current, non-Rex,
  # older-named (v10, not proven) and unknown/future survive:
- assert remaining==["fictional-other-app-cache","rex-v1-static-v10","rex-v1-static-v14","rex-v1-static-v99"],remaining
+ assert remaining==["fictional-other-app-cache","rex-v1-static-v10","rex-v1-static-v15","rex-v1-static-v99"],remaining
 
 
 def test_fetch_handler_reads_only_current_rex_cache():
@@ -154,12 +171,12 @@ const fs=require("fs"),vm=require("vm");
 const sw=fs.readFileSync(process.argv[1],"utf8");
 const resp=(body)=>({ok:true,body,clone:()=>resp(body)});
 const store=new Map([
- ["rex-v1-static-v14",new Map([
-   ["https://rex.test/styles.css?v=14",resp("NEW CSS")],
+ ["rex-v1-static-v15",new Map([
+   ["https://rex.test/styles.css?v=15",resp("NEW CSS")],
    ["./index.html",resp("REX PAGE")],
  ])],
  ["fictional-other-app-cache",new Map([
-   ["https://rex.test/styles.css?v=14",resp("OTHER CSS")],
+   ["https://rex.test/styles.css?v=15",resp("OTHER CSS")],
    ["https://rex.test/app.js",resp("OTHER JS")],
    ["./index.html",resp("OTHER PAGE")],
  ])],
@@ -191,7 +208,7 @@ const run=(request)=>new Promise((resolve)=>{
  listeners.fetch({request,respondWith:(p)=>p.then((r)=>resolve(r&&r.body))});
 });
 (async()=>{
- const css=await run({url:"https://rex.test/styles.css?v=14",method:"GET",mode:"no-cors"});
+ const css=await run({url:"https://rex.test/styles.css?v=15",method:"GET",mode:"no-cors"});
  const js=await run({url:"https://rex.test/app.js",method:"GET",mode:"no-cors"});
  const page=await run({url:"https://rex.test/",method:"GET",mode:"navigate"});
  console.log(JSON.stringify({css,js,page}));
