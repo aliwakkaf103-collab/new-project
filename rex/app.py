@@ -2780,7 +2780,7 @@ def create_app(
             raise
         store.record_event(
             context.user_id, "file.summarised",
-            {"file_id": file_id, "format": result["format"], "summary_length": result["summary_length"]},
+            {"file_id": file_id, "format": result["format"], "summary_length": result["summary_length"] if isinstance(result["summary_length"], int) else len(str(result["summary_length"]))},
             clock(),
         )
         return result
