@@ -1,4 +1,4 @@
-const state = { csrf: "", user: null, lastDeletedTask: null, conversationRendered: false };
+const state = { csrf: "", user: null, lastDeletedTask: null, conversationRendered: false, chatSending: false };
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 
@@ -597,8 +597,10 @@ async function loadAll() {
 
 function appendMessage(text, role) {
   const log = $("#chat-log");
-  log.append(element("div", `message ${role}`, text));
+  const node = element("div", `message ${role}`, text);
+  log.append(node);
   log.scrollTop = log.scrollHeight;
+  return node;
 }
 
 async function initAuth() {
@@ -691,15 +693,32 @@ function bindForms() {
     const form = event.currentTarget;
     const input = $("#chat-input");
     const text = input.value.trim();
-    if (!text) return;
+    if (!text || state.chatSending) return;
+    state.chatSending = true;
+    const button = $("button[type=submit]", form);
+    button.disabled = true;
+    form.setAttribute("aria-busy", "true");
     appendMessage(text, "user");
     input.value = "";
     resizeChatInput();
+    const pending = appendMessage("عم فكّر…", "assistant pending");
     try {
       const data = await api("/api/chat", { method: "POST", body: { text } });
+      pending.remove();
       appendMessage(data.text, "assistant");
       await Promise.all([loadMemories(), loadConversation(), loadGoals(), loadTasks(), loadAudit()]);
-    } catch (error) { appendMessage(error.message, "assistant"); toast(error.message, true); }
+    } catch (error) {
+      pending.remove();
+      // Never lose the draft on failure: restore it unless the user has
+      // already typed something new while waiting.
+      if (!input.value) { input.value = text; resizeChatInput(); }
+      appendMessage(error.message, "assistant");
+      toast(error.message, true);
+    } finally {
+      state.chatSending = false;
+      button.disabled = false;
+      form.removeAttribute("aria-busy");
+    }
   });
 
   $("#memory-form").addEventListener("submit", async (event) => {
