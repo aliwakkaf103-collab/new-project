@@ -91,7 +91,15 @@ from .personal import build_local_brief
 from .personalization import PersonalizationError
 from .provenance import ProvenanceError
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, parse_clock
-from .security import AccountError, auth_rate_key
+from .security import (
+    AUTH_ACCOUNT_RATE_LIMIT,
+    AUTH_HOST_RATE_LIMIT,
+    AUTH_RATE_LIMIT,
+    AccountError,
+    auth_account_key,
+    auth_host_key,
+    auth_rate_key,
+)
 from .service import RexService, local_label, parse_datetime, parse_reminder
 from .specialists import review_local_proposal, specialist_catalog
 from .storage_crypto import ENCRYPTED_BACKUP_FORMAT
@@ -153,6 +161,11 @@ STATIC_DIR = Path(__file__).parent / "static"
 class AuthIn(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     password: str = Field(min_length=8, max_length=128)
+
+
+class ChangePasswordIn(BaseModel):
+    current_password: str = Field(min_length=8, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
 
 
 class MemoryIn(BaseModel):
@@ -712,21 +725,43 @@ def create_app(
             return run_factory_approval(action, payload, now)
         return run
 
-    def ensure_authentication_allowed(request: Request, name: str) -> None:
-        retry_after = store.auth_rate_retry_after(
-            authentication_key(request, name), clock()
-        )
+    def reserve_authentication(
+        request: Request, name: str
+    ) -> list[tuple[str, int]]:
+        host = request.client.host if request.client is not None else None
+        keys = [
+            (authentication_key(request, name), AUTH_RATE_LIMIT),
+            (auth_account_key(name), AUTH_ACCOUNT_RATE_LIMIT),
+            (auth_host_key(host), AUTH_HOST_RATE_LIMIT),
+        ]
+        retry_after = store.reserve_auth_attempt(keys, clock())
         if retry_after is not None:
             raise HTTPException(
                 status_code=429,
                 detail="too many authentication attempts; try again later",
                 headers={"Retry-After": str(retry_after)},
             )
+        return keys
+
+    def cookie_secure(request: Request) -> bool:
+        if os.environ.get("REX_TRUSTED_PROXY") == "1":
+            forwarded = request.headers.get("x-forwarded-proto", "")
+            return forwarded.split(",")[0].strip() == "https" or (
+                request.url.scheme == "https"
+            )
+        if request.url.scheme == "https":
+            return True
+        return os.environ.get("REX_ALLOW_LOCAL_HTTP") != "1"
+
+    def clear_session_cookie(request: Request, response: JSONResponse) -> None:
+        response.delete_cookie(
+            COOKIE, path="/", httponly=True,
+            secure=cookie_secure(request), samesite="lax",
+        )
 
     def session_response(request: Request, auth: dict[str, str], payload: dict[str, Any]) -> JSONResponse:
         response = JSONResponse(payload)
-        forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip()
-        secure = request.url.scheme == "https" or forwarded == "https"
+        secure = cookie_secure(request)
         response.set_cookie(
             COOKIE,
             auth["token"],
@@ -870,37 +905,62 @@ def create_app(
     def signup(payload: AuthIn, request: Request) -> JSONResponse:
         name = payload.name.strip()
         if not name:
-            raise HTTPException(status_code=422, detail="name is required")
-        key = authentication_key(request, name)
-        ensure_authentication_allowed(request, name)
+            raise HTTPException(status_code=400, detail="account could not be created")
+        keys = reserve_authentication(request, name)
         now = clock()
         try:
             auth = store.create_user(name, payload.password, now)
         except sqlite3.IntegrityError:
-            store.record_auth_failure(key, now)
-            raise
-        store.reset_auth_rate_limit(key)
+            raise HTTPException(
+                status_code=400, detail="account could not be created"
+            ) from None
+        store.refund_auth_attempt(keys)
         return session_response(request, auth, auth_payload(auth))
 
     @router.post("/api/auth/login")
     def login(payload: AuthIn, request: Request) -> JSONResponse:
         name = payload.name.strip()
-        key = authentication_key(request, name)
-        ensure_authentication_allowed(request, name)
+        keys = reserve_authentication(request, name)
         now = clock()
         auth = store.login(name, payload.password, now)
         if auth is None:
-            store.record_auth_failure(key, now)
             raise HTTPException(status_code=401, detail="invalid name or password")
-        store.reset_auth_rate_limit(key)
+        store.refund_auth_attempt(keys)
         return session_response(request, auth, auth_payload(auth))
 
     @router.post("/api/auth/logout")
     def logout(request: Request, _context: AuthContext = Depends(write_user)) -> JSONResponse:
         store.drop_session(request.cookies.get(COOKIE))
         response = JSONResponse({"ok": True})
-        response.delete_cookie(COOKIE, path="/")
+        clear_session_cookie(request, response)
         return response
+
+    @router.post("/api/auth/revoke-all")
+    def revoke_all(
+        request: Request, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        revoked = store.revoke_other_sessions(
+            context.user_id, request.cookies.get(COOKIE)
+        )
+        return {"ok": True, "revoked": revoked}
+
+    @router.post("/api/auth/change-password")
+    def change_password(
+        payload: ChangePasswordIn, request: Request,
+        context: AuthContext = Depends(write_user),
+    ) -> JSONResponse:
+        if payload.new_password == payload.current_password:
+            raise HTTPException(status_code=400, detail="password unchanged")
+        user = store.user(context.user_id)
+        keys = reserve_authentication(request, user["name"])
+        auth = store.change_password(
+            context.user_id, payload.current_password, payload.new_password,
+            request.cookies.get(COOKIE), clock(),
+        )
+        if auth is None:
+            raise HTTPException(status_code=401, detail="invalid name or password")
+        store.refund_auth_attempt(keys)
+        return session_response(request, auth, auth_payload(auth))
 
     @router.get("/api/me")
     def me(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
@@ -928,7 +988,7 @@ def create_app(
         response = JSONResponse({
             **result, "mode": "local_mock", "live": False, "external_action": False,
         })
-        response.delete_cookie(COOKIE, path="/")
+        clear_session_cookie(request, response)
         return response
 
     @router.get("/api/memories")

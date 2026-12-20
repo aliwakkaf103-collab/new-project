@@ -76,7 +76,7 @@ def test_signup_and_login_share_rate_limit_without_storing_credentials(tmp_path)
         assert client.post("/api/auth/signup", json=payload).status_code == 200
         for _ in range(AUTH_RATE_LIMIT):
             duplicate = client.post("/api/auth/signup", json=payload)
-            assert duplicate.status_code == 409
+            assert duplicate.status_code == 400
         blocked = client.post(
             "/api/auth/login", json={"name": payload["name"], "password": payload["password"]}
         )

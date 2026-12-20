@@ -47,7 +47,7 @@ from .scheduling import (
     parse_recurrence_anchor,
     quiet_info,
 )
-from .security import SecurityMixin
+from .security import SecurityMixin, normalize_account_name
 from .storage_crypto import (
     StorageError,
     database_kind,
@@ -58,6 +58,7 @@ from .storage_crypto import (
 )
 
 SESSION_TTL = 8 * 60 * 60
+MAX_SESSIONS_PER_USER = 5
 APPROVAL_TTL = 15 * 60
 MAX_REPEAT_MINUTES = 7 * 24 * 60
 LONG_TASK_STATUSES = {"pending", "running", "paused", "interrupted", "completed", "cancelled"}
@@ -139,15 +140,24 @@ def _password_record(password: str) -> str:
     return f"{salt.hex()}${digest.hex()}"
 
 
-def _password_matches(password: str, record: str) -> bool:
+_DUMMY_SALT = bytes.fromhex("7265782d64756d6d792d73616c742121")
+_DUMMY_DIGEST = hashlib.pbkdf2_hmac(
+    "sha256", b"rex-dummy-password", _DUMMY_SALT, 210_000
+)
+
+
+def _password_matches(password: str, record: str | None) -> bool:
+    """One PBKDF2 on every path; unknown/malformed never authenticate."""
     try:
-        salt_hex, expected_hex = record.split("$", 1)
+        salt_hex, expected_hex = (record or "").split("$", 1)
         salt = bytes.fromhex(salt_hex)
         expected = bytes.fromhex(expected_hex)
+        if len(salt) != 16 or len(expected) != 32:
+            raise ValueError("malformed record")
     except (ValueError, TypeError):
-        return False
+        salt, expected, record = _DUMMY_SALT, _DUMMY_DIGEST, None
     actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 210_000)
-    return hmac.compare_digest(actual, expected)
+    return record is not None and hmac.compare_digest(actual, expected)
 
 
 def _new_id() -> str:
@@ -844,10 +854,18 @@ class Store(
     def create_user(self, name: str, password: str, now: float | None = None) -> dict[str, str]:
         now = time.time() if now is None else now
         user_id = _new_id()
+        record = _password_record(password)
+        normalized = normalize_account_name(name)
         with self.lock, self.db:
+            clash = any(
+                normalize_account_name(row["name"]) == normalized
+                for row in self.db.execute("SELECT name FROM users").fetchall()
+            )
+            if clash:
+                raise sqlite3.IntegrityError("duplicate account")
             self.db.execute(
                 "INSERT INTO users(id,name,password,created_at) VALUES(?,?,?,?)",
-                (user_id, name, _password_record(password), now),
+                (user_id, name, record, now),
             )
             self._audit_locked(user_id, "user.created", {}, now)
         token, csrf, _ = self.new_session(user_id, now)
@@ -855,9 +873,14 @@ class Store(
 
     def login(self, name: str, password: str, now: float | None = None) -> dict[str, str] | None:
         now = time.time() if now is None else now
+        normalized = normalize_account_name(name)
         with self.lock:
-            row = self.db.execute("SELECT * FROM users WHERE name=?", (name,)).fetchone()
-        if row is None or not _password_matches(password, row["password"]):
+            row = next(
+                (r for r in self.db.execute("SELECT * FROM users").fetchall()
+                 if normalize_account_name(r["name"]) == normalized),
+                None,
+            )
+        if not _password_matches(password, row["password"] if row else None):
             return None
         token, csrf, _ = self.new_session(row["id"], now)
         return {"id": row["id"], "name": row["name"], "token": token, "csrf": csrf}
@@ -878,7 +901,45 @@ class Store(
                 "INSERT INTO sessions(token_hash,user_id,csrf,expires_at,created_at) VALUES(?,?,?,?,?)",
                 (sha256(token), user_id, csrf, expires, now),
             )
+            self.db.execute(
+                """
+                DELETE FROM sessions WHERE user_id=? AND token_hash NOT IN (
+                    SELECT token_hash FROM sessions WHERE user_id=?
+                    ORDER BY created_at DESC,token_hash DESC LIMIT ?
+                )
+                """,
+                (user_id, user_id, MAX_SESSIONS_PER_USER),
+            )
         return token, csrf, expires
+
+    def revoke_other_sessions(self, user_id: str, current_token: str | None) -> int:
+        with self.lock, self.db:
+            cur = self.db.execute(
+                "DELETE FROM sessions WHERE user_id=? AND token_hash!=?",
+                (user_id, sha256(current_token or "")),
+            )
+            return cur.rowcount
+
+    def change_password(
+        self, user_id: str, current: str, new: str,
+        current_token: str | None, now: float | None = None,
+    ) -> dict[str, str] | None:
+        now = time.time() if now is None else now
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM users WHERE id=?", (user_id,)
+            ).fetchone()
+        if row is None or not _password_matches(current, row["password"]):
+            return None
+        record = _password_record(new)
+        with self.lock, self.db:
+            self.db.execute(
+                "UPDATE users SET password=? WHERE id=?", (record, user_id)
+            )
+            self.db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+            self._audit_locked(user_id, "user.password_changed", {}, now)
+        token, csrf, _ = self.new_session(user_id, now)
+        return {"id": user_id, "name": row["name"], "token": token, "csrf": csrf}
 
     def session(self, token: str | None, now: float | None = None) -> dict[str, Any] | None:
         if not token:
