@@ -660,6 +660,21 @@ function bindForms() {
     } catch (error) { toast(error.message, true); }
   });
 
+  const chatInput = $("#chat-input");
+  const resizeChatInput = () => {
+    chatInput.style.height = "auto";
+    chatInput.style.height = `${Math.min(chatInput.scrollHeight, 160)}px`;
+  };
+  chatInput.addEventListener("input", resizeChatInput);
+  chatInput.addEventListener("keydown", (event) => {
+    // Enter sends; Shift+Enter inserts a newline. IME composition
+    // (event.isComposing / keyCode 229) must never trigger a send.
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault();
+      $("#chat-form").requestSubmit();
+    }
+  });
+
   $("#chat-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.currentTarget;
@@ -668,6 +683,7 @@ function bindForms() {
     if (!text) return;
     appendMessage(text, "user");
     input.value = "";
+    resizeChatInput();
     try {
       const data = await api("/api/chat", { method: "POST", body: { text } });
       appendMessage(data.text, "assistant");

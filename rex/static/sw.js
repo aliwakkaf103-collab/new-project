@@ -1,12 +1,12 @@
-const CACHE = "rex-v1-static-v15";
-// Only old caches proven to be Rex's (v13/v14, names shipped on main
+const CACHE = "rex-v1-static-v16";
+// Only old caches proven to be Rex's (v13/v14/v15, names shipped on main
 // before this change) are cleaned up on activate. Anything else on the
 // origin (other apps, older-named, unknown/future names) is left alone.
-const OLD_CACHES = ["rex-v1-static-v13", "rex-v1-static-v14"];
+const OLD_CACHES = ["rex-v1-static-v13", "rex-v1-static-v14", "rex-v1-static-v15"];
 const ASSETS = [
   "./",
   "./index.html",
-  "./styles.css?v=15",
+  "./styles.css?v=16",
   "./app.js",
   "./manifest.webmanifest",
   "./icon.svg",
