@@ -1,8 +1,12 @@
-const CACHE = "rex-v1-static-v13";
+const CACHE = "rex-v1-static-v14";
+// Only the old cache proven to be Rex's (v13, the name on main before
+// this change) is cleaned up on activate. Anything else on the origin
+// (other apps, older-named, unknown/future names) is left alone.
+const OLD_CACHES = ["rex-v1-static-v13"];
 const ASSETS = [
   "./",
   "./index.html",
-  "./styles.css",
+  "./styles.css?v=14",
   "./app.js",
   "./manifest.webmanifest",
   "./icon.svg",
@@ -15,7 +19,7 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key))))
+      .then((keys) => Promise.all(keys.filter((key) => OLD_CACHES.includes(key)).map((key) => caches.delete(key))))
       .then(() => self.clients.claim()),
   );
 });
@@ -33,14 +37,16 @@ self.addEventListener("fetch", (event) => {
           caches.open(CACHE).then((cache) => cache.put("./index.html", copy));
           return response;
         })
-        .catch(() => caches.match("./index.html")),
+        .catch(() => caches.open(CACHE).then((cache) => cache.match("./index.html"))),
     );
     return;
   }
+  // Reads are scoped to the current Rex cache only: an entry with the
+  // same URL in another cache on this origin is never served.
   event.respondWith(
-    caches.match(request).then((cached) => cached || fetch(request).then((response) => {
-      if (response.ok) caches.open(CACHE).then((cache) => cache.put(request, response.clone()));
+    caches.open(CACHE).then((cache) => cache.match(request).then((cached) => cached || fetch(request).then((response) => {
+      if (response.ok) cache.put(request, response.clone());
       return response;
-    })),
+    }))),
   );
 });
