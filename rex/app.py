@@ -1070,10 +1070,10 @@ def create_app(
 
     @router.delete("/api/memories/{key}")
     def delete_memory(
-        key: str, confirm: bool = False, context: AuthContext = Depends(write_user)
+        key: str, confirm: bool = False, expected_version: str | None = None, context: AuthContext = Depends(write_user)
     ) -> Any:
         try:
-            deleted = store.delete_memory(context.user_id, key, clock(), confirm=confirm)
+            deleted = store.delete_memory(context.user_id, key, clock(), confirm=confirm, _expected_version=expected_version)
         except StoreError as exc:
             if "confirmation" not in str(exc):
                 raise
@@ -1087,7 +1087,7 @@ def create_app(
             )
         if not deleted:
             raise HTTPException(status_code=404, detail="memory not found")
-        return {"ok": True, "deleted": True, "mode": "local_mock", "live": False}
+        return {"ok": True, "deleted": True, "forgotten": True, "erasure": False, "mode": "local_mock", "live": False}
 
     @router.get("/api/people")
     def people(
@@ -1753,10 +1753,21 @@ def create_app(
         return {"ok": True, "cleared": store.clear_conversation(context.user_id, clock())}
 
     @router.get("/api/conversation/export")
-    def export_conversation(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+    def export_conversation(
+        include_context: bool = Query(default=False),
+        context: AuthContext = Depends(current_user),
+    ) -> dict[str, Any]:
+        items = store.list_conversation(context.user_id, 1000, clock())
+        if not include_context:
+            items = [{**item, "context": {}} for item in items]
+        store.record_event(
+            context.user_id, "conversation.exported",
+            {"count": len(items), "include_context": include_context}, clock(),
+        )
         return {
             "format": "rex-conversation-v1",
-            "items": store.list_conversation(context.user_id, 1000),
+            "warning": "يحتوي هذا الملف محادثة حرفية؛ احفظه كما تحفظ كلمة السر.",
+            "items": items,
             "data_only": True, "live": False,
         }
 

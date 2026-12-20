@@ -237,7 +237,7 @@ vm.runInThisContext(fs.readFileSync(process.argv[1], 'utf8'));
   if (!response || await response.text() !== 'cached shell') throw new Error('offline shell missing');
   let asset;
   listeners.fetch({
-    request: {method: 'GET', url: origin + '/styles.css?v=21', mode: 'same-origin'},
+    request: {method: 'GET', url: origin + '/styles.css?v=22', mode: 'same-origin'},
     respondWith: (promise) => { asset = promise; },
   });
   const assetResponse = await asset;
