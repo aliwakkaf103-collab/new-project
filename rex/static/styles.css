@@ -95,8 +95,10 @@ button:hover, .button:hover { transform: translateY(-1px); }
 .message { max-width: 92%; margin-bottom: 12px; padding: 10px 13px; border-radius: 13px; white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext; text-align: start; }
 .message.user { margin-inline-start: auto; color: #fff; background: var(--green); border-end-left-radius: 3px; }
 .message.assistant { margin-inline-end: auto; background: #fff; border: 1px solid var(--line); border-end-right-radius: 3px; }
-.inline-form { display: flex; gap: 8px; margin-top: 12px; }
-.inline-form input { min-width: 0; }
+.inline-form { display: flex; gap: 8px; margin-top: 12px; align-items: flex-end; }
+.inline-form input, .inline-form textarea { min-width: 0; }
+.inline-form textarea { flex: 1; max-height: 160px; overflow-y: auto; line-height: 1.5; }
+.inline-form button { flex-shrink: 0; }
 .hint { color: var(--muted); font-size: 0.875rem; margin: 10px 0 0; }
 .two-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .item-list { display: grid; gap: 9px; }
