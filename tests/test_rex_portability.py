@@ -75,14 +75,14 @@ def test_invalid_provenance_backup_is_rejected_before_replacing_existing_rows(tm
 
     unconfirmed = copy.deepcopy(backup)
     unconfirmed["personal_preferences"][0]["consent"] = False
-    with pytest.raises(StoreError, match="consent"):
+    with pytest.raises(StoreError, match="manifest mismatch"):
         target.restore_data(target_auth["id"], unconfirmed, NOW + 4)
     assert [row["name"] for row in target.list_people(target_auth["id"])] == ["محفوظ"]
     assert target.list_memories(target_auth["id"])[0]["memory_key"] == "keep"
 
     duplicate = copy.deepcopy(backup)
     duplicate["people"].append(copy.deepcopy(duplicate["people"][0]))
-    with pytest.raises(StoreError, match="duplicate"):
+    with pytest.raises(StoreError, match="manifest mismatch"):
         target.restore_data(target_auth["id"], duplicate, NOW + 4)
     assert [row["name"] for row in target.list_people(target_auth["id"])] == ["محفوظ"]
     assert target.list_memories(target_auth["id"])[0]["memory_key"] == "keep"
@@ -94,6 +94,7 @@ def test_older_backup_without_provenance_sections_remains_restorable(tmp_path):
     backup = store.export_data(auth["id"], now=NOW + 1)
     for section in ("people", "personal_preferences", "personal_promises"):
         backup.pop(section)
+    backup.pop("manifest", None)
     counts = store.restore_data(auth["id"], backup, NOW + 2)
     assert counts["memories"] == 0
     assert store.list_people(auth["id"]) == []

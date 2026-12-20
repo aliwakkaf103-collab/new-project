@@ -222,6 +222,7 @@ def test_missed_promise_backup_restore_and_legacy_backup(tmp_path):
 
     legacy = copy.deepcopy(backup)
     legacy.pop("missed_promise_states")
+    legacy.pop("manifest", None)
     legacy_target = Store(tmp_path / "missed-legacy-target.db")
     legacy_auth = make_user(legacy_target, "missed-legacy-target")
     legacy_counts = legacy_target.restore_data(legacy_auth["id"], legacy, NOW + 4)
@@ -231,7 +232,7 @@ def test_missed_promise_backup_restore_and_legacy_backup(tmp_path):
     invalid = copy.deepcopy(backup)
     invalid["missed_promise_states"][0]["acknowledged_at"] = NOW + 2
     invalid["missed_promise_states"][0]["updated_at"] = NOW + 3
-    with pytest.raises(StoreError, match="conflicting"):
+    with pytest.raises(StoreError, match="manifest mismatch"):
         target.restore_data(target_auth["id"], invalid, NOW + 5)
     assert len(target.export_missed_promise_states(target_auth["id"])) == 1
 
@@ -252,7 +253,7 @@ def test_v7_additive_migration_and_account_deletion_include_prompt_state(tmp_pat
     store.close()
 
     migrated = Store(path)
-    assert migrated.db.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert migrated.db.execute("PRAGMA user_version").fetchone()[0] == 8
     assert migrated.db.execute(
         "SELECT COUNT(*) FROM missed_promise_states"
     ).fetchone()[0] == 0
@@ -316,17 +317,17 @@ def test_store_and_backup_validation_reject_invalid_values(tmp_path):
 
     extra = copy.deepcopy(backup)
     extra["missed_promise_states"][0]["unexpected"] = True
-    with pytest.raises(StoreError, match="invalid"):
+    with pytest.raises(StoreError, match="manifest mismatch"):
         target.restore_data(target_auth["id"], extra, NOW + 3)
 
     bad_order = copy.deepcopy(backup)
     bad_order["missed_promise_states"][0]["created_at"] = NOW + 5
-    with pytest.raises(StoreError, match="timestamp ordering"):
+    with pytest.raises(StoreError, match="manifest mismatch"):
         target.restore_data(target_auth["id"], bad_order, NOW + 3)
 
     future_ack = copy.deepcopy(backup)
     future_ack["missed_promise_states"][0]["acknowledged_at"] = NOW + 100
-    with pytest.raises(StoreError, match="acknowledgement time"):
+    with pytest.raises(StoreError, match="manifest mismatch"):
         target.restore_data(target_auth["id"], future_ack, NOW + 3)
     assert target.export_missed_promise_states(target_auth["id"]) == []
 
@@ -419,7 +420,7 @@ def test_state_cap_is_enforced_at_and_above_backup_boundary(tmp_path):
         "acknowledged_at": NOW + 1, "snoozed_until": None,
         "created_at": NOW + 1, "updated_at": NOW + 1,
     })
-    with pytest.raises(StoreError, match="invalid backup sections"):
+    with pytest.raises(StoreError, match="manifest mismatch"):
         target.restore_data(target_auth["id"], overflow_backup, NOW + 5)
     assert len(target.export_missed_promise_states(target_auth["id"])) == MAX_MISSED_PROMISE_STATES
 

@@ -17,10 +17,11 @@ import sqlite3
 import threading
 import time
 import unicodedata
-from contextlib import nullcontext, suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Callable
 
+from .audit_guard import validate_audit_payload
 from .calendar import CalendarError, CalendarMixin
 from .documents import (
     DEFAULT_FILE_RETENTION_SECONDS,
@@ -89,11 +90,29 @@ MAX_TOOL_RESULT_BYTES = 100_000
 MAX_CONVERSATION_TURNS = 100
 MAX_CONVERSATION_HISTORY = 1000
 MAX_BRIEF_OUTBOX = 200
+# Every list section a backup must carry explicitly; a missing section
+# refuses the whole restore instead of silently wiping that domain.
+BACKUP_LIST_SECTIONS = (
+    "memories", "memory_history", "memory_derivatives", "tasks", "task_history",
+    "approvals", "long_tasks", "long_task_history", "notifications",
+    "missed_promise_states", "files", "goals", "goal_history",
+    "conversation_turns", "brief_outbox", "people", "personal_preferences",
+    "personal_promises", "calendar_events", "notification_type_preferences",
+    "personalization_proposals", "personalization_correction_patterns",
+)
+# Nullable single-object sections, also required to be present explicitly.
+BACKUP_OBJECT_SECTIONS = (
+    "notification_preferences", "conversation_preferences", "brief_schedule",
+)
 DEFAULT_BRIEF_INTERVAL = 1440
 
 
 class StoreError(ValueError):
     """A domain error that can be shown without exposing internals."""
+
+
+class NestedTransactionError(StoreError):
+    pass
 
 
 class ApprovalError(StoreError):
@@ -132,6 +151,60 @@ def canonical_json(value: Any) -> str:
 
 def sha256(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def backup_manifest(payload: dict[str, Any]) -> dict[str, Any]:
+    """Per-section counts + SHA-256 over canonical JSON; no owner identity."""
+    sections: dict[str, Any] = {}
+    total = 0
+    for name in BACKUP_LIST_SECTIONS:
+        items = payload[name]
+        sections[name] = {"count": len(items), "sha256": sha256(canonical_json(items))}
+        total += len(items)
+    for name in BACKUP_OBJECT_SECTIONS:
+        value = payload[name]
+        count = 0 if value is None else 1
+        sections[name] = {"count": count, "sha256": sha256(canonical_json(value))}
+        total += count
+    body = {"sections": sections, "total_count": total}
+    return {**body, "manifest_sha256": sha256(canonical_json(body))}
+
+
+def verify_backup_manifest(data: dict[str, Any]) -> dict[str, Any]:
+    """Fail closed before any mutation on a missing/tampered manifest."""
+    manifest = data.get("manifest")
+    if not isinstance(manifest, dict):
+        # Legacy pre-manifest backup: fill newer sections, but a bare
+        # {format,version} wipe and non-list sections still fail closed.
+        if not any(name in data for name in BACKUP_LIST_SECTIONS):
+            raise StoreError("backup manifest is required")
+        for name in BACKUP_LIST_SECTIONS:
+            data.setdefault(name, [])
+            if not isinstance(data[name], list):
+                raise StoreError("invalid backup sections")
+        for name in BACKUP_OBJECT_SECTIONS:
+            data.setdefault(name, None)
+            if data[name] is not None and not isinstance(data[name], dict):
+                raise StoreError("invalid backup sections")
+        return {**backup_manifest(data), "legacy": True}
+    expected_names = set(BACKUP_LIST_SECTIONS) | set(BACKUP_OBJECT_SECTIONS)
+    if any(name not in data for name in expected_names):
+        raise StoreError("backup section is missing")
+    sections = manifest.get("sections")
+    if not isinstance(sections, dict) or set(sections) != expected_names:
+        raise StoreError("backup manifest sections mismatch")
+    for name in BACKUP_LIST_SECTIONS:
+        if not isinstance(data[name], list):
+            raise StoreError("invalid backup sections")
+    for name in BACKUP_OBJECT_SECTIONS:
+        if data[name] is not None and not isinstance(data[name], dict):
+            raise StoreError("invalid backup sections")
+    recomputed = backup_manifest(data)
+    if not hmac.compare_digest(
+        str(manifest.get("manifest_sha256", "")), recomputed["manifest_sha256"]
+    ) or sections != recomputed["sections"] or manifest.get("total_count") != recomputed["total_count"]:
+        raise StoreError("backup manifest mismatch")
+    return recomputed
 
 
 def _password_record(password: str) -> str:
@@ -209,6 +282,19 @@ LEFT JOIN task_metadata ON task_metadata.task_id=tasks.id
 """
 
 
+def _split_sql(script: str) -> list[str]:
+    out, buf = [], ""
+    for line in script.splitlines(True):
+        buf += line
+        if sqlite3.complete_statement(buf):
+            if buf.strip():
+                out.append(buf)
+            buf = ""
+    if buf.strip():
+        out.append(buf)
+    return out
+
+
 class Store(
     ProvenanceMixin, ImportMixin, SecurityMixin, CalendarMixin, NotificationMixin,
     PersonalizationMixin, MissedPromiseMixin,
@@ -247,6 +333,7 @@ class Store(
             raise StoreError(str(exc)) from exc
         self.storage_encrypted = self.storage_key is not None
         self.lock = threading.RLock()
+        self._tx_depth = 0
         try:
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.execute("PRAGMA busy_timeout=5000")
@@ -263,12 +350,38 @@ class Store(
                 self.db.close()
             raise StoreError("unable to initialize SQLite database") from None
 
+    @contextmanager
+    def _tx(self, manage: bool = True):
+        if manage and (self._tx_depth > 0 or self.db.in_transaction):
+            raise NestedTransactionError("nested managed transaction")
+        if not manage:
+            yield
+            return
+        self.db.execute("BEGIN IMMEDIATE")
+        self._tx_depth += 1
+        try:
+            yield
+        except BaseException:
+            self.db.rollback()
+            raise
+        else:
+            self.db.commit()
+        finally:
+            self._tx_depth -= 1
+
     def _migrate(self) -> None:
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version > 7:
+        if version > 8:
             raise StoreError("unsupported database version")
-        with self.lock, self.db:
-            self.db.executescript(
+        with self.lock, self._tx():
+            fork = self.db.execute(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM audit GROUP BY user_id,prev_hash HAVING COUNT(*)>1)"
+            ).fetchone()[0] if self.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit'"
+            ).fetchone() else 0
+            if fork:
+                raise StoreError(f"audit chain fork detected: {fork} duplicate links")
+            for _stmt in _split_sql(
                 """
                 CREATE TABLE IF NOT EXISTS users(
                     id TEXT PRIMARY KEY,
@@ -382,7 +495,9 @@ class Store(
                     expires_at REAL NOT NULL,
                     status TEXT NOT NULL,
                     created_at REAL NOT NULL,
-                    used_at REAL
+                    used_at REAL,
+                    preview_json TEXT,
+                    dedupe_key TEXT
                 );
                 CREATE INDEX IF NOT EXISTS approvals_user ON approvals(user_id);
                 CREATE TABLE IF NOT EXISTS audit(
@@ -395,6 +510,7 @@ class Store(
                     created_at REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS audit_user ON audit(user_id, id);
+                CREATE UNIQUE INDEX IF NOT EXISTS audit_chain_unique ON audit(user_id, prev_hash);
                 CREATE TABLE IF NOT EXISTS files(
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -716,7 +832,11 @@ class Store(
                 CREATE INDEX IF NOT EXISTS missed_promise_states_user
                     ON missed_promise_states(user_id,occurrence_key);
                 """
-            )
+            ):
+                self.db.execute(_stmt)
+            if self.db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise StoreError("database integrity check failed")
+            self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS audit_chain_unique ON audit(user_id,prev_hash)")
             missed_promise_columns = {
                 row["name"]
                 for row in self.db.execute("PRAGMA table_info(missed_promise_states)").fetchall()
@@ -844,7 +964,20 @@ class Store(
                         hashlib.sha256(encoded).hexdigest(),
                     ),
                 )
-            self.db.execute("PRAGMA user_version=7")
+            approval_columns = {
+                row["name"]
+                for row in self.db.execute("PRAGMA table_info(approvals)").fetchall()
+            }
+            if "preview_json" not in approval_columns:
+                self.db.execute("ALTER TABLE approvals ADD COLUMN preview_json TEXT")
+            if "dedupe_key" not in approval_columns:
+                self.db.execute("ALTER TABLE approvals ADD COLUMN dedupe_key TEXT")
+            self.db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS approvals_live_dedupe "
+                "ON approvals(user_id,dedupe_key) "
+                "WHERE dedupe_key IS NOT NULL AND status IN ('pending','approved')"
+            )
+            self.db.execute("PRAGMA user_version=8")
 
     def close(self) -> None:
         with self.lock:
@@ -1007,7 +1140,7 @@ class Store(
             raise StoreError("invalid conversation preferences")
         if not isinstance(clear, bool):
             raise StoreError("invalid conversation preferences")
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             cleared = 0
             if clear:
@@ -1109,7 +1242,7 @@ class Store(
                 or expected_count < 1):
             raise StoreError("invalid conversation expected count")
         now = time.time() if now is None else now
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             if expected_count is not None:
                 current = int(self.db.execute(
@@ -1217,7 +1350,7 @@ class Store(
             raise StoreError("invalid memory fields")
         if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
             raise StoreError("invalid memory confidence")
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             before = self._memory_row_locked(user_id, key)
             prior = self._memory_snapshot(before) if before is not None else None
@@ -1528,7 +1661,7 @@ class Store(
         now = float(time.time() if now is None else now)
         # _manage_transaction=False lets an approval executor undo
         # inside the approval-consumption transaction.
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             candidate = self._goal_undo_candidate(user_id, goal_id)
             if candidate is None:
@@ -1610,7 +1743,7 @@ class Store(
         now = float(time.time() if now is None else now)
         # _manage_transaction=False lets an approval executor undo
         # inside the approval-consumption transaction.
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM memory_history WHERE id=? AND user_id=?", (history_id, user_id)
@@ -1764,7 +1897,7 @@ class Store(
         if decision not in {"keep", "invalidate"}:
             raise StoreError("invalid memory review decision")
         now = float(time.time() if now is None else now)
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             row = self.db.execute(
                 """SELECT * FROM memory_derivatives
@@ -1864,7 +1997,7 @@ class Store(
         # _manage_transaction=False lets an approval executor delete
         # inside its outer transaction, so a later failure rolls the
         # deletion back instead of this method committing early.
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             row = self._memory_row_locked(user_id, key)
             if row is None:
@@ -2061,7 +2194,7 @@ class Store(
         repeat, recurrence, timezone_name, anchor = self._recurrence_values(
             due_at, repeat_minutes, recurrence, timezone_name
         )
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             if idempotency_key:
                 existing_meta = self.db.execute(
@@ -2239,7 +2372,7 @@ class Store(
             title = title.strip()
         # _manage_transaction=False lets an approval-gated tool executor
         # keep approval consumption and the task change atomic.
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             current = self.db.execute(
                 _TASK_SELECT + " WHERE tasks.id=? AND tasks.user_id=?",
@@ -2418,7 +2551,7 @@ class Store(
         # _manage_transaction=False lets an approval executor delete
         # inside the approval transaction so both commit/roll back.
         now = float(time.time() if now is None else now)
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             if self.get_task(user_id, task_id) is None:
                 return False
@@ -2621,7 +2754,7 @@ class Store(
             raise StoreError("quiet start and end must be provided together")
         if enabled and (start is None or end is None or start == end):
             raise StoreError("enabled quiet hours need two different times")
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             self.db.execute(
                 """
@@ -3155,7 +3288,7 @@ class Store(
         now = float(time.time() if now is None else now)
         # _manage_transaction=False lets an approval executor complete
         # one occurrence inside the approval-consumption transaction.
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             task, occurrence = self._task_occurrence(user_id, task_id, occurrence_key)
             if occurrence["status"] in {"completed", "cancelled"}:
@@ -3296,7 +3429,7 @@ class Store(
         due_at = float(due_at)
         # _manage_transaction=False lets an approval executor move one
         # occurrence inside the approval-consumption transaction.
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             task, occurrence = self._task_occurrence(user_id, task_id, occurrence_key)
             if occurrence["status"] not in {"pending", "fired"}:
@@ -3466,7 +3599,7 @@ class Store(
         now = float(time.time() if now is None else now)
         # _manage_transaction=False lets an approval executor cancel
         # one occurrence inside the approval-consumption transaction.
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             task, occurrence = self._task_occurrence(user_id, task_id, occurrence_key)
             if occurrence["status"] in {"completed", "cancelled"}:
@@ -3672,7 +3805,7 @@ class Store(
         now = float(time.time() if now is None else now)
         # _manage_transaction=False lets an approval executor undo
         # inside the approval-consumption transaction.
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             history = self.db.execute(
                 """
@@ -3826,7 +3959,7 @@ class Store(
         if isinstance(minutes, bool) or minutes not in SNOOZE_OPTIONS:
             raise NotificationError("choose a bounded snooze option", "invalid_snooze")
         new_due = now + minutes * 60
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM notifications WHERE id=? AND user_id=?",
@@ -3882,7 +4015,7 @@ class Store(
         # fail closed. _manage_transaction=False keeps an approval
         # executor atomic with the approval consumption.
         now = time.time() if now is None else float(now)
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM notifications WHERE id=? AND user_id=?",
@@ -3936,7 +4069,7 @@ class Store(
     ) -> dict[str, Any]:
         # Same approval-atomicity discipline as snooze_notification.
         now = time.time() if now is None else float(now)
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM notifications WHERE id=? AND user_id=?",
@@ -3990,7 +4123,7 @@ class Store(
         # rows fail closed. _manage_transaction=False keeps an
         # approval executor atomic with the approval consumption.
         now = time.time() if now is None else float(now)
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM notifications WHERE id=? AND user_id=?",
@@ -4063,7 +4196,7 @@ class Store(
             raise NotificationError(
                 "invalid notification expected count", "invalid_count")
         now = time.time() if now is None else float(now)
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             rows = self.db.execute(
                 "SELECT id,original_due_at,due_at FROM notifications "
@@ -4121,7 +4254,7 @@ class Store(
         task_id = _new_id()
         # _manage_transaction=False lets an approval executor create
         # the long task inside the approval-consumption transaction.
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             self.db.execute(
                 """
@@ -4240,7 +4373,7 @@ class Store(
         # _manage_transaction=False lets an approval executor change the
         # status inside the approval-consumption transaction, so the
         # card and the change commit or roll back together.
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
@@ -4301,7 +4434,7 @@ class Store(
                 or len(step.strip()) > 200:
             raise LongTaskError("invalid long-task step")
         text = step.strip()
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
@@ -4417,7 +4550,7 @@ class Store(
                 or len(new_title.strip()) > 200:
             raise LongTaskError("invalid long-task title")
         title = new_title.strip()
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
@@ -4471,7 +4604,7 @@ class Store(
                 or len(step.strip()) > 200:
             raise LongTaskError("invalid long-task step")
         text = step.strip()
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM long_tasks WHERE id=? AND user_id=?",
@@ -4605,7 +4738,7 @@ class Store(
         now = float(time.time() if now is None else now)
         # _manage_transaction=False lets an approval executor undo
         # inside the approval-consumption transaction.
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             candidate = self._long_task_undo_candidate(user_id, task_id)
             if candidate is None:
@@ -4659,7 +4792,7 @@ class Store(
         # row (no FK to long_tasks) is kept as the deletion record,
         # mirroring delete_task/delete_goal. Not undoable.
         now = float(time.time() if now is None else now)
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             before = self.get_long_task(user_id, task_id)
             if before is None:
@@ -4741,7 +4874,7 @@ class Store(
         if tool not in LONG_TASK_ATTACH_TOOLS:
             raise LongTaskError("attach_not_allowed", "attach_not_allowed")
         tool, arguments = normalize_tool_call(tool, arguments, now)
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM long_tasks WHERE id=? AND user_id=?", (task_id, user_id)
@@ -4949,32 +5082,108 @@ class Store(
                 raise
 
     # ---- approvals and tamper-evident audit --------------------------------
-    def create_approval(
-        self, user_id: str, action: str, payload: dict[str, Any], now: float | None = None
-    ) -> dict[str, Any]:
-        now = time.time() if now is None else now
-        approval_id = _new_id()
-        payload_text = canonical_json(payload)
-        payload_hash = sha256(payload_text)
-        with self.lock, self.db:
-            self.db.execute(
-                """
-                INSERT INTO approvals(
-                    id,user_id,action,payload,payload_hash,expires_at,status,created_at
-                ) VALUES(?,?,?,?,?,?, 'pending',?)
-                """,
-                (approval_id, user_id, action, payload_text, payload_hash, now + APPROVAL_TTL, now),
-            )
-            self._audit_locked(user_id, "approval.created", {"approval_id": approval_id}, now)
-            row = self.db.execute(
-                "SELECT * FROM approvals WHERE id=? AND user_id=?", (approval_id, user_id)
-            ).fetchone()
-        return self._approval_dict(row)
+    @staticmethod
+    def _approval_fingerprint(user_id, action, expires_at, payload):
+        return "v2:" + sha256(canonical_json({
+            "v": 2, "user_id": user_id, "action": action,
+            "expires_at": float(expires_at), "payload": payload}))
 
     @staticmethod
-    def _approval_dict(row: sqlite3.Row) -> dict[str, Any]:
+    def build_approval_preview(action, payload, review=None):
+        tool = payload.get("tool") if isinstance(payload, dict) else None
+        arguments = payload.get("arguments") if isinstance(payload, dict) else None
+        if not isinstance(arguments, dict):
+            arguments = payload if isinstance(payload, dict) else {}
+        label = next((str(arguments[k]) for k in
+                      ("title", "name", "key", "memory_key", "id", "task_id", "goal_id")
+                      if arguments.get(k) not in (None, "")), str(tool or action))
+        return {
+            "title": str(tool or action), "tool": tool, "action": action,
+            "target": {"kind": str(tool or action), "label": label[:200]},
+            "arguments": [{"key": str(k), "label": str(k),
+                           "value": v if isinstance(v, (str, int, float, bool)) or v is None
+                           else canonical_json(v)} for k, v in arguments.items()],
+            "review_outcome": review or {"decision": "needs_approval", "findings": [], "veto": False},
+            "effect": "لن يُنفذ أي تغيير قبل موافقتك الصريحة على هذه البطاقة.",
+        }
+
+    def create_approval(
+        self, user_id: str, action: str, payload: dict[str, Any],
+        now: float | None = None, preview: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        now = time.time() if now is None else now
+        expires_at = now + APPROVAL_TTL
+        payload_text = canonical_json(payload)
+        payload_hash = self._approval_fingerprint(user_id, action, expires_at, payload)
+        dedupe_key = sha256(canonical_json(
+            {"user_id": user_id, "action": action, "payload": payload}))
+        preview_text = canonical_json(preview or self.build_approval_preview(action, payload))
+        with self.lock:
+            own_txn = not self.db.in_transaction
+            if own_txn:
+                self.db.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self.db.execute(
+                    "SELECT * FROM approvals WHERE user_id=? AND dedupe_key=? "
+                    "AND status IN ('pending','approved') AND expires_at>?",
+                    (user_id, dedupe_key, now)).fetchone()
+                if existing is not None:
+                    self._audit_locked(user_id, "approval.deduped",
+                                       {"approval_id": existing["id"]}, now)
+                    if own_txn:
+                        self.db.commit()
+                    result = self._approval_dict(existing, now)
+                    result.update({"created": False, "deduped": True})
+                    return result
+                approval_id = _new_id()
+                self.db.execute(
+                    "INSERT INTO approvals(id,user_id,action,payload,payload_hash,"
+                    "expires_at,status,created_at,preview_json,dedupe_key) "
+                    "VALUES(?,?,?,?,?,?, 'pending',?,?,?)",
+                    (approval_id, user_id, action, payload_text, payload_hash,
+                     expires_at, now, preview_text, dedupe_key))
+                self._audit_locked(user_id, "approval.created",
+                                   {"approval_id": approval_id}, now)
+                row = self.db.execute(
+                    "SELECT * FROM approvals WHERE id=? AND user_id=?",
+                    (approval_id, user_id)).fetchone()
+                if own_txn:
+                    self.db.commit()
+            except sqlite3.IntegrityError:
+                if own_txn:
+                    self.db.rollback()
+                row = self.db.execute(
+                    "SELECT * FROM approvals WHERE user_id=? AND dedupe_key=? "
+                    "AND status IN ('pending','approved') AND expires_at>?",
+                    (user_id, dedupe_key, now)).fetchone()
+                if row is None:
+                    raise
+                result = self._approval_dict(row, now)
+                result.update({"created": False, "deduped": True})
+                return result
+            except Exception:
+                if own_txn and self.db.in_transaction:
+                    self.db.rollback()
+                raise
+        result = self._approval_dict(row, now)
+        result.update({"created": True, "deduped": False})
+        return result
+
+    @staticmethod
+    def _approval_dict(row: sqlite3.Row, now: float | None = None) -> dict[str, Any]:
         result = dict(row)
         result["payload"] = json.loads(result["payload"])
+        preview_json = result.pop("preview_json", None)
+        result.pop("dedupe_key", None)
+        try:
+            result["preview"] = json.loads(preview_json) if preview_json else None
+        except (TypeError, ValueError):
+            result["preview"] = None
+        now = time.time() if now is None else now
+        result["effective_status"] = (
+            "expired" if result["status"] in {"pending", "approved"}
+            and result["expires_at"] <= now else result["status"])
+        result["expires_in_seconds"] = max(0, int(result["expires_at"] - now))
         return result
 
     def get_approval(self, user_id: str, approval_id: str) -> dict[str, Any] | None:
@@ -5003,9 +5212,11 @@ class Store(
                 raise ApprovalError("approval is not pending", "invalid_state")
             if row["expires_at"] <= now:
                 raise ApprovalError("approval expired", "expired")
-            self.db.execute(
-                "UPDATE approvals SET status='approved' WHERE id=? AND user_id=?", (approval_id, user_id)
-            )
+            updated_cur = self.db.execute(
+                "UPDATE approvals SET status='approved' WHERE id=? AND user_id=? "
+                "AND status='pending' AND expires_at>?", (approval_id, user_id, now))
+            if updated_cur.rowcount != 1:
+                raise ApprovalError("approval changed; refresh and retry", "invalid_state")
             self._audit_locked(user_id, "approval.approved", {"approval_id": approval_id}, now)
             updated = self.db.execute(
                 "SELECT * FROM approvals WHERE id=? AND user_id=?", (approval_id, user_id)
@@ -5029,7 +5240,7 @@ class Store(
         different card inside its own approval transaction.
         """
         now = time.time() if now is None else now
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             row = self.db.execute(
                 "SELECT * FROM approvals WHERE id=? AND user_id=?", (approval_id, user_id)
@@ -5039,12 +5250,13 @@ class Store(
             if row["status"] not in {"pending", "approved"}:
                 raise ApprovalError(
                     "approval is not pending or approved", "invalid_state")
-            if row["expires_at"] <= now:
-                raise ApprovalError("approval expired", "expired")
-            self.db.execute(
-                "UPDATE approvals SET status='rejected' WHERE id=? AND user_id=?",
+            rejected_cur = self.db.execute(
+                "UPDATE approvals SET status='rejected' WHERE id=? AND user_id=? "
+                "AND status IN ('pending','approved')",
                 (approval_id, user_id),
             )
+            if rejected_cur.rowcount != 1:
+                raise ApprovalError("approval changed; refresh and retry", "invalid_state")
             self._audit_locked(user_id, "approval.rejected", {"approval_id": approval_id}, now)
             updated = self.db.execute(
                 "SELECT * FROM approvals WHERE id=? AND user_id=?", (approval_id, user_id)
@@ -5086,7 +5298,10 @@ class Store(
                     )
                     self.db.commit()
                     raise ApprovalError("approval expired", "expired")
-                if not hmac.compare_digest(row["payload_hash"], payload_hash):
+                expected_hash = (
+                    self._approval_fingerprint(user_id, row["action"], row["expires_at"], payload)
+                    if str(row["payload_hash"]).startswith("v2:") else payload_hash)
+                if not hmac.compare_digest(row["payload_hash"], expected_hash):
                     self.db.execute(
                         "UPDATE approvals SET status='invalidated' WHERE id=? AND user_id=?",
                         (approval_id, user_id),
@@ -5165,6 +5380,9 @@ class Store(
                 raise
 
     def _audit_locked(self, user_id: str, event: str, data: dict[str, Any], now: float) -> None:
+        if not self.db.in_transaction:
+            raise StoreError("audit append outside transaction")
+        validate_audit_payload(event, data)
         # SQLite REAL returns floats; normalize before hashing so verification is
         # stable across save/reload and across integer-valued test clocks.
         now = float(now)
@@ -5194,13 +5412,15 @@ class Store(
     def record_event(self, user_id: str, event: str, data: dict[str, Any], now: float | None = None) -> None:
         """Append metadata-only audit evidence without exposing user content."""
         now = time.time() if now is None else now
-        with self.lock, self.db:
+        with self.lock, self._tx():
             self._audit_locked(user_id, event, data, now)
 
-    def list_audit(self, user_id: str) -> list[dict[str, Any]]:
+    def list_audit(self, user_id: str, cursor: int = 0, limit: int = 200) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 200))
         with self.lock:
             rows = self.db.execute(
-                "SELECT * FROM audit WHERE user_id=? ORDER BY id", (user_id,)
+                "SELECT * FROM audit WHERE user_id=? AND id>? ORDER BY id LIMIT ?",
+                (user_id, int(cursor), limit),
             ).fetchall()
         result = []
         for row in rows:
@@ -5209,28 +5429,39 @@ class Store(
             result.append(item)
         return result
 
-    def verify_audit(self, user_id: str) -> bool:
-        with self.lock:
-            rows = self.db.execute(
-                "SELECT * FROM audit WHERE user_id=? ORDER BY id", (user_id,)
-            ).fetchall()
+    def verify_audit_status(self, user_id: str) -> str:
+        """empty|unanchored|broken_link|broken_hash; never call empty verified.
+
+        Tail truncation/rewrite need the external HMAC anchor (separate
+        decision); without it a sound chain is honestly ``unanchored``.
+        """
         previous = "0" * 64
-        for row in rows:
-            if row["prev_hash"] != previous:
-                return False
-            material = canonical_json(
-                {
-                    "user_id": row["user_id"],
-                    "event": row["event"],
-                    "data": json.loads(row["data"]),
-                    "prev_hash": row["prev_hash"],
-                    "created_at": row["created_at"],
-                }
+        seen = False
+        with self.lock:
+            cur = self.db.execute(
+                "SELECT * FROM audit WHERE user_id=? ORDER BY id", (user_id,)
             )
-            if not hmac.compare_digest(row["hash"], sha256(material)):
-                return False
-            previous = row["hash"]
-        return True
+            while True:
+                rows = cur.fetchmany(500)
+                if not rows:
+                    break
+                for row in rows:
+                    seen = True
+                    if row["prev_hash"] != previous:
+                        return "broken_link"
+                    material = canonical_json({
+                        "user_id": row["user_id"], "event": row["event"],
+                        "data": json.loads(row["data"]),
+                        "prev_hash": row["prev_hash"],
+                        "created_at": row["created_at"],
+                    })
+                    if not hmac.compare_digest(row["hash"], sha256(material)):
+                        return "broken_hash"
+                    previous = row["hash"]
+        return "unanchored" if seen else "empty"
+
+    def verify_audit(self, user_id: str) -> bool:
+        return self.verify_audit_status(user_id) == "unanchored"
 
     # ---- personal goals -----------------------------------------------------
     @staticmethod
@@ -5292,7 +5523,7 @@ class Store(
         now = time.time() if now is None else now
         values = self._goal_values(title, description, target_at, "active", 0, None)
         goal_id = _new_id()
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             goal_count = self.db.execute(
                 "SELECT COUNT(*) FROM goals WHERE user_id=?", (user_id,)
@@ -5372,7 +5603,7 @@ class Store(
         elif status == "active":
             completed_at = None
         values = self._goal_values(title, description, target_at, status, progress, completed_at)
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             self.db.execute(
                 """
@@ -5415,7 +5646,7 @@ class Store(
         # _manage_transaction=False lets an approval executor delete
         # inside the approval transaction so both commit/roll back.
         now = time.time() if now is None else now
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             before = self.get_goal(user_id, goal_id)
             cur = self.db.execute("DELETE FROM goals WHERE id=? AND user_id=?", (goal_id, user_id))
@@ -5466,7 +5697,7 @@ class Store(
         if isinstance(next_at, bool) or not isinstance(next_at, (int, float)) or not math.isfinite(next_at):
             raise StoreError("invalid brief schedule time")
         next_at = float(next_at)
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             self.db.execute(
                 """
@@ -5528,7 +5759,7 @@ class Store(
                 or expected_count < 1):
             raise StoreError("invalid brief outbox expected count")
         now = time.time() if now is None else now
-        transaction = self.db if _manage_transaction else nullcontext()
+        transaction = self._tx(_manage_transaction)
         with self.lock, transaction:
             if expected_count is not None:
                 current = int(self.db.execute(
@@ -6227,6 +6458,17 @@ class Store(
             raise StoreError(str(exc)) from exc
         return self.restore_data(user_id, plaintext, now)
 
+    def preview_restore_encrypted_data(
+        self, user_id: str, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        if self.storage_key is None:
+            raise StoreError("storage key is not configured")
+        try:
+            plaintext = decrypt_backup(data, self.storage_key)
+        except StorageError as exc:
+            raise StoreError(str(exc)) from exc
+        return self.preview_restore_data(user_id, plaintext)
+
     # ---- open-format backup and restore ------------------------------------
     def export_data(self, user_id: str, now: float | None = None) -> dict[str, Any]:
         now = time.time() if now is None else now
@@ -6495,7 +6737,7 @@ class Store(
             missed_promise_states = self.export_missed_promise_states(user_id)
         except MissedPromiseError as exc:
             raise StoreError(str(exc)) from exc
-        return {
+        payload = {
             "format": "rex-v1-backup",
             "version": 1,
             "exported_at": now,
@@ -6544,6 +6786,33 @@ class Store(
             **calendar,
             **notification_controls,
         }
+        payload["manifest"] = backup_manifest(payload)
+        return payload
+
+    def preview_restore_data(
+        self, user_id: str, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Counts-only loss preview; verifies the manifest, mutates nothing."""
+        if self.user(user_id) is None:
+            raise StoreError("user not found")
+        if not isinstance(data, dict) or data.get("format") != "rex-v1-backup" or data.get("version") != 1:
+            raise StoreError("invalid backup format")
+        manifest = verify_backup_manifest(data)
+        current = self.export_data(user_id)
+        return {
+            "manifest_verified": True,
+            "sections": {
+                name: {
+                    "current": current["manifest"]["sections"][name]["count"],
+                    "backup": entry["count"],
+                }
+                for name, entry in manifest["sections"].items()
+            },
+            "approvals_to_invalidate": sum(
+                1 for item in data["approvals"]
+                if isinstance(item, dict) and item.get("status") in {"pending", "approved"}
+            ),
+        }
 
     def restore_data(self, user_id: str, data: dict[str, Any], now: float | None = None) -> dict[str, int]:
         """Replace only the current user's domain rows from a validated export."""
@@ -6552,17 +6821,8 @@ class Store(
             raise StoreError("user not found")
         if not isinstance(data, dict) or data.get("format") != "rex-v1-backup" or data.get("version") != 1:
             raise StoreError("invalid backup format")
-        sections = {
-            name: data.get(name, [])
-            for name in (
-                "memories", "memory_history", "memory_derivatives", "tasks", "task_history",
-                "approvals", "long_tasks", "long_task_history", "notifications", "missed_promise_states",
-                "files", "goals", "goal_history", "conversation_turns", "brief_outbox", "people",
-                "personal_preferences", "personal_promises", "calendar_events",
-                "notification_type_preferences", "personalization_proposals",
-                "personalization_correction_patterns"
-            )
-        }
+        verify_backup_manifest(data)
+        sections = {name: data[name] for name in BACKUP_LIST_SECTIONS}
         if any(not isinstance(items, list) for items in sections.values()):
             raise StoreError("invalid backup sections")
         if (
@@ -6661,6 +6921,18 @@ class Store(
         exported_task_ids = [item["id"] for item in tasks if item["id"]]
         if len(exported_task_ids) != len(set(exported_task_ids)):
             raise StoreError("duplicate task id in backup")
+        # Fail closed on references the backup itself cannot resolve: a raw
+        # foreign ID must never reach an occurrence/history insert.
+        # Notifications only: they drive an occurrence insert, so a foreign
+        # task_id there is a cross-owner write. History rows for deleted
+        # tasks/goals/long tasks legitimately outlive their parent row in
+        # an honest export, so refusing those would break own backups.
+        task_ids = set(exported_task_ids)
+        unresolved = sum(
+            1 for item in notifications if item["task_id"] not in task_ids
+        )
+        if unresolved:
+            raise StoreError(f"unresolved backup reference: {unresolved}")
         with self.lock, self.db:
             self.db.execute("DELETE FROM notification_type_preferences WHERE user_id=?", (user_id,))
             self.db.execute("DELETE FROM calendar_events WHERE user_id=?", (user_id,))
@@ -6825,8 +7097,10 @@ class Store(
                         item["action"],
                         payload_text,
                         sha256(payload_text),
-                        item["expires_at"],
-                        item["status"],
+                        min(item["expires_at"], now),
+                        "invalidated"
+                        if item["status"] in {"pending", "approved"}
+                        else item["status"],
                         item["created_at"],
                         item["used_at"],
                     ),
@@ -7930,8 +8204,13 @@ class Store(
         if status not in {"pending", "approved", "used", "expired", "invalidated", "rejected"}:
             raise StoreError("invalid approval status")
         payload_hash = sha256(canonical_json(item["payload"]))
-        if item.get("payload_hash") not in (None, payload_hash):
+        given = item.get("payload_hash")
+        if given not in (None, payload_hash) and not (
+            isinstance(given, str) and given.startswith("v2:")
+        ):
             raise StoreError("approval payload hash mismatch")
+        if isinstance(given, str) and given.startswith("v2:"):
+            payload_hash = given
         return {
             "action": cls._text(item, "action", 120),
             "payload": item["payload"],

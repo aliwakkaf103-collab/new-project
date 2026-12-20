@@ -61,6 +61,9 @@ function invalidateUiSession() {
   state.conversationRendered = false;
   state.chatSending = false;
   $("#chat-log").replaceChildren();
+  // A pasted backup is the previous user's full plaintext: it must not
+  // survive sign-out/account switch in the DOM for the next account.
+  $("#restore-form")?.reset();
   const input = $("#chat-input");
   input.value = "";
   input.style.height = "auto";
@@ -119,7 +122,7 @@ function showDashboard(data) {
   const encrypted = data.backup_encrypted === true;
   $("#backup-mode-tag").textContent = encrypted ? "AES-256-GCM" : "open JSON";
   $("#backup-mode-hint").textContent = encrypted
-    ? "التصدير مشفر AES-256-GCM بمفتاح البيئة فقط؛ لا يدخل المفتاح إلى المتصفح. يمكن استعادة النسخ المشفرة أو القديمة بعد التأكيد."
+    ? "التصدير مشفر AES-256-GCM بمفتاح البيئة فقط؛ لا يدخل المفتاح إلى المتصفح. الاستعادة تقبل النسخ المشفرة فقط بعد التأكيد، والنسخة الملصقة فيها بياناتك كاملة فلا تتركها على جهاز مشترك."
     : "التصدير الحالي JSON مفتوح للتوافق. لتفعيل التشفير عند الراحة اضبط REX_STORAGE_KEY بمفتاح عالي العشوائية؛ لا تضع المفتاح في المستودع.";
 }
 
@@ -461,31 +464,49 @@ async function loadApprovals() {
   if (!data.items.length) return emptyList(list, "لا توجد بطاقات موافقة.");
   list.replaceChildren(...data.items.map((row) => {
     const card = element("div", "item");
-    const top = element("div", "item-top");
-    top.append(element("span", "item-title", row.action));
+    const preview = row.preview || {};
+    const effective = row.effective_status || row.status;
+    card.append(element("div", "item-title", preview.title || row.action));
+    if (preview.effect) card.append(element("p", "", preview.effect));
+    if (preview.target?.label) card.append(element("div", "item-meta", `الهدف: ${preview.target.label}`));
+    (preview.arguments || []).forEach((arg) => {
+      card.append(element("div", "item-meta", `${arg.label}: ${String(arg.value ?? "")}`));
+    });
+    const findings = preview.review_outcome?.findings || [];
+    card.append(element("div", "item-meta",
+      `نتيجة المراجعة: ${preview.review_outcome?.decision || "needs_approval"}${findings.length ? " · " + findings.join(" · ") : ""}`));
+    const mins = Math.ceil((row.expires_in_seconds || 0) / 60);
+    card.append(element("div", "item-meta",
+      `الحالة: ${effective} · تنتهي خلال ${mins} دقيقة (${formatDate(row.expires_at)})`));
+    const details = element("details");
+    details.append(element("summary", "", "الحمولة الدقيقة"));
+    details.append(element("pre", "", JSON.stringify(row.payload, null, 2)));
+    card.append(details);
+    card.append(element("div", "item-meta", `بصمة الحمولة: ${row.payload_hash.slice(0, 16)}…`));
     const actions = element("div", "item-actions");
-    if (row.status === "pending") {
+    if (effective === "pending") {
       actions.append(actionButton("موافقة", async () => {
         await api(`/api/approvals/${encodeURIComponent(row.id)}/approve`, { method: "POST", body: {} });
-        await loadApprovals();
-        await loadAudit();
+        await loadApprovals(); await loadAudit();
         toast("تمت الموافقة؛ التحقق من الحمولة عند التنفيذ");
       }, "secondary"));
     }
-    if (row.status === "approved") {
+    if (effective === "approved") {
       actions.append(actionButton("تنفيذ محاكاة", async () => {
         const result = await api(`/api/approvals/${encodeURIComponent(row.id)}/execute`, {
           method: "POST", body: { payload: row.payload },
         });
         toast(result.simulation ? "اكتمل التنفيذ المحاكي فقط" : "تم التنفيذ");
-        await loadApprovals();
-        await loadAudit();
+        await loadApprovals(); await loadAudit();
       }, "primary"));
     }
-    top.append(actions);
-    card.append(top);
-    card.append(element("div", "item-meta", `الحالة: ${row.status} · تنتهي: ${formatDate(row.expires_at)}`));
-    card.append(element("div", "item-meta", `بصمة الحمولة: ${row.payload_hash.slice(0, 16)}…`));
+    if (["pending", "approved", "expired"].includes(effective) && row.status !== "rejected") {
+      actions.append(actionButton("رفض", async () => {
+        await api(`/api/approvals/${encodeURIComponent(row.id)}/reject`, { method: "POST", body: {} });
+        await loadApprovals(); await loadAudit(); toast("تم الرفض");
+      }, "text-button"));
+    }
+    card.append(actions);
     return card;
   }));
 }
@@ -1166,8 +1187,10 @@ function bindForms() {
     let data;
     try { data = JSON.parse(values.data); } catch { return toast("نسخة الاحتياطي JSON غير صحيحة", true); }
     if (!values.confirm) return toast("يلزم تأكيد الاستبدال", true);
+    const session = state.sessionVersion;
     try {
       await api("/api/restore", { method: "POST", body: { data, confirm: true } });
+      if (session !== state.sessionVersion) return;
       form.reset();
       await loadAll();
       toast("تمت استعادة البيانات لهذا المستخدم فقط");
