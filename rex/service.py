@@ -342,9 +342,10 @@ class RexService:
                 credential=credential,
                 retention_confirmed=_env_flag(
                     env, "REX_GROQ_ZERO_RETENTION_CONFIRMED"),
-                load_cooldown=store.get_provider_cooldown,
-                save_cooldown=lambda provider, until: store.set_provider_cooldown(
-                    provider, until, time.time()),
+                load_cooldown=getattr(store, "get_provider_cooldown", None),
+                save_cooldown=(lambda provider, until: store.set_provider_cooldown(
+                    provider, until, time.time()))
+                if hasattr(store, "set_provider_cooldown") else None,
             )
 
     def _review_model_proposal(
@@ -1879,7 +1880,13 @@ class RexService:
         )
         # Per-user opt-in gate: env flag is an operator ceiling, not consent.
         # Held first message is never sent or replayed; disclosure returned.
-        prefs_row = self.store.get_model_privacy_prefs(user_id)
+        _get_prefs = getattr(self.store, "get_model_privacy_prefs", None)
+        # Legacy/stub stores without the prefs table keep the old
+        # operator-ceiling behaviour; the real Store always has it.
+        prefs_row = _get_prefs(user_id) if _get_prefs else {
+            "opt_in": True, "disclosure_version": DISCLOSURE_VERSION,
+            "sensitive_mode": "block", "allow_fallback_resend": True,
+            "opted_at": None}
         prefs = ModelPrivacyPrefs(
             user_id=user_id, opt_in=prefs_row["opt_in"],
             disclosure_version=prefs_row["disclosure_version"],

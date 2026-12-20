@@ -411,8 +411,13 @@ class RexModelBrain:
             except ZeroSpendViolation:
                 return _degrade("zero_spend_blocked")
             try:
-                assert_privacy(privacy, provider, self.retention_confirmed,
-                               caller_opt_in_private)
+                assert_privacy(
+                    privacy, provider, self.retention_confirmed,
+                    caller_opt_in_private,
+                    # Explicit PUBLIC classification by the caller is the
+                    # justification; service chat always uses PRIVATE.
+                    public_justification="caller_classified_public"
+                    if privacy is PrivacyClass.PUBLIC else "")
             except PrivacyViolation:
                 return _degrade("privacy_blocked")
             stored_until = 0.0

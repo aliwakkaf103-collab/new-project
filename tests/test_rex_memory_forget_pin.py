@@ -7,7 +7,7 @@ NOW = 1_800_000_000.0
 
 def make():
     s = Store(":memory:")
-    s.db.execute("INSERT INTO users(id,name,password_hash,created_at) VALUES('u1','x','x',?)", (NOW,))
+    s.db.execute("INSERT INTO users(id,name,password,created_at) VALUES('u1','x','x',?)", (NOW,))
     s.db.commit()
     s.save_memory("u1", "المشروب", "شاي", now=NOW)
     return s

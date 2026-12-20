@@ -32,6 +32,7 @@ OWNER_COUNT_QUERIES = {
     "long_task_tools": "SELECT COUNT(*) FROM long_task_tools WHERE user_id=?",
     "long_tasks": "SELECT COUNT(*) FROM long_tasks WHERE user_id=?",
     "memories": "SELECT COUNT(*) FROM memories WHERE user_id=?",
+    "model_privacy_prefs": "SELECT COUNT(*) FROM model_privacy_prefs WHERE user_id=?",
     "memory_derivatives": "SELECT COUNT(*) FROM memory_derivatives WHERE user_id=?",
     "memory_history": "SELECT COUNT(*) FROM memory_history WHERE user_id=?",
     "memory_metadata": "SELECT COUNT(*) FROM memory_metadata WHERE user_id=?",

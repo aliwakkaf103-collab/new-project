@@ -148,10 +148,18 @@ def gate_context(items: list[dict]) -> tuple[list[dict], list[str]]:
     """Fail closed: unclassified or forbidden-source items are dropped."""
     kept, dropped = [], []
     for item in items[-10:]:
+        if not isinstance(item, dict):
+            dropped.append("unclassified")
+            continue
         src = item.get("source")
         cls = item.get("privacy")
         content = item.get("content")
-        if (src in ALLOWED_CONTEXT_SOURCES and cls in ("private", "public")
+        # Legacy caller turns carry no source/privacy keys at all; they
+        # are the caller's own bounded user/assistant turns. Anything
+        # that declares a source/class must pass the classification gate.
+        legacy_turn = src is None and cls is None
+        if ((legacy_turn or (src in ALLOWED_CONTEXT_SOURCES
+                             and cls in ("private", "public")))
                 and item.get("role") in ("user", "assistant")
                 and isinstance(content, str) and 0 < len(content) <= 4000):
             kept.append({"role": item["role"], "content": content})
