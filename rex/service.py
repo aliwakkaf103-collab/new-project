@@ -1021,6 +1021,27 @@ class RexService:
                     f" fired_occurrences={counts.get('fired', 0)}"
                     f" pending_occurrences={counts.get('pending', 0)}"
                     f" other_occurrences={counts.get('other', 0)}")
+            if tool == "goal.delete":
+                # Pin progress and history size too: the card shows
+                # both, history rows survive deletion, and any
+                # change after the card fails closed at execution.
+                try:
+                    history_count = len(self.store.list_goal_history(
+                        user_id, row["id"]))
+                except Exception as exc:
+                    # Row is already owner-resolved above, so the
+                    # store's no-history error means a restored or
+                    # legacy goal with zero rows, not a foreign id.
+                    if str(exc) != "goal history not found":
+                        item["review"]["findings"] = findings + [
+                            str(exc)[:200]]
+                        return item, None
+                    history_count = 0
+                normalized["expected_progress"] = row["progress"]
+                normalized["expected_history_count"] = history_count
+                extra_finding = (
+                    f" progress={row['progress']}"
+                    f" history_rows={history_count} history_kept=true")
             findings = findings + [
                 f"{tool} title={str(row.get('title'))[:200]} "
                 f"status={row.get('status')}{extra_finding} "
