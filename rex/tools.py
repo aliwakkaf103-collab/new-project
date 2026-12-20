@@ -486,7 +486,7 @@ TOOL_DEFINITIONS = {
     },
     "task.delete": {
         "title": "حذف مهمة محلية نهائيًا", "kind": "write",
-        "description": "حذف مهمة مملوكة واحدة نهائيًا بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت العنوان والحالة قبل البطاقة، فإذا تغيّرت المهمة بعدها يفشل مغلقًا، والحذف لا يُسترجع بالتراجع.",
+        "description": "حذف مهمة مملوكة واحدة نهائيًا بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت العنوان والحالة وعدد صفوف التاريخ وحالات الـoccurrences قبل البطاقة، فإذا تغيّرت المهمة أو تاريخها بعدها يفشل مغلقًا، والحذف لا يُسترجع بالتراجع ولا يمسح سجل التاريخ.",
     },
     "goal.delete": {
         "title": "حذف هدف محلي نهائيًا", "kind": "write",
@@ -1528,17 +1528,38 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         # that normalized form is re-validated here at execution, so
         # a task renamed or completed after the card is not deleted
         # in a state the user never approved.
-        if set(arguments) == {"task_id", "expected_title",
-                              "expected_status"}:
+        pinned = {"task_id", "expected_title", "expected_status"}
+        summary_keys = {"expected_history_count",
+                        "expected_history_latest_id",
+                        "expected_occurrence_counts"}
+        if set(arguments) == pinned or set(arguments) == pinned | summary_keys:
             status = arguments.get("expected_status")
             if status not in {"pending", "fired", "done", "cancelled"}:
                 raise ToolError("invalid task.delete expected_status")
-            return {
+            result = {
                 "task_id": _string(arguments.get("task_id"), "task_id", 180),
                 "expected_title": _string(
                     arguments.get("expected_title"), "expected_title", 500),
                 "expected_status": status,
             }
+            if summary_keys <= set(arguments):
+                counts = arguments.get("expected_occurrence_counts")
+                if not isinstance(counts, dict) or set(counts) != {
+                        "completed", "cancelled", "fired", "pending",
+                        "other"}:
+                    raise ToolError(
+                        "invalid task.delete expected_occurrence_counts")
+                result["expected_history_count"] = _integer(
+                    arguments.get("expected_history_count"),
+                    "expected_history_count", 0, 10**9)
+                result["expected_history_latest_id"] = _integer(
+                    arguments.get("expected_history_latest_id"),
+                    "expected_history_latest_id", 0, 10**18)
+                result["expected_occurrence_counts"] = {
+                    key: _integer(counts.get(key), key, 0, 10**9)
+                    for key in ("completed", "cancelled", "fired",
+                                "pending", "other")}
+            return result
         return _task_selector(tool, arguments)
     if tool == "task.undo":
         # Proposal form is one selector only: the model never names a
@@ -5149,6 +5170,10 @@ def execute_local_tool(
             raise ToolError(
                 f"{tool} needs review-pinned arguments", "not_reviewed")
         if tool == "task.delete":
+            if "expected_history_count" not in args:
+                raise ToolError(
+                    "task.delete needs review-pinned arguments",
+                    "not_reviewed")
             row = resolve_deletable_task(store, user_id, args)
             delete = store.delete_task
         elif tool == "goal.delete":
@@ -5161,12 +5186,36 @@ def execute_local_tool(
                 or row.get("status") != args["expected_status"]):
             raise ToolError(
                 f"{tool} target changed since approval", "stale_delete")
-        if not delete(user_id, row["id"], now=now,
-                      _manage_transaction=manage_transaction):
+        extra: dict[str, Any] = {}
+        if tool == "task.delete":
+            summary = {
+                "history_count": args["expected_history_count"],
+                "history_latest_id": args["expected_history_latest_id"],
+                "occurrence_counts": args["expected_occurrence_counts"],
+            }
+            try:
+                deleted = delete(
+                    user_id, row["id"], now=now,
+                    _manage_transaction=manage_transaction,
+                    expected_summary=summary)
+            except Exception as exc:
+                raise ToolError(
+                    "task.delete history changed since approval",
+                    "stale_delete") from exc
+            extra = {
+                "deleted_occurrence_counts":
+                    dict(args["expected_occurrence_counts"]),
+                "history_rows_kept": args["expected_history_count"] + 1,
+            }
+        else:
+            deleted = delete(user_id, row["id"], now=now,
+                             _manage_transaction=manage_transaction)
+        if not deleted:
             raise ToolError(f"{tool} target not found", "not_found")
         result = {
             "deleted": True, "title": row["title"],
             "status": row["status"], "undoable": False,
+            **extra,
             "live": False, "external_delivery": False,
         }
     elif tool == "people.update":

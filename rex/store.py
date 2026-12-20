@@ -2313,8 +2313,39 @@ class Store(
             )
             return self.get_task(user_id, task_id)
 
+    def _task_delete_summary_locked(self, user_id: str,
+                                    task_id: str) -> dict[str, Any] | None:
+        if self.get_task(user_id, task_id) is None:
+            return None
+        hist = self.db.execute(
+            "SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS latest "
+            "FROM task_history WHERE user_id=? AND task_id=?",
+            (user_id, task_id)).fetchone()
+        counts = {s: 0 for s in ("completed", "cancelled", "fired", "pending", "other")}
+        for row in self.db.execute(
+                "SELECT o.status AS status, COUNT(*) AS n "
+                "FROM task_occurrences o JOIN tasks t ON t.id=o.task_id "
+                "WHERE t.user_id=? AND o.task_id=? GROUP BY o.status",
+                (user_id, task_id)):
+            # Legacy/corrupt rows can carry a nonstandard status. Bucket
+            # them as "other" so the approval payload stays bounded and
+            # never echoes arbitrary stored strings, while their exact
+            # count is still pinned and shown before deletion.
+            key = row["status"] if row["status"] in counts else "other"
+            counts[key] += int(row["n"])
+        return {"history_count": int(hist["n"]),
+                "history_latest_id": int(hist["latest"]),
+                "occurrence_counts": counts}
+
+    def task_delete_summary(self, user_id: str,
+                            task_id: str) -> dict[str, Any] | None:
+        """Owner-scoped history/occurrence footprint of one task."""
+        with self.lock:
+            return self._task_delete_summary_locked(user_id, task_id)
+
     def delete_task(self, user_id: str, task_id: str, now: float | None = None,
-                    _manage_transaction: bool = True) -> bool:
+                    _manage_transaction: bool = True,
+                    expected_summary: dict[str, Any] | None = None) -> bool:
         # _manage_transaction=False lets an approval executor delete
         # inside the approval transaction so both commit/roll back.
         now = float(time.time() if now is None else now)
@@ -2322,6 +2353,11 @@ class Store(
         with self.lock, transaction:
             if self.get_task(user_id, task_id) is None:
                 return False
+            if expected_summary is not None and \
+                    self._task_delete_summary_locked(user_id, task_id) \
+                    != expected_summary:
+                raise StoreError(
+                    "task history changed since approval")
             before = self._task_snapshot(user_id, task_id)
             self.db.execute(
                 "DELETE FROM notifications WHERE task_id=? AND user_id=?", (task_id, user_id)
