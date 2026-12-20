@@ -1,4 +1,4 @@
-const state = { csrf: "", user: null, lastDeletedTask: null };
+const state = { csrf: "", user: null, lastDeletedTask: null, conversationRendered: false };
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 
@@ -29,6 +29,10 @@ function showAuth() {
   state.csrf = "";
   state.user = null;
   state.lastDeletedTask = null;
+  // A different user may sign in next on this page: never leave the
+  // previous user's chat visible, and allow their saved turns to render.
+  state.conversationRendered = false;
+  $("#chat-log").replaceChildren();
   $("#undo-deleted-button").hidden = true;
   $("#dashboard").hidden = true;
   $("#auth-panel").hidden = false;
@@ -87,6 +91,13 @@ async function loadConversation() {
     ? `سياق المحادثة محفوظ محلياً · ${data.items.length} رسائل محفوظة (الحد ${data.max_turns}).`
     : `سياق المحادثة غير محفوظ افتراضياً · ${data.items.length} رسائل محفوظة.`;
   $("#clear-conversation").disabled = data.items.length === 0;
+  if (!state.conversationRendered) {
+    // Saved turns render once per sign-in. Later refreshes must not
+    // duplicate them or wipe unsaved in-session messages.
+    state.conversationRendered = true;
+    data.items.forEach((item) =>
+      appendMessage(item.content, item.role === "user" ? "user" : "assistant"));
+  }
 }
 
 async function loadMemories() {
