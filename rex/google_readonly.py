@@ -16,13 +16,37 @@ from typing import Any
 
 from .integrations import IntegrationError, fetch_provider
 
-# Proposed least-privilege scopes for a future explicitly approved integration.
-# These constants do not assert that a Google OAuth client or consent screen exists.
+# Narrow least-privilege scopes for a future explicitly approved integration,
+# matching the disabled simulator surface.  Metadata scopes never expose
+# message or file bodies.  These constants do not assert that a Google OAuth
+# client or consent screen exists, and nothing here requests consent.
 GOOGLE_READ_ONLY_SCOPES = {
-    "calendar": "https://www.googleapis.com/auth/calendar.readonly",
-    "gmail": "https://www.googleapis.com/auth/gmail.readonly",
-    "drive": "https://www.googleapis.com/auth/drive.readonly",
+    "calendar": (
+        "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+        "https://www.googleapis.com/auth/calendar.events.readonly",
+        "https://www.googleapis.com/auth/calendar.freebusy",
+    ),
+    "gmail": ("https://www.googleapis.com/auth/gmail.metadata",),
+    "drive": ("https://www.googleapis.com/auth/drive.metadata.readonly",),
 }
+
+GOOGLE_READ_ONLY_SCOPE_SET = frozenset(
+    scope for scopes in GOOGLE_READ_ONLY_SCOPES.values() for scope in scopes
+)
+
+# Broad read scopes and every write scope are forbidden in this preparation:
+# they never resolve, and requesting one requires a new approved batch.
+GOOGLE_FORBIDDEN_SCOPES = (
+    "https://www.googleapis.com/auth/calendar.readonly",
+    "https://www.googleapis.com/auth/gmail.readonly",
+    "https://www.googleapis.com/auth/drive.readonly",
+    "https://www.googleapis.com/auth/calendar",
+    "https://www.googleapis.com/auth/calendar.events",
+    "https://www.googleapis.com/auth/gmail.send",
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/drive.file",
+)
 
 GOOGLE_SERVICES = ("calendar", "gmail", "drive")
 
@@ -30,31 +54,31 @@ GOOGLE_READ_ONLY_OPERATIONS = {
     "calendar.list": {
         "provider": "calendar",
         "method": "GET",
-        "scope": GOOGLE_READ_ONLY_SCOPES["calendar"],
+        "scope": GOOGLE_READ_ONLY_SCOPES["calendar"][0],
         "endpoint": "https://www.googleapis.com/calendar/v3/users/me/calendarList",
     },
     "calendar.events.list": {
         "provider": "calendar",
         "method": "GET",
-        "scope": GOOGLE_READ_ONLY_SCOPES["calendar"],
+        "scope": GOOGLE_READ_ONLY_SCOPES["calendar"][1],
         "endpoint": "https://www.googleapis.com/calendar/v3/calendars/primary/events",
     },
     "gmail.list": {
         "provider": "gmail",
         "method": "GET",
-        "scope": GOOGLE_READ_ONLY_SCOPES["gmail"],
+        "scope": GOOGLE_READ_ONLY_SCOPES["gmail"][0],
         "endpoint": "https://www.googleapis.com/gmail/v1/users/me/messages",
     },
     "gmail.labels.list": {
         "provider": "gmail",
         "method": "GET",
-        "scope": GOOGLE_READ_ONLY_SCOPES["gmail"],
+        "scope": GOOGLE_READ_ONLY_SCOPES["gmail"][0],
         "endpoint": "https://www.googleapis.com/gmail/v1/users/me/labels",
     },
     "drive.list": {
         "provider": "drive",
         "method": "GET",
-        "scope": GOOGLE_READ_ONLY_SCOPES["drive"],
+        "scope": GOOGLE_READ_ONLY_SCOPES["drive"][0],
         "endpoint": "https://www.googleapis.com/drive/v3/files",
     },
 }
@@ -68,7 +92,7 @@ GOOGLE_BLOCKED_OPERATIONS = (
 _GOOGLE_ACTIVATION_BLOCKERS = (
     "owner explicit approval; no OAuth, consent, or connection without it",
     "free-only zero-spend route with no paid fallback",
-    "least-privilege readonly scope review; no write, send, or delete scope may ever be requested",
+    "narrow metadata/list readonly scopes only; broad readonly and write, send, or delete scopes may never be requested",
     "synthetic fixture evidence recorded before any real-account test",
     "credential handling and network review before a first live request; none exists today",
 )
@@ -83,7 +107,7 @@ def validate_readonly_catalog(catalog: dict[str, Any] | None = None) -> None:
     operations = GOOGLE_READ_ONLY_OPERATIONS if catalog is None else catalog
     if not isinstance(operations, dict) or not operations:
         raise IntegrationError("read-only operation catalog is empty")
-    allowed_scopes = set(GOOGLE_READ_ONLY_SCOPES.values())
+    allowed_scopes = GOOGLE_READ_ONLY_SCOPE_SET
     for name, item in operations.items():
         if not isinstance(item, dict):
             raise IntegrationError("operation entry is malformed")
@@ -98,13 +122,14 @@ def validate_readonly_catalog(catalog: dict[str, Any] | None = None) -> None:
 
 def resolve_readonly_scope(scope: str) -> str:
     """Resolve a scope against the readonly allowlist; everything else fails closed."""
-    if not isinstance(scope, str) or scope not in set(GOOGLE_READ_ONLY_SCOPES.values()):
+    if not isinstance(scope, str) or scope not in GOOGLE_READ_ONLY_SCOPE_SET:
         raise IntegrationError("scope is not on the Google read-only allowlist")
     return scope
 
 
 def _service_manifest(service: str) -> dict[str, Any]:
-    scope = GOOGLE_READ_ONLY_SCOPES[service]
+    scopes = list(GOOGLE_READ_ONLY_SCOPES[service])
+    scope = scopes[0]
     operations = [
         {**item, "operation": name}
         for name, item in GOOGLE_READ_ONLY_OPERATIONS.items()
@@ -112,6 +137,7 @@ def _service_manifest(service: str) -> dict[str, Any]:
     ]
     return {
         "service": service,
+        "scopes": scopes,
         "scope": scope,
         "scope_mode": "least_privilege_readonly",
         "method_allowlist": ["GET"],
@@ -127,7 +153,7 @@ def _service_manifest(service: str) -> dict[str, Any]:
         },
         "activation_blockers": [
             *_GOOGLE_ACTIVATION_BLOCKERS,
-            f"{service} access is limited to {scope}; any scope expansion "
+            f"{service} access is limited to {', '.join(scopes)}; any scope expansion "
             "requires a new explicitly approved batch",
         ],
         "fixture_evidence": {
@@ -183,6 +209,7 @@ def google_operations_catalog(
         "mode": "operation_catalog",
         "methods_allowed": ["GET"],
         "service": service,
+        "scopes": scopes,
         "scope": scope,
         "operations": operations,
         "write_operations_allowed": False,
@@ -279,6 +306,8 @@ validate_readonly_catalog()
 
 __all__ = [
     "GOOGLE_BLOCKED_OPERATIONS",
+    "GOOGLE_FORBIDDEN_SCOPES",
+    "GOOGLE_READ_ONLY_SCOPE_SET",
     "GOOGLE_READ_ONLY_OPERATIONS",
     "GOOGLE_READ_ONLY_SCOPES",
     "GOOGLE_SERVICES",

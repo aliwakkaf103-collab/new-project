@@ -13,7 +13,7 @@ import hashlib
 import json
 from typing import Any
 
-from .google_readonly import GOOGLE_READ_ONLY_SCOPES, GOOGLE_SERVICES
+from .google_readonly import GOOGLE_READ_ONLY_SCOPE_SET, GOOGLE_SERVICES
 from .integrations import IntegrationError, fetch_provider
 
 # Proposed write operations.  Each names the write scope it *would* require —
@@ -54,7 +54,7 @@ GOOGLE_WRITE_FORBIDDEN_SCOPES = (
 
 _WRITE_ACTIVATION_BLOCKERS = (
     "owner explicit approval; no write proposal may be created without an owner identity",
-    "scope escalation from .readonly to any write scope requires a new explicitly approved batch; it is blocked in preparation",
+    "scope escalation from narrow readonly to any broad or write scope requires a new explicitly approved batch; it is blocked in preparation",
     "zero-spend cost and quota review before any paid-capable route (CHAN-A12)",
     "official business account verification before any real write surface (CHAN-A13)",
     "execution stays blocked in preparation: no approval flag executes a Google write",
@@ -194,7 +194,7 @@ def google_write_scope_blockers(scope: str | None = None) -> dict[str, Any]:
         "provider": "google",
         "mode": "write_scope_blockers",
         "requested_write_scopes": [],
-        "readonly_scopes_allowed": sorted(GOOGLE_READ_ONLY_SCOPES.values()),
+        "readonly_scopes_allowed": sorted(GOOGLE_READ_ONLY_SCOPE_SET),
         "forbidden_write_scopes": list(GOOGLE_WRITE_FORBIDDEN_SCOPES),
         "escalation_policy": (
             "no scope escalation: expanding the readonly allowlist to any "

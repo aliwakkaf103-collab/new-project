@@ -84,41 +84,37 @@ def test_normalize_fails_closed(arguments):
         normalize_tool_call("people.list", arguments, NOW)
 
 
-def test_people_list_owner_scoped_projection():
+def test_people_list_model_audience_counts_only():
+    # Bundle 6 (wave5-5): default/model audience never receives names,
+    # aliases, ids or exact totals; query is dropped (no oracle).
     store = RecordingStore()
     out = execute_local_tool(store, "u1", "people.list", {}, NOW)
     result = out["result"]
     assert out["live"] is False and out["external_action"] is False
-    assert result["total"] == 2 and result["truncated"] is False
+    assert result["items"] == []
+    assert result["total_bucket"] == "1-2"
+    assert result["identifying_text_included"] is False
     assert result["live"] is False
     assert result["external_delivery"] is False
-    assert [i["name"] for i in result["items"]] == ["أبو سامر", "ليلى"]
-    for item in result["items"]:
-        assert set(item) == {"id", "name", "aliases", "created_at",
-                             "updated_at"}
+    assert "total" not in result
     assert store.seen_users == ["u1"]
 
 
-def test_people_list_query_matches_name_and_alias():
+def test_people_list_query_is_not_an_oracle():
     store = RecordingStore()
-    out = execute_local_tool(
+    hit = execute_local_tool(
         store, "u1", "people.list", {"query": "العم"}, NOW)["result"]
-    assert [i["id"] for i in out["items"]] == ["p1"]
-    out = execute_local_tool(
-        store, "u1", "people.list", {"query": "ليلى"}, NOW)["result"]
-    assert [i["id"] for i in out["items"]] == ["p2"]
-    # A foreign person's alias never leaks into the owner's list.
-    out = execute_local_tool(
+    miss = execute_local_tool(
         store, "u1", "people.list", {"query": "غيري"}, NOW)["result"]
-    assert out["total"] == 0 and out["items"] == []
+    assert hit == miss
 
 
 def test_people_list_truncation():
     store = RecordingStore()
     out = execute_local_tool(
         store, "u1", "people.list", {"limit": 1}, NOW)["result"]
-    assert out["total"] == 2 and out["truncated"] is True
-    assert len(out["items"]) == 1
+    assert out["total_bucket"] == "1-2" and out["truncated"] is True
+    assert out["items"] == []
 
 
 def test_people_list_real_sqlite_isolation():
@@ -132,10 +128,8 @@ def test_people_list_real_sqlite_isolation():
     store.create_person(other["id"], "شخص غيري", now=NOW + 2)
     out = execute_local_tool(
         store, owner["id"], "people.list", {}, NOW + 3)["result"]
-    assert out["total"] == 1
-    assert out["items"][0]["name"] == "أبو سامر"
-    assert out["items"][0]["aliases"] == ["العم سامر"]
-    assert "user_id" not in out["items"][0]
+    assert out["total_bucket"] == "1-2"
+    assert out["items"] == []
 
 
 def test_service_review_read_only_no_approval():

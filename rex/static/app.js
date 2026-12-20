@@ -83,7 +83,8 @@ const OWNER_LISTS = ["#memory-list", "#goal-list", "#task-list",
 const OWNER_OUTPUTS = ["#follow-up-output", "#briefing-output",
   "#tool-output", "#file-search-results", "#quiet-status",
   "#brief-schedule-status", "#notification-count",
-  "#conversation-status", "#user-name"];
+  "#conversation-status", "#model-privacy-status",
+  "#model-privacy-disclosure", "#user-name"];
 const OWNER_FORMS = ["#memory-form", "#goal-form", "#task-form",
   "#brief-schedule-form", "#notification-preferences-form",
   "#long-task-form", "#tool-form", "#approval-form", "#file-form",
@@ -93,6 +94,14 @@ function clearOwnerUi() {
   OWNER_OUTPUTS.forEach((selector) => { const node = $(selector); if (node) node.textContent = ""; });
   OWNER_FORMS.forEach((selector) => $(selector)?.reset());
   const approvalId = $("#tool-approval-id"); if (approvalId) approvalId.value = "";
+  // Privacy consent is per user: never show the previous user's opt-in.
+  const optIn = $("#model-privacy-opt-in");
+  if (optIn) { optIn.checked = false; optIn.disabled = true; }
+  ["#model-privacy-sensitive", "#model-privacy-resend",
+   "#model-privacy-revoke"].forEach((selector) => {
+    const node = $(selector); if (node) node.disabled = true;
+  });
+  state.modelPrivacyDisclosureVersion = 0;
   state.lastDeletedTask = null;
   $("#undo-deleted-button").hidden = true;
   const box = $("#toast"); box.hidden = true; clearTimeout(toast.timer);
@@ -192,6 +201,50 @@ async function loadConversation() {
     data.items.forEach((item) =>
       appendMessage(item.content, item.role === "user" ? "user" : "assistant", true));
   }
+}
+
+async function loadModelPrivacy() {
+  const version = state.sessionVersion;
+  let data;
+  try {
+    data = await api("/api/model-privacy");
+  } catch (error) {
+    if (error instanceof StaleSessionError) return;
+    throw error;
+  }
+  if (version !== state.sessionVersion) return;
+  state.modelPrivacyDisclosureVersion = data.disclosure_version;
+  $("#model-privacy-disclosure").textContent = data.disclosure_ar;
+  $("#model-privacy-provider").textContent = data.provider;
+  $("#model-privacy-leaves").textContent = (data.what_leaves_ar || []).join("، ");
+  $("#model-privacy-never").textContent = (data.never_leaves_ar || []).join("، ");
+  const item = data.item || {};
+  const stale = item.opt_in &&
+    item.disclosure_version < data.disclosure_version;
+  $("#model-privacy-opt-in").checked = Boolean(item.opt_in) && !stale;
+  $("#model-privacy-opt-in").disabled = false;
+  $("#model-privacy-sensitive").value = item.sensitive_mode || "block";
+  $("#model-privacy-sensitive").disabled = false;
+  $("#model-privacy-resend").checked = item.allow_fallback_resend !== false;
+  $("#model-privacy-resend").disabled = false;
+  $("#model-privacy-revoke").disabled = !item.opt_in;
+  $("#model-privacy-status").textContent = stale
+    ? "تغيّر إفصاح الخصوصية. النموذج الحي موقوف حتى توافق على النسخة الجديدة."
+    : item.opt_in
+      ? "النموذج الحي مفعّل بموافقتك. فيك تلغيها أي وقت."
+      : "النموذج الحي مطفي. كل شي محلي.";
+}
+
+async function saveModelPrivacy(optIn) {
+  const version = state.sessionVersion;
+  await api("/api/model-privacy", { method: "PATCH", body: {
+    opt_in: optIn,
+    disclosure_version: state.modelPrivacyDisclosureVersion || 0,
+    sensitive_mode: $("#model-privacy-sensitive").value,
+    allow_fallback_resend: $("#model-privacy-resend").checked,
+  } });
+  if (version !== state.sessionVersion) return;
+  await loadModelPrivacy();
 }
 
 function memorySourceLabel(source) {
@@ -337,7 +390,7 @@ async function loadGoals() {
   const data = await api("/api/goals");
   if (version !== state.sessionVersion) return;
   const list = $("#goal-list");
-  if (!data.items.length) return emptyList(list, "ما في أهدافي محفوظة هلق.");
+  if (!data.items.length) return emptyList(list, "ما في أهداف محفوظة هلق.");
   list.replaceChildren(...data.items.map((row) => {
     const card = element("div", "item");
     const top = element("div", "item-top");
@@ -749,7 +802,7 @@ async function loadBriefSchedule() {
 
 async function loadAll() {
   try {
-    await Promise.all([loadMemories(), loadConversation(), loadGoals(), loadTasks(), loadNotifications(), loadNotificationPreferences(), loadLongTasks(), loadApprovals(), loadAudit(), loadFiles(), loadFollowUp(), loadBriefSchedule()]);
+    await Promise.all([loadMemories(), loadConversation(), loadGoals(), loadTasks(), loadNotifications(), loadNotificationPreferences(), loadLongTasks(), loadApprovals(), loadAudit(), loadFiles(), loadFollowUp(), loadBriefSchedule(), loadModelPrivacy()]);
   } catch (error) {
     if (error instanceof StaleSessionError) return;
     throw error;
@@ -845,6 +898,29 @@ function bindForms() {
       toastError(error);
     }
   });
+  const modelPrivacyChanged = async () => {
+    const version = state.sessionVersion;
+    try {
+      await saveModelPrivacy($("#model-privacy-opt-in").checked);
+      if (version !== state.sessionVersion) return;
+      toast($("#model-privacy-opt-in").checked
+        ? "تم تفعيل النموذج الحي بموافقتك"
+        : "تم إطفاء النموذج الحي؛ كل شي محلي");
+    } catch (error) {
+      if (version !== state.sessionVersion) return;
+      toastError(error);
+      loadModelPrivacy().catch(() => {});
+    }
+  };
+  $("#model-privacy-opt-in").addEventListener("change", modelPrivacyChanged);
+  $("#model-privacy-sensitive").addEventListener("change", modelPrivacyChanged);
+  $("#model-privacy-resend").addEventListener("change", modelPrivacyChanged);
+  $("#model-privacy-revoke").addEventListener("click", async () => {
+    if (!window.confirm("إلغاء موافقة النموذج الحي؟ بيضل الوضع المحلي شغال.")) return;
+    $("#model-privacy-opt-in").checked = false;
+    await modelPrivacyChanged();
+  });
+
   $("#clear-conversation").addEventListener("click", async () => {
     if (!window.confirm("هل تريد حذف سياق المحادثة المحفوظ لهذا المستخدم؟")) return;
     const version = state.sessionVersion;

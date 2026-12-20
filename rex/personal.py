@@ -72,11 +72,11 @@ def build_local_brief(store: Store, user_id: str, now: float | None = None) -> d
         for row in files[:5]
     ]
     sections = [
-        _section("أهدافي", goal_items, "أهداف نشطة محفوظة محلياً لهذا المستخدم."),
-        _section("مهامي القادمة", task_items, "المهام خلال سبعة أيام، بما فيها المتأخرة."),
-        _section("تذكيراتي", reminder_items, "تذكيرات محلية مستحقة أو مستحقة خلال يوم."),
-        _section("مهامي الطويلة", long_items, "حالة المهام الطويلة القابلة للاستئناف."),
-        _section("ملفاتي الأخيرة", file_items, "بيانات الملفات فقط؛ لم يُستخرج نص جديد لهذا الملخص."),
+        _section("أهدافك", goal_items, "أهداف نشطة محفوظة محلياً لهذا المستخدم."),
+        _section("مهامك القادمة", task_items, "المهام خلال سبعة أيام، بما فيها المتأخرة."),
+        _section("تذكيراتك", reminder_items, "تذكيرات محلية مستحقة أو مستحقة خلال يوم."),
+        _section("مهامك الطويلة", long_items, "حالة المهام الطويلة القابلة للاستئناف."),
+        _section("ملفاتك الأخيرة", file_items, "بيانات الملفات فقط؛ لم يُستخرج نص جديد لهذا الملخص."),
     ]
 
     # Occurrence-backed prompts replace the old independent task/reminder

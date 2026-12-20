@@ -8,7 +8,7 @@
   <title>Rex V1 · نسخة محلية</title>
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" href="./icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="./styles.css?v=22">
+  <link rel="stylesheet" href="./styles.css?v=23">
   <script src="./app.js" defer></script>
 </head>
 <body>
@@ -75,6 +75,29 @@
             <a class="text-button" href="./api/conversation/export" download onclick="return window.confirm('الملف يحتوي محادثة حرفية؛ احفظه كما تحفظ كلمة السر. متابعة؟')">تصدير المحادثة</a>
           </div>
           <p id="conversation-status" class="hint" aria-live="polite">سياق المحادثة غير محفوظ افتراضياً.</p>
+        </section>
+
+        <section class="card model-privacy-card" aria-labelledby="model-privacy-title">
+          <div class="card-heading"><h3 id="model-privacy-title">خصوصية النموذج الحي</h3><span class="tag">مطفي افتراضياً</span></div>
+          <p id="model-privacy-disclosure" class="hint">عم حمّل إفصاح الخصوصية…</p>
+          <p class="hint">المزوّد: <span id="model-privacy-provider">Groq</span> · اللي بيطلع من جهازك: <span id="model-privacy-leaves">رسالتك الحالية بس</span> · اللي ما بيطلع أبداً: <span id="model-privacy-never">الذاكرة، الملفات، تاريخ المحادثة</span></p>
+          <div class="button-row">
+            <label class="checkbox"><input id="model-privacy-opt-in" type="checkbox" disabled> أوافق على إرسال رسالتي الحالية للنموذج الحي</label>
+          </div>
+          <div class="button-row">
+            <label>المحتوى الحساس
+              <select id="model-privacy-sensitive" disabled>
+                <option value="block">إيقاف الإرسال</option>
+                <option value="redact">حذف الحساس والإرسال</option>
+                <option value="ask">اسألني كل مرة</option>
+              </select>
+            </label>
+            <label class="checkbox"><input id="model-privacy-resend" type="checkbox" disabled> اسمح بإعادة الإرسال لنموذج بديل عند نفس المزوّد</label>
+          </div>
+          <div class="button-row">
+            <button id="model-privacy-revoke" class="text-button danger-text" type="button" disabled>إلغاء الموافقة وإطفاء النموذج الحي</button>
+          </div>
+          <p id="model-privacy-status" class="hint" aria-live="polite">النموذج الحي مطفي. كل شي محلي.</p>
         </section>
 
         <section class="card briefing-card" aria-labelledby="briefing-title">
