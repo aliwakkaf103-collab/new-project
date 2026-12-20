@@ -41,6 +41,10 @@ READ_ONLY_TOOLS = {
     "preference.list",
     "people.list", "calendar.detail",
 }
+# Long-task retained results: explicit allowlist only. Joining requires a
+# named catalog-review change here; entering READ_ONLY_TOOLS never auto-joins
+# (parked people.detail and identifying reads stay out).
+LONG_TASK_ATTACH_TOOLS = {"memory.search", "file.search", "reminder.parse"}
 WRITE_TOOLS = {
     "task.create", "task.complete", "task.reschedule",
     "task.reopen", "task.rename", "task.update", "task.repeat",
@@ -2354,10 +2358,10 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
                 "longtask.attach needs one selector, attach_tool and "
                 "optional attach_arguments/step_index only")
         attach_tool = arguments.get("attach_tool")
-        if attach_tool not in READ_ONLY_TOOLS:
+        if attach_tool not in LONG_TASK_ATTACH_TOOLS:
             raise ToolError(
-                "longtask.attach attach_tool must be a read-only local tool",
-                "approval_required")
+                "longtask.attach attach_tool is not allowlisted for retained results",
+                "attach_not_allowed")
         attach_arguments = arguments.get("attach_arguments", {})
         if not isinstance(attach_arguments, dict):
             raise ToolError("longtask.attach attach_arguments must be an object")
@@ -6038,7 +6042,8 @@ def execute_local_tool(
 
 
 __all__ = [
-    "BRIEF_INTERVAL_OPTIONS", "OPEN_TASK_STATUSES", "READ_ONLY_TOOLS",
+    "BRIEF_INTERVAL_OPTIONS", "LONG_TASK_ATTACH_TOOLS",
+    "OPEN_TASK_STATUSES", "READ_ONLY_TOOLS",
     "TOOL_DEFINITIONS",
     "WRITE_TOOLS", "ToolError", "execute_local_tool", "normalize_tool_call",
     "resolve_active_goal", "resolve_advanceable_longtask",
