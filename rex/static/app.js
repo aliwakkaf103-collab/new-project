@@ -1,4 +1,8 @@
-const state = { csrf: "", user: null, lastDeletedTask: null, conversationRendered: false, chatSending: false };
+const state = {
+  csrf: "", user: null, lastDeletedTask: null, conversationRendered: false,
+  chatSending: false, sessionVersion: 0, conversationVersion: 0,
+  conversationRequest: 0,
+};
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 
@@ -25,20 +29,43 @@ async function api(path, { method = "GET", body, headers = {} } = {}) {
   return data;
 }
 
+// Every sign-out / account switch bumps the UI session version. Async
+// work captures the version it started in and must re-check it before
+// touching the UI, so a late response from the previous account can
+// never paint into the next account's page. Pending/composer state is
+// reset here too, not left for the stale request's finally-block.
+function invalidateUiSession() {
+  state.sessionVersion += 1;
+  state.conversationVersion += 1;
+  state.conversationRequest += 1;
+  state.conversationRendered = false;
+  state.chatSending = false;
+  $("#chat-log").replaceChildren();
+  const input = $("#chat-input");
+  input.value = "";
+  input.style.height = "auto";
+  const form = $("#chat-form");
+  form.removeAttribute("aria-busy");
+  $("button[type=submit]", form).disabled = false;
+}
+
 function showAuth() {
   state.csrf = "";
   state.user = null;
   state.lastDeletedTask = null;
   // A different user may sign in next on this page: never leave the
   // previous user's chat visible, and allow their saved turns to render.
-  state.conversationRendered = false;
-  $("#chat-log").replaceChildren();
+  invalidateUiSession();
   $("#undo-deleted-button").hidden = true;
   $("#dashboard").hidden = true;
   $("#auth-panel").hidden = false;
 }
 
 function showDashboard(data) {
+  // Signing in (including switching accounts without a page reload)
+  // starts a fresh UI session: stale async work is invalidated and
+  // the previous account's chat/composer state is cleared.
+  invalidateUiSession();
   state.csrf = data.csrf;
   state.user = data.user;
   $("#auth-panel").hidden = true;
@@ -85,7 +112,17 @@ function formValues(form) {
 }
 
 async function loadConversation() {
+  const version = state.sessionVersion;
+  const conversationVersion = state.conversationVersion;
+  const request = ++state.conversationRequest;
   const data = await api("/api/conversation");
+  // Paint only the newest restore request from the current session and
+  // history generation: a response started before a history clear (or
+  // before a newer restore) must never repaint cleared/stale rows or
+  // status, even within the same signed-in session.
+  if (version !== state.sessionVersion ||
+      conversationVersion !== state.conversationVersion ||
+      request !== state.conversationRequest) return;
   $("#conversation-enabled").checked = data.enabled;
   $("#conversation-status").textContent = data.enabled
     ? `سياق المحادثة محفوظ محلياً · ${data.items.length} رسائل محفوظة (الحد ${data.max_turns}).`
@@ -96,12 +133,14 @@ async function loadConversation() {
     // duplicate them or wipe unsaved in-session messages.
     state.conversationRendered = true;
     data.items.forEach((item) =>
-      appendMessage(item.content, item.role === "user" ? "user" : "assistant"));
+      appendMessage(item.content, item.role === "user" ? "user" : "assistant", true));
   }
 }
 
 async function loadMemories() {
+  const version = state.sessionVersion;
   const data = await api("/api/memories");
+  if (version !== state.sessionVersion) return;
   const list = $("#memory-list");
   if (!data.items.length) return emptyList(list, "لا توجد ذاكرة محفوظة.");
   list.replaceChildren(...data.items.map((row) => {
@@ -202,7 +241,9 @@ function occurrenceDetails(row) {
 }
 
 async function loadGoals() {
+  const version = state.sessionVersion;
   const data = await api("/api/goals");
+  if (version !== state.sessionVersion) return;
   const list = $("#goal-list");
   if (!data.items.length) return emptyList(list, "ما في أهدافي محفوظة هلق.");
   list.replaceChildren(...data.items.map((row) => {
@@ -231,6 +272,7 @@ async function loadGoals() {
 }
 
 async function loadTasks() {
+  const version = state.sessionVersion;
   const params = new URLSearchParams();
   const listName = $("#task-list-filter")?.value.trim();
   const sort = $("#task-sort")?.value || "due";
@@ -238,6 +280,7 @@ async function loadTasks() {
   params.set("sort", sort);
   if ($("#task-overdue")?.checked) params.set("overdue", "true");
   const data = await api(`/api/tasks?${params.toString()}`);
+  if (version !== state.sessionVersion) return;
   const list = $("#task-list");
   if (!data.items.length) return emptyList(list, "لا توجد مهام مطابقة.");
   list.replaceChildren(...data.items.map((row) => {
@@ -393,7 +436,9 @@ async function loadApprovals() {
 }
 
 async function loadAudit() {
+  const version = state.sessionVersion;
   const data = await api("/api/audit");
+  if (version !== state.sessionVersion) return;
   const list = $("#audit-list");
   list.replaceChildren(element("p", "item-meta", data.verified ? "السلسلة موقعة ومتحقق منها" : "تحذير: سلسلة التدقيق غير سليمة"));
   data.items.slice().reverse().forEach((row) => {
@@ -595,9 +640,12 @@ async function loadAll() {
   await Promise.all([loadMemories(), loadConversation(), loadGoals(), loadTasks(), loadNotifications(), loadNotificationPreferences(), loadLongTasks(), loadApprovals(), loadAudit(), loadFiles(), loadFollowUp(), loadBriefSchedule()]);
 }
 
-function appendMessage(text, role) {
+function appendMessage(text, role, restored = false) {
   const log = $("#chat-log");
   const node = element("div", `message ${role}`, text);
+  // Restored saved-history rows are tagged so clearing saved history
+  // removes exactly those rows and keeps current unsaved messages.
+  if (restored) node.dataset.restored = "true";
   log.append(node);
   log.scrollTop = log.scrollHeight;
   return node;
@@ -655,22 +703,44 @@ function bindForms() {
   $("#conversation-enabled").addEventListener("change", async (event) => {
     const checkbox = event.currentTarget;
     const enabled = checkbox.checked;
+    const version = state.sessionVersion;
     try {
       await api("/api/conversation/preferences", { method: "PATCH", body: { enabled, max_turns: 20 } });
+      if (version !== state.sessionVersion) return;
       await loadConversation();
+      if (version !== state.sessionVersion) return;
       toast(enabled ? "تم تفعيل حفظ سياق المحادثة محلياً" : "تم إيقاف حفظ سياق جديد؛ المحفوظ يبقى حتى حذفه");
     } catch (error) {
+      if (version !== state.sessionVersion) return;
       checkbox.checked = !enabled;
       toast(error.message, true);
     }
   });
   $("#clear-conversation").addEventListener("click", async () => {
     if (!window.confirm("هل تريد حذف سياق المحادثة المحفوظ لهذا المستخدم؟")) return;
+    const version = state.sessionVersion;
+    let clearVersion;
     try {
       await api("/api/conversation", { method: "DELETE" });
+      if (version !== state.sessionVersion) return;
+      // Start a new history generation before reloading: any restore
+      // response started before this clear is now stale and cannot
+      // repaint the cleared rows/status in this same session.
+      state.conversationVersion += 1;
+      clearVersion = state.conversationVersion;
+      // Remove only the restored saved-history rows; current unsaved
+      // in-session messages stay visible.
+      $$('#chat-log [data-restored="true"]').forEach((node) => node.remove());
       await loadConversation();
+      if (version !== state.sessionVersion ||
+          clearVersion !== state.conversationVersion) return;
       toast("تم حذف سياق المحادثة المحلي");
-    } catch (error) { toast(error.message, true); }
+    } catch (error) {
+      if (version !== state.sessionVersion ||
+          (clearVersion !== undefined &&
+           clearVersion !== state.conversationVersion)) return;
+      toast(error.message, true);
+    }
   });
 
   const chatInput = $("#chat-input");
@@ -694,6 +764,7 @@ function bindForms() {
     const input = $("#chat-input");
     const text = input.value.trim();
     if (!text || state.chatSending) return;
+    const version = state.sessionVersion;
     state.chatSending = true;
     const button = $("button[type=submit]", form);
     button.disabled = true;
@@ -703,21 +774,42 @@ function bindForms() {
     resizeChatInput();
     const pending = appendMessage("عم فكّر…", "assistant pending");
     try {
-      const data = await api("/api/chat", { method: "POST", body: { text } });
+      let data;
+      try {
+        data = await api("/api/chat", { method: "POST", body: { text } });
+      } catch (error) {
+        // A failure from a previous account must not restore its draft,
+        // paint an error, or toast into the current account's page.
+        if (version !== state.sessionVersion) return;
+        pending.remove();
+        // Never lose the draft on failure: restore it unless the user has
+        // already typed something new while waiting.
+        if (!input.value) { input.value = text; resizeChatInput(); }
+        appendMessage(error.message, "assistant");
+        toast(error.message, true);
+        return;
+      }
+      if (version !== state.sessionVersion) return;
       pending.remove();
       appendMessage(data.text, "assistant");
-      await Promise.all([loadMemories(), loadConversation(), loadGoals(), loadTasks(), loadAudit()]);
-    } catch (error) {
-      pending.remove();
-      // Never lose the draft on failure: restore it unless the user has
-      // already typed something new while waiting.
-      if (!input.value) { input.value = text; resizeChatInput(); }
-      appendMessage(error.message, "assistant");
-      toast(error.message, true);
+      // Send success is separate from the post-send refresh: a refresh
+      // failure never restores the sent text as a draft or paints a
+      // send error for a message that was actually delivered.
+      try {
+        await Promise.all([loadMemories(), loadConversation(), loadGoals(), loadTasks(), loadAudit()]);
+      } catch {
+        if (version === state.sessionVersion) {
+          toast("انبعتت الرسالة، بس تحديث القوائم فشل", true);
+        }
+      }
     } finally {
-      state.chatSending = false;
-      button.disabled = false;
-      form.removeAttribute("aria-busy");
+      // Only the session that started the send resets its pending
+      // state; a stale finally must not unlock the new account's form.
+      if (version === state.sessionVersion) {
+        state.chatSending = false;
+        button.disabled = false;
+        form.removeAttribute("aria-busy");
+      }
     }
   });
 
