@@ -490,7 +490,7 @@ TOOL_DEFINITIONS = {
     },
     "goal.delete": {
         "title": "حذف هدف محلي نهائيًا", "kind": "write",
-        "description": "حذف هدف مملوك واحد نهائيًا بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت العنوان والحالة قبل البطاقة، فإذا تغيّر الهدف بعدها يفشل مغلقًا، والحذف لا يُسترجع بالتراجع.",
+        "description": "حذف هدف مملوك واحد نهائيًا بعد موافقة تطابق الحمولة تماماً؛ المراجعة المحلية تثبّت العنوان والحالة والتقدّم وعدد صفوف سجل التاريخ قبل البطاقة، فإذا تغيّر الهدف أو سجلّه بعدها يفشل مغلقًا، وسجل التاريخ يبقى بعد الحذف، والحذف لا يُسترجع بالتراجع.",
     },
     "longtask.delete": {
         "title": "حذف مهمة طويلة محلية نهائيًا", "kind": "write",
@@ -1762,15 +1762,29 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         # Same discipline as task.delete: selector-only proposal,
         # review pins exact title/status, execution re-validates.
         if set(arguments) == {"goal_id", "expected_title",
-                              "expected_status"}:
+                              "expected_status", "expected_progress",
+                              "expected_history_count"}:
             status = arguments.get("expected_status")
             if status not in {"active", "completed", "archived"}:
                 raise ToolError("invalid goal.delete expected_status")
+            progress = arguments.get("expected_progress")
+            if (isinstance(progress, bool)
+                    or not isinstance(progress, int)
+                    or not 0 <= progress <= 100):
+                raise ToolError("invalid goal.delete expected_progress")
+            history_count = arguments.get("expected_history_count")
+            if (isinstance(history_count, bool)
+                    or not isinstance(history_count, int)
+                    or history_count < 0):
+                raise ToolError(
+                    "invalid goal.delete expected_history_count")
             return {
                 "goal_id": _string(arguments.get("goal_id"), "goal_id", 180),
                 "expected_title": _string(
                     arguments.get("expected_title"), "expected_title", 500),
                 "expected_status": status,
+                "expected_progress": progress,
+                "expected_history_count": history_count,
             }
         return _goal_selector(tool, arguments)
     if tool == "longtask.delete":
@@ -5177,6 +5191,11 @@ def execute_local_tool(
             row = resolve_deletable_task(store, user_id, args)
             delete = store.delete_task
         elif tool == "goal.delete":
+            if ("expected_progress" not in args
+                    or "expected_history_count" not in args):
+                raise ToolError(
+                    "goal.delete needs review-pinned arguments",
+                    "not_reviewed")
             row = resolve_deletable_goal(store, user_id, args)
             delete = store.delete_goal
         else:
@@ -5206,6 +5225,29 @@ def execute_local_tool(
                 "deleted_occurrence_counts":
                     dict(args["expected_occurrence_counts"]),
                 "history_rows_kept": args["expected_history_count"] + 1,
+            }
+        elif tool == "goal.delete":
+            try:
+                history_count = len(store.list_goal_history(
+                    user_id, row["id"]))
+            except Exception as exc:
+                # Row is already owner-resolved above, so the
+                # store's no-history error means zero rows.
+                if str(exc) != "goal history not found":
+                    raise ToolError(
+                        "goal.delete history unavailable",
+                        "stale_delete") from exc
+                history_count = 0
+            if (row.get("progress") != args["expected_progress"]
+                    or history_count != args["expected_history_count"]):
+                raise ToolError(
+                    "goal.delete target changed since approval",
+                    "stale_delete")
+            deleted = delete(user_id, row["id"], now=now,
+                             _manage_transaction=manage_transaction)
+            extra = {
+                "progress": args["expected_progress"],
+                "history_rows_kept": args["expected_history_count"],
             }
         else:
             deleted = delete(user_id, row["id"], now=now,

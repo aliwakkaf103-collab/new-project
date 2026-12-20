@@ -20,7 +20,7 @@ class RecordingStore:
         self.tasks = [{"id": "t1", "title": "شراء خبز", "status": "pending"},
                       {"id": "t2", "title": "شراء خبز", "status": "done"}]
         self.goals = [{"id": "g1", "title": "تعلم إنجليزي",
-                       "status": "active"}]
+                       "status": "active", "progress": 40}]
         self.deleted = []
 
     def get_task(self, user_id, task_id):
@@ -40,6 +40,9 @@ class RecordingStore:
 
     def list_goals(self, user_id):
         return [dict(r) for r in self.goals]
+
+    def list_goal_history(self, user_id, goal_id):
+        return [{"id": 1}, {"id": 2}]
 
     def delete_goal(self, user_id, goal_id, now=None,
                     _manage_transaction=True):
@@ -67,7 +70,8 @@ def test_proposal_and_pinned_forms_strict():
                   "pending": 1, "other": 0}}
     assert normalize_tool_call("task.delete", pinned, NOW)[1] == pinned
     gpinned = {"goal_id": "g1", "expected_title": "تعلم إنجليزي",
-               "expected_status": "active"}
+               "expected_status": "active", "expected_progress": 40,
+               "expected_history_count": 2}
     assert normalize_tool_call("goal.delete", gpinned, NOW)[1] == gpinned
     for tool, bad in (
             ("task.delete", {}), ("task.delete", {"title": "x", "force": True}),
@@ -82,6 +86,14 @@ def test_proposal_and_pinned_forms_strict():
             ("task.delete", {**pinned, "expected_occurrence_counts": {
                 "completed": 1}}),
             ("goal.delete", {**gpinned, "expected_status": "pending"}),
+            # Pre-batch-4 pinned form (no progress/history pins) and
+            # malformed new pins fail closed.
+            ("goal.delete", {"goal_id": "g1",
+                             "expected_title": "تعلم إنجليزي",
+                             "expected_status": "active"}),
+            ("goal.delete", {**gpinned, "expected_progress": True}),
+            ("goal.delete", {**gpinned, "expected_progress": 101}),
+            ("goal.delete", {**gpinned, "expected_history_count": -1}),
             ("goal.delete", {"goal_id": "g1", "user_id": "u2"})):
         with pytest.raises(ToolError):
             normalize_tool_call(tool, bad, NOW)
@@ -116,7 +128,8 @@ def test_pinned_delete_projection():
     result = execute_local_tool(
         store, "u1", "goal.delete",
         {"goal_id": "g1", "expected_title": "تعلم إنجليزي",
-         "expected_status": "active"}, NOW)["result"]
+         "expected_status": "active", "expected_progress": 40,
+         "expected_history_count": 2}, NOW)["result"]
     assert result["deleted"] is True and result["undoable"] is False
     assert store.deleted == [("task", "t1", True), ("goal", "g1", True)]
 
@@ -137,7 +150,15 @@ def test_stale_title_or_status_fails_closed():
     with pytest.raises(ToolError):
         execute_local_tool(store, "u1", "goal.delete",
                            {"goal_id": "g1", "expected_title": "تعلم إنجليزي",
-                            "expected_status": "archived"}, NOW)
+                            "expected_status": "archived",
+                            "expected_progress": 40,
+                            "expected_history_count": 2}, NOW)
+    with pytest.raises(ToolError):
+        execute_local_tool(store, "u1", "goal.delete",
+                           {"goal_id": "g1", "expected_title": "تعلم إنجليزي",
+                            "expected_status": "active",
+                            "expected_progress": 41,
+                            "expected_history_count": 2}, NOW)
     assert store.deleted == [] and len(store.tasks) == 2 and store.goals
 
 
