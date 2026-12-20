@@ -124,7 +124,8 @@ const store=new Map([
  ["rex-v1-static-v13",new Map([["./styles.css","OLD CSS"]])],
  ["rex-v1-static-v14",new Map([["./styles.css?v=14","OLD CSS"]])],
  ["rex-v1-static-v15",new Map([["./styles.css?v=15","OLD CSS"]])],
- ["rex-v1-static-v16",new Map([["./styles.css?v=16","NEW CSS"]])],
+ ["rex-v1-static-v16",new Map([["./styles.css?v=16","OLD CSS"]])],
+ ["rex-v1-static-v17",new Map([["./styles.css?v=17","NEW CSS"]])],
  ["fictional-other-app-cache",new Map([["./data","KEEP"]])],
  ["rex-v1-static-v99",new Map([["./future","KEEP"]])],
 ]);
@@ -153,7 +154,7 @@ done.then(()=>{console.log(JSON.stringify([...store.keys()].sort()));});
  remaining=json.loads(out.stdout.strip())
  # only proven old Rex caches v13/v14/v15 deleted; current, non-Rex,
  # older-named (v10, not proven) and unknown/future survive:
- assert remaining==["fictional-other-app-cache","rex-v1-static-v10","rex-v1-static-v16","rex-v1-static-v99"],remaining
+ assert remaining==["fictional-other-app-cache","rex-v1-static-v10","rex-v1-static-v17","rex-v1-static-v99"],remaining
 
 
 def test_fetch_handler_reads_only_current_rex_cache():
@@ -172,12 +173,12 @@ const fs=require("fs"),vm=require("vm");
 const sw=fs.readFileSync(process.argv[1],"utf8");
 const resp=(body)=>({ok:true,body,clone:()=>resp(body)});
 const store=new Map([
- ["rex-v1-static-v16",new Map([
-   ["https://rex.test/styles.css?v=16",resp("NEW CSS")],
+ ["rex-v1-static-v17",new Map([
+   ["https://rex.test/styles.css?v=17",resp("NEW CSS")],
    ["./index.html",resp("REX PAGE")],
  ])],
  ["fictional-other-app-cache",new Map([
-   ["https://rex.test/styles.css?v=16",resp("OTHER CSS")],
+   ["https://rex.test/styles.css?v=17",resp("OTHER CSS")],
    ["https://rex.test/app.js",resp("OTHER JS")],
    ["./index.html",resp("OTHER PAGE")],
  ])],
@@ -209,7 +210,7 @@ const run=(request)=>new Promise((resolve)=>{
  listeners.fetch({request,respondWith:(p)=>p.then((r)=>resolve(r&&r.body))});
 });
 (async()=>{
- const css=await run({url:"https://rex.test/styles.css?v=16",method:"GET",mode:"no-cors"});
+ const css=await run({url:"https://rex.test/styles.css?v=17",method:"GET",mode:"no-cors"});
  const js=await run({url:"https://rex.test/app.js",method:"GET",mode:"no-cors"});
  const page=await run({url:"https://rex.test/",method:"GET",mode:"navigate"});
  console.log(JSON.stringify({css,js,page}));
