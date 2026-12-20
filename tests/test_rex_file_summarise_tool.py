@@ -68,7 +68,8 @@ def test_normalize_defaults_and_fail_closed():
     tool, args = normalize_tool_call(
         "file.summarise", {"name": "عقد الشغل.txt"}, NOW)
     assert tool == "file.summarise"
-    assert args == {"name": "عقد الشغل.txt", "max_items": 5}
+    assert args == {"name": "عقد الشغل.txt", "max_items": 5,
+                    "focus": None, "language": "auto"}
     for bad in (
         {}, {"name": "x", "user_id": "u2"}, {"name": "x", "confirm": True},
         {"name": "x", "max_items": 0}, {"name": "x", "max_items": 21},
@@ -143,3 +144,93 @@ def test_real_sqlite_round_trip(tmp_path):
                            {"file_id": saved["id"]}, NOW)
     # Read-only: the file is still stored afterwards.
     assert store.get_file(user["id"], saved["id"]) is not None
+
+
+def test_focus_weights_verbatim_passages_and_language_labels():
+    store = RecordingStore()
+    result = execute_local_tool(
+        store, "u1", "file.summarise",
+        {"name": "عقد الشغل.txt", "max_items": 2,
+         "focus": "التأمين", "language": "en"}, NOW)["result"]
+    assert result["focus_applied"] is True
+    assert result["language"] == "en"
+    assert result["labels"]["summary"] == "Summary"
+    # Focused verbatim passage ranks first; nothing is generated.
+    assert "التأمين" in result["summary"][0]["text"]
+    assert all(item["text"] in BODY for item in result["summary"])
+    arabic = execute_local_tool(
+        store, "u1", "file.summarise",
+        {"name": "عقد الشغل.txt", "max_items": 1,
+         "language": "ar"}, NOW)["result"]
+    assert arabic["labels"]["summary"] == "الملخص"
+    assert arabic["focus_applied"] is False
+    auto = execute_local_tool(
+        store, "u1", "file.summarise",
+        {"name": "عقد الشغل.txt", "max_items": 1}, NOW)["result"]
+    assert auto["language"] == "ar"
+
+
+def test_focus_and_language_fail_closed():
+    for bad in (
+        {"name": "x", "focus": ""}, {"name": "x", "focus": "a" * 201},
+        {"name": "x", "focus": 3}, {"name": "x", "focus": "a\nb"},
+        {"name": "x", "language": "fr"}, {"name": "x", "language": 1},
+    ):
+        with pytest.raises(ToolError):
+            normalize_tool_call("file.summarise", bad, NOW)
+    store = RecordingStore()
+    with pytest.raises(ToolError):
+        execute_local_tool(store, "u2", "file.summarise",
+                           {"name": "عقد الشغل.txt", "focus": "التأمين"},
+                           NOW)
+    # A stated focus with no usable term fails closed rather than
+    # silently returning an unfocused summary.
+    for useless in ("a", "!!", "ب", "1 2"):
+        with pytest.raises(ToolError):
+            execute_local_tool(store, "u1", "file.summarise",
+                               {"name": "عقد الشغل.txt",
+                                "focus": useless}, NOW)
+
+
+def test_repeated_focus_term_does_not_outweigh_distinct_topics():
+    # Repeating one focus term must not outweigh a focus naming
+    # several distinct topics: with de-duplication both passages
+    # score one distinct term, so document order decides and the
+    # earlier budget passage ranks first.
+    store = RecordingStore()
+    result = execute_local_tool(
+        store, "u1", "file.summarise",
+        {"name": "عقد الشغل.txt", "max_items": 1,
+         "focus": "التأمين التأمين التأمين الميزانية"}, NOW)["result"]
+    assert "الميزانية" in result["summary"][0]["text"]
+
+
+def test_unhashable_language_and_focus_cap_fail_closed():
+    # Unhashable model JSON must raise ToolError, not TypeError.
+    for bad_language in (["ar"], {"code": "ar"}):
+        with pytest.raises(ToolError):
+            normalize_tool_call(
+                "file.summarise",
+                {"name": "x", "language": bad_language}, NOW)
+    store = RecordingStore()
+    # More than 20 distinct focus terms fails closed instead of
+    # silently ignoring the terms past the cap.
+    many = " ".join(f"term{i:02d}" for i in range(21))
+    with pytest.raises(ToolError):
+        execute_local_tool(store, "u1", "file.summarise",
+                           {"name": "عقد الشغل.txt", "focus": many}, NOW)
+    # A well-formed focus matching nothing reports focus_applied
+    # False rather than claiming the summary was focused.
+    result = execute_local_tool(
+        store, "u1", "file.summarise",
+        {"name": "عقد الشغل.txt", "max_items": 1,
+         "focus": "zebraunicorn"}, NOW)["result"]
+    assert result["focus_applied"] is False
+    # Returned labels are a copy: mutating them must not poison
+    # later summaries.
+    result["labels"]["summary"] = "MUTATED"
+    again = execute_local_tool(
+        store, "u1", "file.summarise",
+        {"name": "عقد الشغل.txt", "max_items": 1,
+         "language": "en"}, NOW)["result"]
+    assert again["labels"]["summary"] == "Summary"

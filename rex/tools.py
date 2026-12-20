@@ -897,12 +897,25 @@ def _arguments(tool: str, arguments: Any, now: float) -> dict[str, Any]:
         # an optional bounded length only. The model can never name
         # another user, widen into a full extraction/export, or turn
         # the summary into a deletion or a send.
-        if not set(arguments) <= {"file_id", "name", "query", "max_items"}:
+        if not set(arguments) <= {"file_id", "name", "query", "max_items",
+                                  "focus", "language"}:
             raise ToolError("invalid file.summarise arguments")
         selector = _file_selector(
-            tool, {k: v for k, v in arguments.items() if k != "max_items"})
+            tool, {k: v for k, v in arguments.items()
+                   if k not in {"max_items", "focus", "language"}})
+        focus = arguments.get("focus")
+        if focus is not None:
+            focus = _string(focus, "focus", 200)
+            if any(ord(c) < 32 for c in focus):
+                raise ToolError("focus must not contain control characters")
+        language = arguments.get("language", "auto")
+        # isinstance first: unhashable model JSON (list/dict) must
+        # fail closed as ToolError, not crash on set membership.
+        if not isinstance(language, str) or language not in {"ar", "en", "auto"}:
+            raise ToolError("language must be ar, en, or auto")
         return {**selector, "max_items": _integer(
-            arguments.get("max_items", 5), "max_items", 1, 20)}
+            arguments.get("max_items", 5), "max_items", 1, 20),
+            "focus": focus, "language": language}
     if tool == "notification.detail":
         # Read-only detail: one owned notification selector only, any
         # status; never snoozes or marks read.
@@ -4159,7 +4172,8 @@ def execute_local_tool(
                 full["id"], full.get("name") or "",
                 full.get("mime") or "", full.get("content") or "",
                 content_encoding=full.get("content_encoding") or "utf8",
-                max_items=args["max_items"])
+                max_items=args["max_items"], focus=args.get("focus"),
+                language=args.get("language", "auto"))
         except DocumentError as exc:
             raise ToolError(
                 f"file.summarise failed: {exc}", exc.code) from exc
@@ -4196,6 +4210,9 @@ def execute_local_tool(
                 if isinstance(item, dict)
             ],
             "method": summary.get("method"),
+            "language": summary.get("language"),
+            "labels": summary.get("labels"),
+            "focus_applied": bool(summary.get("focus_applied")),
             "summary_length": summary.get("summary_length"),
             "warnings": [str(w)[:300]
                          for w in (summary.get("warnings") or [])[:5]],
