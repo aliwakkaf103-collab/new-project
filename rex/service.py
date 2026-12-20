@@ -992,9 +992,6 @@ class RexService:
             except Exception as exc:
                 item["review"]["findings"] = findings + [str(exc)[:200]]
                 return item, None
-            findings = findings + [
-                f"{tool} title={str(row.get('title'))[:200]} "
-                f"status={row.get('status')} permanent=true"]
             id_key = {"task.delete": "task_id", "goal.delete": "goal_id",
                       "longtask.delete": "longtask_id"}[tool]
             normalized = {
@@ -1002,6 +999,32 @@ class RexService:
                 "expected_title": row["title"],
                 "expected_status": row["status"],
             }
+            extra_finding = ""
+            if tool == "task.delete":
+                summary = self.store.task_delete_summary(
+                    user_id, row["id"])
+                if summary is None:
+                    item["review"]["findings"] = findings + [
+                        "task.delete target not found"]
+                    return item, None
+                counts = summary["occurrence_counts"]
+                normalized.update({
+                    "expected_history_count": summary["history_count"],
+                    "expected_history_latest_id":
+                        summary["history_latest_id"],
+                    "expected_occurrence_counts": counts,
+                })
+                extra_finding = (
+                    f" history_rows={summary['history_count']}"
+                    f" completed_occurrences={counts.get('completed', 0)}"
+                    f" cancelled_occurrences={counts.get('cancelled', 0)}"
+                    f" fired_occurrences={counts.get('fired', 0)}"
+                    f" pending_occurrences={counts.get('pending', 0)}"
+                    f" other_occurrences={counts.get('other', 0)}")
+            findings = findings + [
+                f"{tool} title={str(row.get('title'))[:200]} "
+                f"status={row.get('status')}{extra_finding} "
+                "permanent=true"]
         if tool == "people.update":
             try:
                 from .tools import resolve_updatable_person

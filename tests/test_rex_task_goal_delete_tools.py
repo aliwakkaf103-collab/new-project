@@ -30,7 +30,7 @@ class RecordingStore:
         return [dict(r) for r in self.tasks]
 
     def delete_task(self, user_id, task_id, now=None,
-                    _manage_transaction=True):
+                    _manage_transaction=True, expected_summary=None):
         self.deleted.append(("task", task_id, _manage_transaction))
         self.tasks = [r for r in self.tasks if r["id"] != task_id]
         return True
@@ -59,7 +59,12 @@ def test_catalogued_write_everywhere():
 def test_proposal_and_pinned_forms_strict():
     assert normalize_tool_call("task.delete", {"title": "x"}, NOW)[1] == {"title": "x"}
     pinned = {"task_id": "t1", "expected_title": "شراء خبز",
-              "expected_status": "pending"}
+              "expected_status": "pending",
+              "expected_history_count": 2,
+              "expected_history_latest_id": 7,
+              "expected_occurrence_counts": {
+                  "completed": 1, "cancelled": 0, "fired": 0,
+                  "pending": 1, "other": 0}}
     assert normalize_tool_call("task.delete", pinned, NOW)[1] == pinned
     gpinned = {"goal_id": "g1", "expected_title": "تعلم إنجليزي",
                "expected_status": "active"}
@@ -69,6 +74,13 @@ def test_proposal_and_pinned_forms_strict():
             ("task.delete", {**pinned, "expected_status": "active"}),
             ("task.delete", {**pinned, "expected_status": True}),
             ("task.delete", {"task_id": "t1", "expected_title": "x"}),
+            ("task.delete", {**pinned, "expected_history_count": True}),
+            ("task.delete", {**pinned, "expected_history_count": -1}),
+            ("task.delete", {**pinned, "expected_history_latest_id": 1.5}),
+            ("task.delete", {k: v for k, v in pinned.items()
+                             if k != "expected_history_count"}),
+            ("task.delete", {**pinned, "expected_occurrence_counts": {
+                "completed": 1}}),
             ("goal.delete", {**gpinned, "expected_status": "pending"}),
             ("goal.delete", {"goal_id": "g1", "user_id": "u2"})):
         with pytest.raises(ToolError):
@@ -89,9 +101,17 @@ def test_pinned_delete_projection():
     result = execute_local_tool(
         store, "u1", "task.delete",
         {"task_id": "t1", "expected_title": "شراء خبز",
-         "expected_status": "pending"}, NOW)["result"]
+         "expected_status": "pending", "expected_history_count": 2,
+         "expected_history_latest_id": 7,
+         "expected_occurrence_counts": {"completed": 1, "cancelled": 0,
+                                         "fired": 0, "pending": 1, "other": 0}},
+        NOW)["result"]
     assert result == {"deleted": True, "title": "شراء خبز",
                       "status": "pending", "undoable": False,
+                      "deleted_occurrence_counts": {
+                          "completed": 1, "cancelled": 0, "fired": 0,
+                          "pending": 1, "other": 0},
+                      "history_rows_kept": 3,
                       "live": False, "external_delivery": False}
     result = execute_local_tool(
         store, "u1", "goal.delete",
@@ -103,10 +123,15 @@ def test_pinned_delete_projection():
 
 def test_stale_title_or_status_fails_closed():
     store = RecordingStore()
+    summary = {"expected_history_count": 0,
+               "expected_history_latest_id": 0,
+               "expected_occurrence_counts": {"completed": 0,
+                                               "cancelled": 0,
+                                               "fired": 0, "pending": 0, "other": 0}}
     for args in ({"task_id": "t1", "expected_title": "اسم قديم",
-                  "expected_status": "pending"},
+                  "expected_status": "pending", **summary},
                  {"task_id": "t1", "expected_title": "شراء خبز",
-                  "expected_status": "done"}):
+                  "expected_status": "done", **summary}):
         with pytest.raises(ToolError):
             execute_local_tool(store, "u1", "task.delete", args, NOW)
     with pytest.raises(ToolError):
@@ -121,5 +146,10 @@ def test_missing_target_fails_closed():
     with pytest.raises(ToolError):
         execute_local_tool(store, "u1", "task.delete",
                            {"task_id": "nope", "expected_title": "x",
-                            "expected_status": "pending"}, NOW)
+                            "expected_status": "pending",
+                            "expected_history_count": 0,
+                            "expected_history_latest_id": 0,
+                            "expected_occurrence_counts": {
+                                "completed": 0, "cancelled": 0,
+                                "fired": 0, "pending": 0, "other": 0}}, NOW)
     assert store.deleted == []
