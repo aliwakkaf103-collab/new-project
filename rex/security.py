@@ -10,6 +10,8 @@ from typing import Any
 AUTH_RATE_LIMIT = 5
 AUTH_RATE_WINDOW_SECONDS = 15 * 60
 MAX_AUTH_RATE_ENTRIES = 1000
+AUTH_ACCOUNT_RATE_LIMIT = 20
+AUTH_HOST_RATE_LIMIT = 50
 
 
 # Constant SQL keeps request data out of statement construction. Indirect tables
@@ -59,11 +61,23 @@ class AccountError(ValueError):
         self.code = code
 
 
+def normalize_account_name(name: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", name).casefold().split())
+
+
 def auth_rate_key(client_host: str | None, name: str) -> str:
     """Hash the attempt identity; never persist a password or raw username."""
-    normalized = " ".join(unicodedata.normalize("NFKC", name).casefold().split())
     host = client_host or "unknown"
-    return hashlib.sha256(f"{host}\0{normalized}".encode("utf-8")).hexdigest()
+    return hashlib.sha256(f"{host}\0{normalize_account_name(name)}".encode("utf-8")).hexdigest()
+
+
+def auth_account_key(name: str) -> str:
+    return hashlib.sha256(f"account\0{normalize_account_name(name)}".encode("utf-8")).hexdigest()
+
+
+def auth_host_key(client_host: str | None) -> str:
+    host = client_host or "unknown"
+    return hashlib.sha256(f"host\0{host}".encode("utf-8")).hexdigest()
 
 
 class SecurityMixin:
@@ -102,20 +116,20 @@ class SecurityMixin:
                 """
                 DELETE FROM auth_rate_limits WHERE key_hash IN (
                     SELECT key_hash FROM auth_rate_limits
-                    ORDER BY updated_at ASC,key_hash ASC LIMIT ?
+                    WHERE failures<? ORDER BY updated_at ASC,key_hash ASC LIMIT ?
                 )
                 """,
-                (overflow,),
+                (AUTH_RATE_LIMIT, overflow),
             )
         elif overflow:
             self.db.execute(
                 """
                 DELETE FROM auth_rate_limits WHERE key_hash IN (
-                    SELECT key_hash FROM auth_rate_limits WHERE key_hash!=?
+                    SELECT key_hash FROM auth_rate_limits WHERE key_hash!=? AND failures<?
                     ORDER BY updated_at ASC,key_hash ASC LIMIT ?
                 )
                 """,
-                (protect_key, overflow),
+                (protect_key, AUTH_RATE_LIMIT, overflow),
             )
         after = self.db.execute("SELECT COUNT(*) FROM auth_rate_limits").fetchone()[0]
         return before - after
@@ -167,6 +181,76 @@ class SecurityMixin:
                 now, float(window), max_entries, protect_key=key_hash
             )
             return failures
+
+    def reserve_auth_attempt(
+        self, keys: list[tuple[str, int]], now: float | None = None,
+        *, window: int = AUTH_RATE_WINDOW_SECONDS,
+        max_entries: int = MAX_AUTH_RATE_ENTRIES,
+    ) -> int | None:
+        """Atomically count one attempt against every cap; refund on success.
+
+        Returns Retry-After seconds when any cap is hit (nothing counted),
+        else None. Locked rows are never evicted; a table full of locked
+        rows fails closed.
+        """
+        now = float(time.time() if now is None else now)
+        self._validate_auth_prune_values(window, max_entries)
+        with self.lock, self.db:
+            self.db.execute(
+                "DELETE FROM auth_rate_limits WHERE window_start<=?", (now - window,)
+            )
+            rows = {}
+            for key_hash, limit in keys:
+                row = self.db.execute(
+                    "SELECT * FROM auth_rate_limits WHERE key_hash=?", (key_hash,)
+                ).fetchone()
+                failures = int(row["failures"]) if row is not None else 0
+                if failures >= limit:
+                    start = float(row["window_start"]) if row is not None else now
+                    return max(1, math.ceil(window - (now - start)))
+                rows[key_hash] = row
+            new_keys = sum(1 for row in rows.values() if row is None)
+            count = self.db.execute("SELECT COUNT(*) FROM auth_rate_limits").fetchone()[0]
+            overflow = count + new_keys - max_entries
+            if overflow > 0:
+                cur = self.db.execute(
+                    """
+                    DELETE FROM auth_rate_limits WHERE key_hash IN (
+                        SELECT key_hash FROM auth_rate_limits WHERE failures<?
+                        ORDER BY updated_at ASC,key_hash ASC LIMIT ?
+                    )
+                    """,
+                    (AUTH_RATE_LIMIT, overflow),
+                )
+                if cur.rowcount < overflow:
+                    return max(1, window)
+            for key_hash, limit in keys:
+                row = rows[key_hash]
+                start = float(row["window_start"]) if row is not None else now
+                failures = (int(row["failures"]) if row is not None else 0) + 1
+                self.db.execute(
+                    """
+                    INSERT INTO auth_rate_limits(key_hash,window_start,failures,updated_at)
+                    VALUES(?,?,?,?)
+                    ON CONFLICT(key_hash) DO UPDATE SET
+                        window_start=excluded.window_start,failures=excluded.failures,
+                        updated_at=excluded.updated_at
+                    """,
+                    (key_hash, start, min(limit, failures), now),
+                )
+            return None
+
+    def refund_auth_attempt(self, keys: list[tuple[str, int]]) -> None:
+        with self.lock, self.db:
+            for key_hash, _limit in keys:
+                self.db.execute(
+                    "UPDATE auth_rate_limits SET failures=failures-1 WHERE key_hash=?",
+                    (key_hash,),
+                )
+                self.db.execute(
+                    "DELETE FROM auth_rate_limits WHERE key_hash=? AND failures<=0",
+                    (key_hash,),
+                )
 
     def reset_auth_rate_limit(self, key_hash: str) -> None:
         with self.lock, self.db:
@@ -233,5 +317,6 @@ class SecurityMixin:
 
 __all__ = [
     "AUTH_RATE_LIMIT", "AUTH_RATE_WINDOW_SECONDS", "MAX_AUTH_RATE_ENTRIES", "AccountError",
-    "SecurityMixin", "auth_rate_key",
+    "SecurityMixin", "auth_rate_key", "auth_account_key", "auth_host_key",
+    "normalize_account_name", "AUTH_ACCOUNT_RATE_LIMIT", "AUTH_HOST_RATE_LIMIT",
 ]

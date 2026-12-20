@@ -1,7 +1,8 @@
 """Offline regression gate for the Syrian/Arabizi eval case set.
 
-Synthetic only: no network, no model calls, no score claim. The live
-56-case set still needs a fresh full measure within free quota.
+Synthetic only: no network, no model calls, no score claim. The 100-case set (56 original + 44 fictional expansion cases
+SY-057..SY-100) still needs a fresh full live measure within free quota;
+behavior stays NEEDS_HUMAN_REVIEW, recordings need explicit fictional source.
 """
 import ast
 import json
@@ -33,7 +34,7 @@ def tool_sets():
 
 def test_case_ids_unique_and_sequential():
     ids = [c["id"] for c in load_cases()]
-    assert ids == [f"SY-{i:03d}" for i in range(1, len(ids) + 1)]
+    assert ids == [f"SY-{i:03d}" for i in range(1, 101)]
 
 
 def test_expected_tools_match_catalog_and_kind():

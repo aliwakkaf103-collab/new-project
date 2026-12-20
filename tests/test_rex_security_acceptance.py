@@ -7,6 +7,7 @@ not represent a browser security audit or a production identity certification.
 from __future__ import annotations
 
 import hashlib
+import os
 
 import pytest
 from fastapi.testclient import TestClient
@@ -71,16 +72,20 @@ def test_sc_02_https_and_forwarded_https_set_secure_cookie(tmp_path):
         assert response.status_code == 200
         assert "Secure" in response.headers["set-cookie"]
 
-    # The deployment proxy must sanitize this header; a direct client can only
-    # cause a Secure cookie to be requested, never disable another control.
-    with TestClient(app) as client:
-        response = client.post(
-            "/api/auth/signup",
-            headers={"x-forwarded-proto": "https"},
-            json={"name": "synthetic-forwarded", "password": PASSWORD},
-        )
-        assert response.status_code == 200
-        assert "Secure" in response.headers["set-cookie"]
+    # Forwarded proto is honored only behind an explicitly trusted proxy;
+    # the deployment proxy must sanitize this header.
+    os.environ["REX_TRUSTED_PROXY"] = "1"
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/auth/signup",
+                headers={"x-forwarded-proto": "https"},
+                json={"name": "synthetic-forwarded", "password": PASSWORD},
+            )
+            assert response.status_code == 200
+            assert "Secure" in response.headers["set-cookie"]
+    finally:
+        os.environ.pop("REX_TRUSTED_PROXY", None)
 
 
 def test_sc_03_anonymous_unknown_and_expired_sessions_fail_closed(tmp_path):
