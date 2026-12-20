@@ -44,7 +44,7 @@ def test_catalog_brain_prompt_wiring():
     entry = {i["id"]: i for i in tool_catalog()}["notification.type.set"]
     assert entry["kind"] == "write"
     assert entry["live"] is False and entry["external_action"] is False
-    assert len(tool_catalog()) == 111
+    assert len(tool_catalog()) == 112
     assert "وقّف إشعارات المهام" in model_brain.SYRIAN_SYSTEM_PROMPT
     assert "notification.type.set" in model_brain.SYRIAN_SYSTEM_PROMPT
 

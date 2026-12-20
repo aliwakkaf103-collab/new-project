@@ -70,7 +70,7 @@ def test_in_catalog_as_write_and_brain_prompt_wiring(tool):
     assert entry["live"] is False and entry["external_action"] is False
     assert tool in model_brain.WRITE_TOOLS
     assert tool in model_brain.SYRIAN_SYSTEM_PROMPT
-    assert len(tool_catalog()) == 111
+    assert len(tool_catalog()) == 112
 
 
 @pytest.mark.parametrize("tool", TOOLS)
