@@ -743,6 +743,13 @@ def create_app(
             )
         return keys
 
+    def settle_authentication_success(keys: list[tuple[str, int]]) -> None:
+        # Refund the reserved attempt on every cap, and fully reset the
+        # pair (host+account) window as before; account/host caps keep
+        # counting earlier failures against distributed guessing.
+        store.refund_auth_attempt(keys)
+        store.reset_auth_rate_limit(keys[0][0])
+
     def cookie_secure(request: Request) -> bool:
         if os.environ.get("REX_TRUSTED_PROXY") == "1":
             forwarded = request.headers.get("x-forwarded-proto", "")
@@ -914,7 +921,7 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail="account could not be created"
             ) from None
-        store.refund_auth_attempt(keys)
+        settle_authentication_success(keys)
         return session_response(request, auth, auth_payload(auth))
 
     @router.post("/api/auth/login")
@@ -925,7 +932,7 @@ def create_app(
         auth = store.login(name, payload.password, now)
         if auth is None:
             raise HTTPException(status_code=401, detail="invalid name or password")
-        store.refund_auth_attempt(keys)
+        settle_authentication_success(keys)
         return session_response(request, auth, auth_payload(auth))
 
     @router.post("/api/auth/logout")
@@ -959,7 +966,7 @@ def create_app(
         )
         if auth is None:
             raise HTTPException(status_code=401, detail="invalid name or password")
-        store.refund_auth_attempt(keys)
+        settle_authentication_success(keys)
         return session_response(request, auth, auth_payload(auth))
 
     @router.get("/api/me")

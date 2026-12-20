@@ -84,9 +84,11 @@ def test_signup_and_login_share_rate_limit_without_storing_credentials(tmp_path)
         assert int(blocked.headers["retry-after"]) > 0
         store = app.state.store
         rows = store.db.execute("SELECT * FROM auth_rate_limits").fetchall()
-        assert len(rows) == 1
-        assert payload["name"] not in rows[0]["key_hash"]
-        assert payload["password"] not in rows[0]["key_hash"]
+        # Pair, account and host caps each keep one hashed row.
+        assert len(rows) == 3
+        for row in rows:
+            assert payload["name"] not in row["key_hash"]
+            assert payload["password"] not in row["key_hash"]
 
 
 def test_login_rate_limit_returns_retry_after_and_expires(tmp_path):
