@@ -10,6 +10,7 @@ import math
 from typing import Any
 
 from .calendar import MAX_CALENDAR_EVENT_SECONDS, CalendarError
+from .people_list_privacy import execute_people_list
 from .provenance import MAX_ALIASES_PER_PERSON, ProvenanceError, identity
 from .scheduling import DEFAULT_TIMEZONE, ScheduleError, get_zone
 from .service import RexService, normalise_text, parse_datetime, parse_reminder
@@ -231,7 +232,7 @@ TOOL_DEFINITIONS = {
     },
     "people.list": {
         "title": "عرض الأشخاص المحليين", "kind": "read",
-        "description": "عرض الأشخاص المسجلين محليًا عند المستخدم (اسم وأسماء بديلة) بحد أقصى محدود وبحث اختياري بالاسم أو الاسم البديل، دون معرّفات مستخدم؛ قراءة فقط لا تضيف ولا تدمج ولا تتواصل مع أحد.",
+        "description": "عدّادات مجمّعة فقط عن الأشخاص المسجلين محليًا (عدد إجمالي مجمّع وعلاقات مجمّعة) دون أسماء أو أسماء بديلة أو معرّفات أو تواريخ دقيقة؛ الأسماء تظهر للمستخدم فقط في واجهته المحلية. قراءة فقط لا تضيف ولا تدمج ولا تتواصل مع أحد.",
     },
     "memory.review": {
         "title": "عرض قائمة مراجعة الذاكرة المحلية", "kind": "read",
@@ -3468,8 +3469,14 @@ def execute_local_tool(
     now: float,
     *,
     manage_transaction: bool = True,
+    audience: str = "model",
 ) -> dict[str, Any]:
-    """Execute one validated local tool; write callers control the outer transaction."""
+    """Execute one validated local tool; write callers control the outer transaction.
+
+    ``audience`` defaults to "model" (fail-closed): identifying reads
+    such as people.list return a de-identified projection unless an
+    authenticated owner route explicitly passes audience="owner".
+    """
     tool, args = normalize_tool_call(tool, arguments, now)
     if tool == "memory.search":
         rows = store.list_memories(user_id, query=args["query"])[:20]
@@ -3585,34 +3592,16 @@ def execute_local_tool(
             "citation_scope": "owner_only",
         }
     elif tool == "people.list":
-        # Owner-scoped registry read: name + aliases only, no user_id,
-        # no contact details (none are stored), and nothing merged,
-        # added, or contacted. Query matches name or alias locally.
-        rows = store.list_people(user_id)
-        if args["query"]:
-            wanted = normalise_text(args["query"])
-            rows = [
-                r for r in rows
-                if wanted in normalise_text(r.get("name", ""))
-                or any(wanted in normalise_text(alias)
-                       for alias in (r.get("aliases") or []))
-            ]
-        result = {
-            "items": [
-                {
-                    "id": r["id"], "name": r["name"],
-                    "aliases": list(r.get("aliases") or [])[:20],
-                    "created_at": r.get("created_at"),
-                    "updated_at": r.get("updated_at"),
-                }
-                for r in rows[:args["limit"]]
-            ],
-            "total": len(rows),
-            "truncated": len(rows) > args["limit"],
-            "live": False,
-            "external_delivery": False,
-            "citation_scope": "owner_only",
-        }
+        # Audience split (wave5-5): the model audience gets counts only
+        # and its query is dropped, so names/aliases/ids/dates never
+        # reach an external model and a guessed name cannot be probed.
+        # Only an authenticated owner route may pass audience="owner"
+        # for the local name/alias shape; /api/people already serves
+        # the owner UI directly from the store.
+        result = execute_people_list(
+            store.list_people(user_id), audience=audience,
+            query=args["query"] or "", limit=args["limit"],
+            normalise=normalise_text)
     elif tool == "goal.list":
         rows = store.list_goals(
             user_id,

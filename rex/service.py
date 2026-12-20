@@ -2723,9 +2723,9 @@ class RexService:
         if re.match(r"^(?:شو اهدافي|شنو اهدافي|اهدافي|my goals|goals)$", cleaned):
             goals = self.store.list_goals(user_id)
             if not goals:
-                return self._response("ما في أهدافي محفوظة هلق.")
+                return self._response("ما في أهداف محفوظة عندك هلق.")
             lines = [f"• {row['title']} — {row['status']} ({row['progress']}%)" for row in goals]
-            return self._response("أهدافي:\n" + "\n".join(lines), goals=goals)
+            return self._response("أهدافك:\n" + "\n".join(lines), goals=goals)
 
         complete_goal = re.match(
             r"^(?:انجز|أنجز|complete)\s+(?:ال)?هدف\s+(.+)$", cleaned, re.IGNORECASE
@@ -2751,7 +2751,7 @@ class RexService:
                 row = self.store.complete_goal(user_id, matches[0]["id"], now=now)
             except StoreError:
                 return self._response("تعذر إكمال الهدف. جرّب من واجهة الأهداف.")
-            return self._response(f"أنجزت هدف: {row['title']}", goal=row)
+            return self._response(f"علّمت هدفك كمكتمل: {row['title']}", goal=row)
 
         delete_goal = re.match(
             r"^(?:احذف|حذف|delete)\s+(?:ال)?هدف\s+(.+)$", cleaned, re.IGNORECASE
@@ -2785,7 +2785,7 @@ class RexService:
             if not memories:
                 return self._response("ما في شي محفوظ عندي هلق.")
             lines = [f"• {row['memory_key']}: {row['value']}" for row in memories]
-            return self._response("المحفوظات لديك:\n" + "\n".join(lines), memories=memories)
+            return self._response("المحفوظات عندي:\n" + "\n".join(lines), memories=memories)
 
         save = re.match(r"^(?:تذكر|احفظ|remember)\s+(?:ان\s+|that\s+)?(.+)$", cleaned, re.IGNORECASE)
         if save:

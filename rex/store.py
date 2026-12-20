@@ -1017,7 +1017,9 @@ class Store(
                 (user_id, name, record, now),
             )
             self._audit_locked(user_id, "user.created", {}, now)
-        token, csrf, _ = self.new_session(user_id, now)
+        session = self.new_session(user_id, now)
+        assert session is not None  # no expected record: cannot be stale
+        token, csrf, _ = session
         return {"id": user_id, "name": name, "token": token, "csrf": csrf}
 
     def login(self, name: str, password: str, now: float | None = None) -> dict[str, str] | None:
@@ -1031,7 +1033,15 @@ class Store(
             )
         if not _password_matches(password, row["password"] if row else None):
             return None
-        token, csrf, _ = self.new_session(row["id"], now)
+        # F1: session issuance re-checks the verified record inside the
+        # session transaction, so a password change that revoked all
+        # sessions during PBKDF2 cannot be undone by this login.
+        session = self.new_session(
+            row["id"], now, expected_password_record=row["password"]
+        )
+        if session is None:
+            return None
+        token, csrf, _ = session
         return {"id": row["id"], "name": row["name"], "token": token, "csrf": csrf}
 
     def user(self, user_id: str) -> dict[str, str] | None:
@@ -1039,12 +1049,23 @@ class Store(
             row = self.db.execute("SELECT id,name FROM users WHERE id=?", (user_id,)).fetchone()
         return _as_dict(row)
 
-    def new_session(self, user_id: str, now: float | None = None) -> tuple[str, str, float]:
+    def new_session(
+        self, user_id: str, now: float | None = None,
+        *, expected_password_record: str | None = None,
+    ) -> tuple[str, str, float] | None:
         now = time.time() if now is None else now
         token = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(24)
         expires = now + SESSION_TTL
         with self.lock, self.db:
+            if expected_password_record is not None:
+                current = self.db.execute(
+                    "SELECT password FROM users WHERE id=?", (user_id,)
+                ).fetchone()
+                if current is None or not hmac.compare_digest(
+                    current["password"], expected_password_record
+                ):
+                    return None
             self.db.execute("DELETE FROM sessions WHERE expires_at<=?", (now,))
             self.db.execute(
                 "INSERT INTO sessions(token_hash,user_id,csrf,expires_at,created_at) VALUES(?,?,?,?,?)",
@@ -1082,12 +1103,22 @@ class Store(
             return None
         record = _password_record(new)
         with self.lock, self.db:
-            self.db.execute(
-                "UPDATE users SET password=? WHERE id=?", (record, user_id)
+            # F1: only the caller whose verified record is still current
+            # may rotate it; a concurrent change wins and this one fails.
+            updated = self.db.execute(
+                "UPDATE users SET password=? WHERE id=? AND password=?",
+                (record, user_id, row["password"]),
             )
+            if updated.rowcount != 1:
+                return None
             self.db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
             self._audit_locked(user_id, "user.password_changed", {}, now)
-        token, csrf, _ = self.new_session(user_id, now)
+        session = self.new_session(
+            user_id, now, expected_password_record=record
+        )
+        if session is None:
+            return None
+        token, csrf, _ = session
         return {"id": user_id, "name": row["name"], "token": token, "csrf": csrf}
 
     def session(self, token: str | None, now: float | None = None) -> dict[str, Any] | None:
@@ -5405,6 +5436,14 @@ class Store(
 
                 is_tool = row["action"].startswith("local_tool:")
                 result: dict[str, Any] | None = None
+                if is_tool and executor is None:
+                    # F2: wrong endpoint (generic execute) refuses cleanly;
+                    # the approved tool card is not invalidated/burned.
+                    self.db.rollback()
+                    raise ApprovalError(
+                        "tool approval requires the tool execute route",
+                        "invalid_state",
+                    )
                 if is_tool:
                     tool = row["action"][len("local_tool:"):]
                     if (
@@ -5563,7 +5602,13 @@ class Store(
         result = []
         for row in rows:
             item = dict(row)
-            item["data"] = json.loads(item["data"])
+            try:
+                parsed = json.loads(item["data"])
+            except (TypeError, ValueError):
+                parsed = None
+            # F4: malformed/tampered rows surface as a marker, never 500
+            # and never the raw cell contents.
+            item["data"] = parsed if isinstance(parsed, dict) else {"malformed": True}
             result.append(item)
         return result
 
@@ -5587,9 +5632,15 @@ class Store(
                     seen = True
                     if row["prev_hash"] != previous:
                         return "broken_link"
+                    try:
+                        data = json.loads(row["data"])
+                    except (TypeError, ValueError):
+                        return "broken_hash"
+                    if not isinstance(data, dict):
+                        return "broken_hash"
                     material = canonical_json({
                         "user_id": row["user_id"], "event": row["event"],
-                        "data": json.loads(row["data"]),
+                        "data": data,
                         "prev_hash": row["prev_hash"],
                         "created_at": row["created_at"],
                     })

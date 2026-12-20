@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .body_limit import BodyLimitMiddleware
 from .calendar import (
     MAX_CALENDAR_CONFLICT_PREVIEW_ITEMS,
     MAX_CALENDAR_CONFLICT_REPORT_ITEMS,
@@ -100,6 +101,7 @@ from .security import (
     auth_host_key,
     auth_rate_key,
 )
+from .model_privacy import DISCLOSURE_AR, DISCLOSURE_VERSION
 from .service import RexService, local_label, parse_datetime, parse_reminder
 from .specialists import review_local_proposal, specialist_catalog
 from .storage_crypto import ENCRYPTED_BACKUP_FORMAT
@@ -469,6 +471,15 @@ class ConversationPreferencesIn(BaseModel):
     clear: bool = False
 
 
+class ModelPrivacyIn(BaseModel):
+    opt_in: bool
+    # Version of the disclosure the user actually saw; opting in against
+    # a stale disclosure is refused, never silently upgraded.
+    disclosure_version: int = Field(ge=0)
+    sensitive_mode: Literal["block", "redact", "ask"] = "block"
+    allow_fallback_resend: bool = True
+
+
 class ApprovalIn(BaseModel):
     action: str = Field(min_length=1, max_length=120)
     payload: dict[str, Any]
@@ -660,6 +671,7 @@ def create_app(
         yield
 
     app = FastAPI(title="Rex V1", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(BodyLimitMiddleware)
     if store.storage_encrypted:
         try:
             import sqlcipher3
@@ -727,28 +739,32 @@ def create_app(
 
     def reserve_authentication(
         request: Request, name: str
-    ) -> list[tuple[str, int]]:
+    ) -> tuple[list[tuple[str, int]], dict[str, float]]:
         host = request.client.host if request.client is not None else None
         keys = [
             (authentication_key(request, name), AUTH_RATE_LIMIT),
             (auth_account_key(name), AUTH_ACCOUNT_RATE_LIMIT),
             (auth_host_key(host), AUTH_HOST_RATE_LIMIT),
         ]
-        retry_after = store.reserve_auth_attempt(keys, clock())
+        retry_after, windows = store.reserve_auth_attempt_windowed(keys, clock())
         if retry_after is not None:
             raise HTTPException(
                 status_code=429,
                 detail="too many authentication attempts; try again later",
                 headers={"Retry-After": str(retry_after)},
             )
-        return keys
+        return keys, windows
 
-    def settle_authentication_success(keys: list[tuple[str, int]]) -> None:
+    def settle_authentication_success(
+        keys: list[tuple[str, int]], windows: dict[str, float]
+    ) -> None:
         # Refund the reserved attempt on every cap, and fully reset the
         # pair (host+account) window as before; account/host caps keep
-        # counting earlier failures against distributed guessing.
-        store.refund_auth_attempt(keys)
-        store.reset_auth_rate_limit(keys[0][0])
+        # counting earlier failures against distributed guessing. F3:
+        # refund/reset are bound to the reservation windows, so a success
+        # settling after a window roll cannot erase fresh failures.
+        store.refund_auth_attempt(keys, windows)
+        store.reset_auth_rate_limit(keys[0][0], windows.get(keys[0][0]))
 
     def cookie_secure(request: Request) -> bool:
         if os.environ.get("REX_TRUSTED_PROXY") == "1":
@@ -913,7 +929,7 @@ def create_app(
         name = payload.name.strip()
         if not name:
             raise HTTPException(status_code=400, detail="account could not be created")
-        keys = reserve_authentication(request, name)
+        keys, windows = reserve_authentication(request, name)
         now = clock()
         try:
             auth = store.create_user(name, payload.password, now)
@@ -921,18 +937,18 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail="account could not be created"
             ) from None
-        settle_authentication_success(keys)
+        settle_authentication_success(keys, windows)
         return session_response(request, auth, auth_payload(auth))
 
     @router.post("/api/auth/login")
     def login(payload: AuthIn, request: Request) -> JSONResponse:
         name = payload.name.strip()
-        keys = reserve_authentication(request, name)
+        keys, windows = reserve_authentication(request, name)
         now = clock()
         auth = store.login(name, payload.password, now)
         if auth is None:
             raise HTTPException(status_code=401, detail="invalid name or password")
-        settle_authentication_success(keys)
+        settle_authentication_success(keys, windows)
         return session_response(request, auth, auth_payload(auth))
 
     @router.post("/api/auth/logout")
@@ -959,14 +975,14 @@ def create_app(
         if payload.new_password == payload.current_password:
             raise HTTPException(status_code=400, detail="password unchanged")
         user = store.user(context.user_id)
-        keys = reserve_authentication(request, user["name"])
+        keys, windows = reserve_authentication(request, user["name"])
         auth = store.change_password(
             context.user_id, payload.current_password, payload.new_password,
             request.cookies.get(COOKIE), clock(),
         )
         if auth is None:
             raise HTTPException(status_code=401, detail="invalid name or password")
-        settle_authentication_success(keys)
+        settle_authentication_success(keys, windows)
         return session_response(request, auth, auth_payload(auth))
 
     @router.get("/api/me")
@@ -1771,6 +1787,41 @@ def create_app(
             "data_only": True, "live": False,
         }
 
+    @router.get("/api/model-privacy")
+    def model_privacy(context: AuthContext = Depends(current_user)) -> dict[str, Any]:
+        # Disclosure text comes from rex.model_privacy only: one source
+        # of truth, so the UI can never promise more than the gate does.
+        return {
+            "item": store.get_model_privacy_prefs(context.user_id),
+            "disclosure_ar": DISCLOSURE_AR,
+            "disclosure_version": DISCLOSURE_VERSION,
+            "provider": "Groq",
+            "what_leaves_ar": [
+                "رسالتك الحالية بس، لتوليد الرد",
+            ],
+            "never_leaves_ar": [
+                "الذاكرة", "الملفات", "تاريخ المحادثة",
+                "بيانات الأشخاص", "المفاتيح وكلمات السر",
+            ],
+            "live": False,
+        }
+
+    @router.patch("/api/model-privacy")
+    def update_model_privacy(
+        payload: ModelPrivacyIn, context: AuthContext = Depends(write_user)
+    ) -> dict[str, Any]:
+        if payload.opt_in and payload.disclosure_version != DISCLOSURE_VERSION:
+            raise HTTPException(
+                status_code=409, detail="disclosure_update_required")
+        store.set_model_privacy_prefs(
+            context.user_id, opt_in=payload.opt_in,
+            disclosure_version=payload.disclosure_version,
+            sensitive_mode=payload.sensitive_mode,
+            allow_fallback_resend=payload.allow_fallback_resend,
+            now=clock())
+        return {"item": store.get_model_privacy_prefs(context.user_id),
+                "disclosure_version": DISCLOSURE_VERSION, "live": False}
+
     @router.post("/api/chat")
     def chat(payload: ChatIn, context: AuthContext = Depends(write_user)) -> dict[str, Any]:
         return service.chat(context.user_id, payload.text)
@@ -1877,7 +1928,9 @@ def create_app(
         tool, arguments = normalize_tool_call(payload.tool, payload.arguments, now)
         approval_payload = {"tool": tool, "arguments": arguments}
         if tool in READ_ONLY_TOOLS:
-            result = execute_local_tool(store, context.user_id, tool, arguments, now)
+            result = execute_local_tool(
+                store, context.user_id, tool, arguments, now,
+                audience="owner")
             store.record_event(context.user_id, "tool.executed", {"tool": tool}, now)
             return JSONResponse(result)
         if payload.approval_id is None:
@@ -2402,6 +2455,11 @@ def create_app(
         action = payload.action.strip()
         if action.startswith("local_tool:"):
             raise HTTPException(status_code=422, detail="local_tool approvals require tool review")
+        if action.startswith(FACTORY_ACTION_PREFIX):
+            raise HTTPException(
+                status_code=422,
+                detail="integration_factory approvals require factory review",
+            )
         row = store.create_approval(
             context.user_id, action, payload.payload, clock(),
             preview=store.build_approval_preview(action, payload.payload))
@@ -2429,7 +2487,16 @@ def create_app(
         now = clock()
         approval = store.get_approval(context.user_id, approval_id)
         executor = None
+        if approval is not None and approval["action"].startswith("local_tool:"):
+            # F2: refuse without invalidating the approved tool card.
+            raise HTTPException(
+                status_code=422,
+                detail="local_tool approvals require the tool execute route",
+            )
         if approval is not None and approval["action"].startswith(FACTORY_ACTION_PREFIX):
+            # F2: generic execute must pass the same strict factory
+            # validation as the factory routes before any executor runs.
+            get_factory_approval(context.user_id, approval_id)
             executor = factory_executor(now)
         return store.execute_approval(
             context.user_id, approval_id, payload.payload, now, executor=executor

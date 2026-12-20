@@ -188,11 +188,22 @@ class SecurityMixin:
         *, window: int = AUTH_RATE_WINDOW_SECONDS,
         max_entries: int = MAX_AUTH_RATE_ENTRIES,
     ) -> int | None:
+        retry_after, _windows = self.reserve_auth_attempt_windowed(
+            keys, now, window=window, max_entries=max_entries
+        )
+        return retry_after
+
+    def reserve_auth_attempt_windowed(
+        self, keys: list[tuple[str, int]], now: float | None = None,
+        *, window: int = AUTH_RATE_WINDOW_SECONDS,
+        max_entries: int = MAX_AUTH_RATE_ENTRIES,
+    ) -> tuple[int | None, dict[str, float]]:
         """Atomically count one attempt against every cap; refund on success.
 
         Returns Retry-After seconds when any cap is hit (nothing counted),
-        else None. Locked rows are never evicted; a table full of locked
-        rows fails closed.
+        else None, plus each key's reservation window_start so refund/reset
+        can be bound to that exact window (F3). Locked rows are never
+        evicted; a table full of locked rows fails closed.
         """
         now = float(time.time() if now is None else now)
         self._validate_auth_prune_values(window, max_entries)
@@ -208,7 +219,7 @@ class SecurityMixin:
                 failures = int(row["failures"]) if row is not None else 0
                 if failures >= limit:
                     start = float(row["window_start"]) if row is not None else now
-                    return max(1, math.ceil(window - (now - start)))
+                    return max(1, math.ceil(window - (now - start))), {}
                 rows[key_hash] = row
             new_keys = sum(1 for row in rows.values() if row is None)
             count = self.db.execute("SELECT COUNT(*) FROM auth_rate_limits").fetchone()[0]
@@ -224,10 +235,12 @@ class SecurityMixin:
                     (AUTH_RATE_LIMIT, overflow),
                 )
                 if cur.rowcount < overflow:
-                    return max(1, window)
+                    return max(1, window), {}
+            windows: dict[str, float] = {}
             for key_hash, limit in keys:
                 row = rows[key_hash]
                 start = float(row["window_start"]) if row is not None else now
+                windows[key_hash] = start
                 failures = (int(row["failures"]) if row is not None else 0) + 1
                 self.db.execute(
                     """
@@ -239,23 +252,54 @@ class SecurityMixin:
                     """,
                     (key_hash, start, min(limit, failures), now),
                 )
-            return None
+            return None, windows
 
-    def refund_auth_attempt(self, keys: list[tuple[str, int]]) -> None:
+    def refund_auth_attempt(
+        self, keys: list[tuple[str, int]],
+        windows: dict[str, float] | None = None,
+    ) -> None:
+        # F3: when reservation windows are supplied, only that exact
+        # window is refunded; a rolled-over window is never decremented.
         with self.lock, self.db:
             for key_hash, _limit in keys:
-                self.db.execute(
-                    "UPDATE auth_rate_limits SET failures=failures-1 WHERE key_hash=?",
-                    (key_hash,),
-                )
-                self.db.execute(
-                    "DELETE FROM auth_rate_limits WHERE key_hash=? AND failures<=0",
-                    (key_hash,),
-                )
+                window_start = windows.get(key_hash) if windows else None
+                if window_start is None:
+                    self.db.execute(
+                        "UPDATE auth_rate_limits SET failures=failures-1 "
+                        "WHERE key_hash=?",
+                        (key_hash,),
+                    )
+                    self.db.execute(
+                        "DELETE FROM auth_rate_limits "
+                        "WHERE key_hash=? AND failures<=0",
+                        (key_hash,),
+                    )
+                else:
+                    self.db.execute(
+                        "UPDATE auth_rate_limits SET failures=failures-1 "
+                        "WHERE key_hash=? AND window_start=?",
+                        (key_hash, window_start),
+                    )
+                    self.db.execute(
+                        "DELETE FROM auth_rate_limits WHERE key_hash=? "
+                        "AND window_start=? AND failures<=0",
+                        (key_hash, window_start),
+                    )
 
-    def reset_auth_rate_limit(self, key_hash: str) -> None:
+    def reset_auth_rate_limit(
+        self, key_hash: str, window_start: float | None = None
+    ) -> None:
         with self.lock, self.db:
-            self.db.execute("DELETE FROM auth_rate_limits WHERE key_hash=?", (key_hash,))
+            if window_start is None:
+                self.db.execute(
+                    "DELETE FROM auth_rate_limits WHERE key_hash=?", (key_hash,)
+                )
+            else:
+                self.db.execute(
+                    "DELETE FROM auth_rate_limits "
+                    "WHERE key_hash=? AND window_start=?",
+                    (key_hash, window_start),
+                )
 
     def _account_table_counts(self, user_id: str) -> dict[str, int]:
         """Count every table with an owner column, including additive batches."""

@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from rex.app import create_app
 from rex.google_readonly import (
     GOOGLE_READ_ONLY_OPERATIONS,
+    GOOGLE_READ_ONLY_SCOPE_SET,
     GOOGLE_READ_ONLY_SCOPES,
     google_readonly_plan,
 )
@@ -23,17 +24,17 @@ def test_google_plan_is_read_only_disabled_and_allowlisted():
     assert plan["oauth_enabled"] is False
     assert plan["real_account_connections"] is False
     assert plan["read_only"] is True
-    assert set(plan["scopes"]) == set(GOOGLE_READ_ONLY_SCOPES.values())
+    assert set(plan["scopes"]) <= GOOGLE_READ_ONLY_SCOPE_SET
     assert len(plan["operations"]) == len(GOOGLE_READ_ONLY_OPERATIONS)
     assert all(item["method"] == "GET" for item in plan["operations"])
-    assert all(item["scope"].endswith(".readonly") for item in plan["operations"])
+    assert all(item["scope"] in GOOGLE_READ_ONLY_SCOPE_SET for item in plan["operations"])
     assert all(item["endpoint"].startswith("https://www.googleapis.com/") for item in plan["operations"])
 
 
 def test_google_plan_can_select_one_read_and_rejects_writes():
     selected = google_readonly_plan("calendar.list")
     assert [item["operation"] for item in selected["operations"]] == ["calendar.list"]
-    assert selected["scopes"] == [GOOGLE_READ_ONLY_SCOPES["calendar"]]
+    assert selected["scopes"] == [GOOGLE_READ_ONLY_SCOPES["calendar"][0]]
     for operation in ("calendar.insert", "gmail.send", "drive.delete", "unknown"):
         with pytest.raises(IntegrationError):
             google_readonly_plan(operation)
@@ -76,8 +77,8 @@ def test_service_scope_manifests_carry_consent_and_activation_blockers():
 
     for service in GOOGLE_SERVICES:
         manifest = manifests["services"][service]
-        assert manifest["scope"] == GOOGLE_READ_ONLY_SCOPES[service]
-        assert manifest["scope"].endswith(".readonly")
+        assert manifest["scopes"] == list(GOOGLE_READ_ONLY_SCOPES[service])
+        assert manifest["scope"] == GOOGLE_READ_ONLY_SCOPES[service][0]
         assert manifest["method_allowlist"] == ["GET"]
         assert all(item["method"] == "GET" for item in manifest["operations"])
         assert manifest["operations"], service
@@ -92,8 +93,8 @@ def test_service_scope_manifests_carry_consent_and_activation_blockers():
         blockers = manifest["activation_blockers"]
         assert any("owner explicit approval" in item for item in blockers)
         assert any("zero-spend" in item and "no paid fallback" in item for item in blockers)
-        assert any("readonly scope review" in item for item in blockers)
-        assert any(service in item and ".readonly" in item for item in blockers)
+        assert any("narrow metadata/list readonly scopes only" in item for item in blockers)
+        assert any(service in item and "access is limited to" in item for item in blockers)
         assert manifest["fixture_evidence"]["source"] == f"synthetic://{service}"
         assert manifest["fixture_evidence"]["real_account_data"] is False
         assert manifest["oauth_enabled"] is False
@@ -124,7 +125,7 @@ def test_operation_catalog_is_get_only_and_fails_closed_on_unknown_service_or_sc
     assert names == set(GOOGLE_READ_ONLY_OPERATIONS)
     assert all(item["method"] == "GET" for item in catalog["operations"])
     assert all(
-        item["scope"] in set(GOOGLE_READ_ONLY_SCOPES.values())
+        item["scope"] in GOOGLE_READ_ONLY_SCOPE_SET
         for item in catalog["operations"]
     )
     assert "calendar.events.list" in names
@@ -134,7 +135,7 @@ def test_operation_catalog_is_get_only_and_fails_closed_on_unknown_service_or_sc
     assert {item["operation"] for item in calendar["operations"]} == {
         "calendar.list", "calendar.events.list",
     }
-    gmail_scope = google_operations_catalog(scope=GOOGLE_READ_ONLY_SCOPES["gmail"])
+    gmail_scope = google_operations_catalog(scope=GOOGLE_READ_ONLY_SCOPES["gmail"][0])
     assert {item["operation"] for item in gmail_scope["operations"]} == {
         "gmail.list", "gmail.labels.list",
     }
@@ -156,7 +157,7 @@ def test_resolve_readonly_scope_and_catalog_validation_fail_closed():
         validate_readonly_catalog,
     )
 
-    for scope in GOOGLE_READ_ONLY_SCOPES.values():
+    for scope in GOOGLE_READ_ONLY_SCOPE_SET:
         assert resolve_readonly_scope(scope) == scope
     for bad in (
         "https://www.googleapis.com/auth/calendar",
@@ -172,7 +173,7 @@ def test_resolve_readonly_scope_and_catalog_validation_fail_closed():
     # The shipped catalog passes its own gate...
     validate_readonly_catalog()
     # ...and malformed catalogs fail closed instead of loading.
-    ok_scope = GOOGLE_READ_ONLY_SCOPES["calendar"]
+    ok_scope = GOOGLE_READ_ONLY_SCOPES["calendar"][0]
     with pytest.raises(IntegrationError):
         validate_readonly_catalog({})
     with pytest.raises(IntegrationError):
