@@ -161,7 +161,7 @@ def _as_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
-def _file_as_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+def _file_as_dict(row: sqlite3.Row | None, now: float | None = None) -> dict[str, Any] | None:
     if row is None:
         return None
     result = dict(row)
@@ -174,7 +174,15 @@ def _file_as_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     result["overview"] = overview if isinstance(overview, dict) else {}
     if "retain_extracted_text" in result:
         result["retain_extracted_text"] = bool(result["retain_extracted_text"])
-    result["retained_text_available"] = bool(row.keys() and "retained_text_json" in row.keys() and row["retained_text_json"])
+    expired = bool(
+        now is not None and result.get("retention_expires_at") is not None
+        and float(result["retention_expires_at"]) <= now)
+    if expired:  # pure read: filter expired retained text, mutate nothing
+        result["retain_extracted_text"] = False
+        result["retention_expires_at"] = None
+    result["retained_text_available"] = bool(
+        not expired and row.keys() and "retained_text_json" in row.keys()
+        and row["retained_text_json"])
     return result
 
 
@@ -4664,13 +4672,13 @@ class Store(
         the attachment commit or roll back together; the caller then
         owns commit/rollback and this method never issues either.
         """
-        from .tools import READ_ONLY_TOOLS, normalize_tool_call
+        from .tools import LONG_TASK_ATTACH_TOOLS, normalize_tool_call
 
         now = time.time() if now is None else now
         if isinstance(step_index, bool) or not isinstance(step_index, int):
             raise LongTaskError("invalid long-task step")
-        if tool not in READ_ONLY_TOOLS:
-            raise LongTaskError("long tasks allow read-only tools only", "approval_required")
+        if tool not in LONG_TASK_ATTACH_TOOLS:
+            raise LongTaskError("attach_not_allowed", "attach_not_allowed")
         tool, arguments = normalize_tool_call(tool, arguments, now)
         transaction = self.db if _manage_transaction else nullcontext()
         with self.lock, transaction:
@@ -4798,15 +4806,18 @@ class Store(
                 ).fetchone()
                 tool_result: dict[str, Any] | None = None
                 if tool_row is not None:
-                    from .tools import READ_ONLY_TOOLS, execute_local_tool
+                    from .tools import LONG_TASK_ATTACH_TOOLS, execute_local_tool
 
-                    if tool_row["tool"] not in READ_ONLY_TOOLS:
-                        raise LongTaskError(
-                            "write tools require the explicit approval endpoint", "approval_required"
-                        )
+                    if tool_row["tool"] not in LONG_TASK_ATTACH_TOOLS:
+                        raise LongTaskError("attach_not_allowed", "attach_not_allowed")
                     tool_result = execute_local_tool(
                         self, user_id, tool_row["tool"], json.loads(tool_row["arguments"]), now
                     )
+                    encoded = canonical_json(tool_result).encode("utf-8")
+                    if len(encoded) > 4000:  # retained-result cap
+                        tool_result = {"tool": tool_row["tool"], "truncated": True,
+                                       "original_bytes": len(encoded),
+                                       "result": None}
                     self.db.execute(
                         """
                         UPDATE long_task_tools SET status='completed',result=?,updated_at=?
@@ -5820,15 +5831,15 @@ class Store(
         self, user_id: str, file_id: str, now: float | None = None
     ) -> dict[str, Any] | None:
         now = float(time.time() if now is None else now)
-        self.purge_expired_retention(user_id, now)
         with self.lock:
             row = self.db.execute(
                 """
                 SELECT file_metadata.retained_text_json,file_metadata.retention_expires_at
                 FROM file_metadata JOIN files ON files.id=file_metadata.file_id
                 WHERE files.user_id=? AND files.id=? AND file_metadata.retain_extracted_text=1
+                    AND (file_metadata.retention_expires_at IS NULL OR file_metadata.retention_expires_at>?)
                 """,
-                (user_id, file_id),
+                (user_id, file_id, now),
             ).fetchone()
         if row is None or not row["retained_text_json"]:
             return None
@@ -5854,6 +5865,8 @@ class Store(
         if not isinstance(retain_extracted_text, bool):
             raise StoreError("invalid file retention choice")
         now = float(time.time() if now is None else now)
+        if _manage_transaction:  # explicit write path purges expired text
+            self.purge_expired_retention(user_id, now)
         row = self.get_file(user_id, file_id, now=now)
         if row is None:
             return None
@@ -5891,10 +5904,7 @@ class Store(
         else:
             with self.lock:
                 _write()
-        # No ``now`` here: get_file(now=...) purges expired
-        # retention in its own transaction, which would commit an
-        # approval transaction the caller still owns.
-        return self.get_file(user_id, file_id)
+        return self.get_file(user_id, file_id, now=now)
 
     def add_file(
         self, user_id: str, name: str, mime: str, content: str, now: float | None = None,
@@ -6014,8 +6024,7 @@ class Store(
         return dict(row) if row else {}
 
     def list_files(self, user_id: str, now: float | None = None) -> list[dict[str, Any]]:
-        if now is not None:
-            self.purge_expired_retention(user_id, now)
+        now = float(time.time() if now is None else now)
         with self.lock:
             rows = self.db.execute(
                 """
@@ -6031,13 +6040,12 @@ class Store(
                 """,
                 (user_id,),
             ).fetchall()
-        return [_file_as_dict(row) or {} for row in rows]
+        return [_file_as_dict(row, now) or {} for row in rows]
 
     def get_file(
         self, user_id: str, file_id: str, now: float | None = None
     ) -> dict[str, Any] | None:
-        if now is not None:
-            self.purge_expired_retention(user_id, now)
+        now = float(time.time() if now is None else now)
         with self.lock:
             row = self.db.execute(
                 """
@@ -6052,7 +6060,7 @@ class Store(
                 """,
                 (file_id, user_id),
             ).fetchone()
-        return _file_as_dict(row)
+        return _file_as_dict(row, now)
 
     def delete_file(self, user_id: str, file_id: str, now: float | None = None) -> bool:
         now = time.time() if now is None else now
@@ -7793,7 +7801,7 @@ class Store(
         tools = item.get("tools", [])
         if not isinstance(tools, list) or len(tools) > len(steps):
             raise StoreError("invalid long-task tool backup")
-        from .tools import READ_ONLY_TOOLS, normalize_tool_call
+        from .tools import LONG_TASK_ATTACH_TOOLS, normalize_tool_call
 
         validated_tools = []
         seen_steps: set[int] = set()
@@ -7808,8 +7816,8 @@ class Store(
                 raise StoreError("invalid long-task tool step")
             seen_steps.add(step_index)
             tool_name = tool.get("tool")
-            if tool_name not in READ_ONLY_TOOLS:
-                raise StoreError("long-task backup contains a non-read-only tool")
+            if tool_name not in LONG_TASK_ATTACH_TOOLS:
+                raise StoreError("long-task backup contains a non-allowlisted tool")
             tool_name, arguments = normalize_tool_call(
                 tool_name, tool.get("arguments"), created_at
             )
@@ -7823,7 +7831,7 @@ class Store(
                 raise StoreError("pending tool backup cannot contain a result")
             if tool_status == "completed" and step_index not in effects:
                 raise StoreError("completed tool backup is missing its effect")
-            if result is not None and len(canonical_json(result).encode("utf-8")) > MAX_TOOL_RESULT_BYTES:
+            if result is not None and len(canonical_json(result).encode("utf-8")) > 4000:
                 raise StoreError("tool result exceeds the backup safety bound")
             validated_tools.append({
                 "step_index": step_index,

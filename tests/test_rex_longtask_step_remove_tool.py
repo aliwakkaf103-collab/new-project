@@ -142,7 +142,7 @@ def test_real_sqlite_remove_shifts_attached_and_backup(tmp_path):
     task = store.create_long_task(
         uid, "خطة", ["أ", "ب", "ج", "د"], now=NOW)
     tid = task["id"]
-    store.attach_long_task_tool(uid, tid, 3, "task.list", {}, now=NOW)
+    store.attach_long_task_tool(uid, tid, 3, "memory.search", {"query": "x"}, now=NOW)
     # Review-time resolver rejects the attached step visibly, so no
     # dead approval card is created for a removal that cannot run.
     with pytest.raises(ToolError):
