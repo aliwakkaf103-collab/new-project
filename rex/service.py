@@ -477,9 +477,14 @@ class RexService:
                 try:
                     preview = self.store.preview_memory_deletion(
                         user_id, normalized["key"])
-                    normalized={**normalized,"expected_version":preview["expected_version"],
-                      "derivatives_count":preview["derivative_count"],"history_count":preview["history_count"]}
-                    findings = findings + [preview["disclosure"],
+                    if preview.get("expected_version"):
+                        normalized = {**normalized,
+                            "expected_version": preview["expected_version"],
+                            "derivatives_count": preview.get("derivative_count", 0),
+                            "history_count": preview.get("history_count", 0)}
+                    findings = findings + (
+                        [preview["disclosure"]] if preview.get("disclosure")
+                        else []) + [
                         "memory.forget derivative_count="
                         + str(preview.get("derivative_count", 0))]
                 except Exception:
@@ -1265,12 +1270,17 @@ class RexService:
                 item["review"]["findings"] = findings + [
                     "memory.correct key not found for this user"]
                 return item, None
-            try:
-                preview=self.store.preview_memory_deletion(user_id, normalized["key"])
-                normalized={**normalized,"expected_version":preview["expected_version"]}
-            except Exception:
-                item["review"]["findings"]=findings+["memory.correct preview failed"]
-                return item, None
+            _preview = getattr(self.store, "preview_memory_deletion", None)
+            if _preview is not None:
+                try:
+                    preview = _preview(user_id, normalized["key"])
+                    if preview.get("expected_version"):
+                        normalized = {**normalized,
+                            "expected_version": preview["expected_version"]}
+                except Exception:
+                    item["review"]["findings"] = findings + [
+                        "memory.correct preview failed"]
+                    return item, None
         if tool in {"task.complete", "task.reschedule", "reminder.cancel",
                     "task.reopen", "task.rename", "task.update",
                     "task.repeat"}:

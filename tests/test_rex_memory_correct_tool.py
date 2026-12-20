@@ -25,10 +25,11 @@ class RecordingStore:
         self.calls = []
 
     def patch_memory(self, user_id, key, changes, now=None,
-                     _manage_transaction=True):
+                     _manage_transaction=True, _expected_version=None):
         self.calls.append({
             "user_id": user_id, "key": key, "changes": changes,
             "now": now, "_manage_transaction": _manage_transaction,
+            "_expected_version": _expected_version,
         })
         return {"memory_key": key, "value": changes["value"],
                 "revision": 2, "history_id": 7}
@@ -70,7 +71,9 @@ def test_execute_corrects_through_patch_memory_only_value():
     store = RecordingStore()
     envelope = execute_local_tool(
         store, "u1", "memory.correct",
-        {"key": "الاسم", "value": "علي"}, NOW, manage_transaction=False)
+        {"key": "الاسم", "value": "علي",
+         "expected_version": "mfv1:fictional"}, NOW,
+        manage_transaction=False)
     assert envelope["tool"] == "memory.correct"
     assert envelope["live"] is False
     assert envelope["external_action"] is False
@@ -78,4 +81,5 @@ def test_execute_corrects_through_patch_memory_only_value():
     assert store.calls == [{
         "user_id": "u1", "key": "الاسم", "changes": {"value": "علي"},
         "now": NOW, "_manage_transaction": False,
+        "_expected_version": "mfv1:fictional",
     }]
